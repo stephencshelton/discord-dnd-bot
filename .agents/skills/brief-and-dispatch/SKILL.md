@@ -32,7 +32,7 @@ required Go/Helm gates, and current working state are delivered inline at the wo
      --acceptance "<observable acceptance contract>" \
      --next-action "<next step>"
    ```
-   If another live process owns the lease, `checkpoint init` exits 2 — do not launch a second writer.
+   If another assignment already holds the shared lease under `<git-common-dir>/discord-dnd-bot-agents/leases/`, `checkpoint init` exits 2 — do not launch a second writer (only take over an abandoned lease explicitly via `--reclaim-stale <old-assignment-id>`).
 3. **Render the worker brief and receipt:**
    ```bash
    python3 tools/brief render \

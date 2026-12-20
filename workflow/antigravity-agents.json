@@ -135,7 +135,7 @@
       "skills": [
         "//.agents/skills/independent-verification"
       ],
-      "bootstrap": "Derive expected outcomes from the brief's acceptance contract and canonical docs BEFORE inspecting the proposed implementation diff. Always run mutations in a detached temp worktree and remove it afterward."
+      "bootstrap": "Derive expected outcomes from the brief's acceptance contract and canonical docs BEFORE inspecting the proposed implementation diff. Always run mutations in a detached temp worktree, restore it cleanly, and remove it afterward."
     },
     {
       "name": "researcher",

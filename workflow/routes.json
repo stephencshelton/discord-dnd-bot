@@ -1,6 +1,12 @@
 {
   "schemaVersion": 1,
   "description": "Deterministic routing table mapping issue area, affected paths, role, and phase to canonical doc excerpts, required Go/Helm checks, and verification obligations for discord-dnd-bot.",
+  "toolConfig": {
+    "stateDirName": "discord-dnd-bot-agents",
+    "defaultAnchor": "agents-non-negotiable",
+    "docsOnlyNote": "Documentation-only scope: Go and Helm test suites are skipped; run `python3 tools/brief validate` to keep doc anchors intact.",
+    "researcherNote": "Role is read-only researcher: no Go or Helm test suite applies; deliver verified primary-source citations and a concise portable decision record."
+  },
   "roles": [
     "project-manager",
     "engineer",
@@ -76,7 +82,7 @@
     "speaker-attribution-resources": {
       "file": "docs/design-speaker-attribution.md",
       "heading": "## Resource impact on the gateway",
-      "maxLines": 60,
+      "maxLines": 85,
       "summary": "Per-speaker PCM memory bounds under 512Mi gateway pod limit and sliding-window free-after-upload guarantee."
     },
     "speaker-attribution-shipped": {
@@ -318,11 +324,11 @@
         "agents-git-conduct",
         "agents-evidence"
       ],
-      "gates": [],
-      "verifierGates": [],
+      "gates": ["brief-validate"],
+      "verifierGates": ["brief-validate"],
       "docsOnly": true,
       "obligations": [
-        "Verify accuracy against current `main` and preserve existing `AGENTS.md` and `CLAUDE.md` contracts."
+        "Verify accuracy against current `main`, preserve existing `AGENTS.md` and `CLAUDE.md` contracts, and confirm doc anchors stay intact (`python3 tools/brief validate`)."
       ]
     }
   ],
@@ -343,5 +349,23 @@
     "obligations": [
       "ROUTING GAP: One or more changed Go paths matched no specific route in `workflow/routes.json`. Full Go build, vet, lint, and race tests apply; add a targeted route in a follow-up if appropriate."
     ]
+  },
+  "selfTest": {
+    "issue": "36",
+    "areas": ["session", "voice"],
+    "paths": ["internal/gateway/voice.go"],
+    "seedA": "voice-seed-alpha",
+    "seedB": "voice-seed-beta",
+    "unmatchedPath": "cmd/unknown-tool/main.go",
+    "fallbackGate": "go-test-race",
+    "docsOnlyPath": "docs/design-speaker-attribution.md",
+    "docsOnlyGate": "brief-validate",
+    "researcherArea": "voice",
+    "scopeExpandPath": "charts/discord-dnd-bot/values.yaml",
+    "scopeExpandExpectedRoute": "helm-and-deploy",
+    "breakAnchorFile": "docs/design-speaker-attribution.md",
+    "breakAnchorHeading": "### What actually shipped",
+    "nonAsciiPath": "docs/café-notes.md",
+    "nonAsciiExpectedRoute": "docs-only"
   }
 }

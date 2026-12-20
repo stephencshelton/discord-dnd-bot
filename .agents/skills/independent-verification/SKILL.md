@@ -29,10 +29,13 @@ Write a concise acceptance contract in the issue or checkpoint naming:
   Discord character/embed bounds, S3 chunk key layout, queue state transitions) rather than calling
   the production helper to compute its own expected output.
 - **Targeted isolated mutation:** Create a detached temporary worktree (`git worktree add --detach
-  /tmp/verify-mut-discord-dnd-bot <target-sha>`), plant one plausible bug, and prove
-  `CGO_ENABLED=1 go test -race ./...` (or the targeted package test) fails for the intended reason.
-  A compile error, timeout, or unrelated crash is inconclusive. Always remove the temp worktree
-  when finished (`git worktree remove --force ...`).
+  /tmp/verify-mut-discord-dnd-bot <target-sha>`), plant one plausible bug, and verify that
+  `CGO_ENABLED=1 go test -race ./...` (or the targeted package test) fails for the intended
+  behavioral assertion — proving the test catches that planted fault (not complete correctness).
+  A compile error, timeout, or unrelated crash is inconclusive. Always restore the mutated worktree
+  to a clean state (`git -C /tmp/verify-mut-discord-dnd-bot checkout -- .` and remove any untracked
+  scratch files) before removing it cleanly (`git worktree remove /tmp/verify-mut-discord-dnd-bot`),
+  leaving the target branch untouched.
 - **Perturbation and boundaries:** Test boundary lengths, empty/silent inputs, multi-speaker
   overlap, RTP wraparound, and concurrent callers under `-race`.
 - **Test-integrity review:** Whenever `*_test.go`, `.golangci.yml`, `workflow/routes.json`, or
