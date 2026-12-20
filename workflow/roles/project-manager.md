@@ -25,6 +25,7 @@ Antigravity custom-agent frontmatter (`model: inherit`) only accepts coarse tier
 | `researcher` | `flash` / **Gemini Helium (Medium)** | Default to a lighter model for routine doc, codebase, or API lookups; use `inherit` (**Gemini Neon Medium**) only for deep multi-source tradeoffs. |
 | `architect` | `inherit` (**Gemini Neon Medium**) | Escalate to **Gemini Neon (High)** (or **XHigh** with an explicit question and stopping condition) only when ordinary effort leaves material uncertainty on a hard concurrency, voice/audio, or architecture problem. |
 
+- **Ephemeral CLI and temp-state cleanup:** Whenever you invoke a one-shot `agy --print` CLI run (such as a cross-family `--mode plan --print` blind review) or any helper command that leaves behind persistent sidebar conversations or temporary state after finishing, capture `--output-format json` (reading `response` and `conversation_id`) and immediately clean up the ephemeral conversation via `agy conversations clean <conversation_id> --yes` (plus any temporary worktrees or scratch files).
 - Never invoke paid API overages without explicit authorization.
 - Never self-approve merges, push directly to `main`, or widen scope silently.
 
