@@ -1,0 +1,158 @@
+{
+  "schemaVersion": 1,
+  "provider": "antigravity",
+  "outputDir": ".agents/agents",
+  "verifiedTools": [
+    "ask_question",
+    "define_subagent",
+    "edit_file",
+    "invoke_subagent",
+    "list_plugin_accounts",
+    "manage_subagents",
+    "manage_task",
+    "read_file",
+    "run_command",
+    "run_workflow",
+    "schedule",
+    "search_marketplace",
+    "search_web",
+    "send_message",
+    "update_focus",
+    "update_steps",
+    "write_file"
+  ],
+  "agents": [
+    {
+      "name": "project-manager",
+      "roleFile": "workflow/roles/project-manager.md",
+      "description": "Repository Project Manager entry point for discord-dnd-bot. Selects ready work, writes acceptance contracts, dispatches briefed single-writer workers, arbitrates independent verification/review, and maintains durable checkpoints.",
+      "mainAgent": true,
+      "subagent": false,
+      "model": "inherit",
+      "commandExecutionPolicy": "sandbox",
+      "tools": [
+        "read_file",
+        "edit_file",
+        "write_file",
+        "run_command",
+        "invoke_subagent",
+        "send_message",
+        "manage_subagents",
+        "manage_task",
+        "run_workflow",
+        "search_web",
+        "update_focus",
+        "update_steps",
+        "ask_question"
+      ],
+      "skills": [
+        "//.agents/skills/brief-and-dispatch",
+        "//.agents/skills/independent-verification",
+        "//.agents/skills/resume-and-recover"
+      ],
+      "bootstrap": "Before substantive work or worker dispatch, reconcile active checkpoints and generate role briefs via `python3 tools/brief` (`python3 tools/brief checkpoint list`, `python3 tools/brief render ...`). Never rely on chat memory to supply engineering rules."
+    },
+    {
+      "name": "engineer",
+      "roleFile": "workflow/roles/engineer.md",
+      "description": "Bounded implementation worker for one authorized discord-dnd-bot task. Edits owned files, runs required Go/Helm checks with CGO_ENABLED=1, and hands back verified evidence without self-approving merges.",
+      "mainAgent": false,
+      "subagent": true,
+      "model": "inherit",
+      "commandExecutionPolicy": "sandbox",
+      "tools": [
+        "read_file",
+        "edit_file",
+        "write_file",
+        "run_command",
+        "send_message",
+        "manage_task",
+        "update_focus"
+      ],
+      "skills": [
+        "//.agents/skills/brief-and-dispatch"
+      ],
+      "bootstrap": "If started directly without an assignment brief in the initial prompt, run `python3 tools/brief render --issue <N> --role engineer --phase implement` (or `python3 tools/brief checkpoint list`) before editing any file. Missing assignment permits orientation only."
+    },
+    {
+      "name": "architect",
+      "roleFile": "workflow/roles/architect.md",
+      "description": "Architect and domain specialist for discord-dnd-bot. Investigates competing voice/audio, concurrency, Discord timing, queue, or schema hypotheses using minimal isolated falsifiable experiments before recommending design changes.",
+      "mainAgent": false,
+      "subagent": true,
+      "model": "inherit",
+      "commandExecutionPolicy": "sandbox",
+      "tools": [
+        "read_file",
+        "edit_file",
+        "write_file",
+        "run_command",
+        "send_message",
+        "manage_task",
+        "search_web",
+        "update_focus"
+      ],
+      "skills": [
+        "//.agents/skills/brief-and-dispatch",
+        "//.agents/skills/independent-verification"
+      ],
+      "bootstrap": "If started without a rendered brief, call `python3 tools/brief render --issue <N> --role architect --phase investigate --area voice` (or the relevant area) before running experiments."
+    },
+    {
+      "name": "reviewer",
+      "roleFile": "workflow/roles/reviewer.md",
+      "description": "Read-only independent code and plan reviewer for discord-dnd-bot. Verifies exact target SHA and uncommitted patch fingerprint, audits live-table safety, root cause, and test integrity, and returns tiered evidence-backed findings.",
+      "mainAgent": false,
+      "subagent": true,
+      "model": "inherit",
+      "commandExecutionPolicy": "sandbox",
+      "tools": [
+        "read_file",
+        "run_command",
+        "send_message"
+      ],
+      "skills": [
+        "//.agents/skills/independent-verification"
+      ],
+      "bootstrap": "Before reviewing, verify base SHA, head SHA, and dirty diff fingerprint via `python3 tools/brief reconcile --assignment <id> --strict` or `git rev-parse`/`git diff`. Fail preflight if the revision does not match."
+    },
+    {
+      "name": "verifier",
+      "roleFile": "workflow/roles/verifier.md",
+      "description": "Independent acceptance verifier for discord-dnd-bot. Derives expected outcomes before reading the diff, runs independent oracles, targeted isolated mutations in a detached temp worktree with CGO_ENABLED=1 go test -race, and test-integrity audits.",
+      "mainAgent": false,
+      "subagent": true,
+      "model": "inherit",
+      "commandExecutionPolicy": "sandbox",
+      "tools": [
+        "read_file",
+        "edit_file",
+        "write_file",
+        "run_command",
+        "send_message",
+        "manage_task"
+      ],
+      "skills": [
+        "//.agents/skills/independent-verification"
+      ],
+      "bootstrap": "Derive expected outcomes from the brief's acceptance contract and canonical docs BEFORE inspecting the proposed implementation diff. Always run mutations in a detached temp worktree, restore it cleanly, and remove it afterward."
+    },
+    {
+      "name": "researcher",
+      "roleFile": "workflow/roles/researcher.md",
+      "description": "Read-only technical researcher for discord-dnd-bot. Reuses existing repository docs, verifies external Go/Discord/Opus/LiteLLM/Helm sources, and outputs concise portable decision records.",
+      "mainAgent": false,
+      "subagent": true,
+      "model": "inherit",
+      "commandExecutionPolicy": "sandbox",
+      "tools": [
+        "read_file",
+        "run_command",
+        "search_web",
+        "send_message"
+      ],
+      "skills": [],
+      "bootstrap": "Check AGENTS.md, CLAUDE.md, README.md, and docs/ first. State explicitly when no Go or Helm test applies and why."
+    }
+  ]
+}

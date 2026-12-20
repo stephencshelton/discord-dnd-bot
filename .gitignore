@@ -27,3 +27,10 @@ charts/**/Chart.lock
 .idea/
 *.swp
 .DS_Store
+
+# Local agent workflow checkpoints, writer leases, and brief receipts
+.agents/state/
+
+# Python bytecode from workflow tools
+__pycache__/
+*.pyc
