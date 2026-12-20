@@ -1,0 +1,19 @@
+{
+  "brief-session-context": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ../tools/brief hook-session-start",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ../tools/brief hook-pre-invocation",
+        "timeout": 5
+      }
+    ]
+  }
+}

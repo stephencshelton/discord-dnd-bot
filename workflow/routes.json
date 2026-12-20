@@ -1,0 +1,347 @@
+{
+  "schemaVersion": 1,
+  "description": "Deterministic routing table mapping issue area, affected paths, role, and phase to canonical doc excerpts, required Go/Helm checks, and verification obligations for discord-dnd-bot.",
+  "roles": [
+    "project-manager",
+    "engineer",
+    "architect",
+    "reviewer",
+    "verifier",
+    "researcher"
+  ],
+  "phases": [
+    "plan",
+    "implement",
+    "verify",
+    "review",
+    "investigate",
+    "handoff"
+  ],
+  "domains": {},
+  "anchors": {
+    "agents-repo-overview": {
+      "file": "AGENTS.md",
+      "heading": "## 1. What this repository is",
+      "maxLines": 45,
+      "summary": "Gateway/worker architecture, backing services, single-replica Recreate gateway, and live-table risk on /session start and /session stop."
+    },
+    "agents-build-test": {
+      "file": "AGENTS.md",
+      "heading": "## 2. Build and test surface",
+      "maxLines": 50,
+      "summary": "Go 1.26 CGO_ENABLED=1 command surface, golangci-lint v2.13.1, and deterministic GitHub Actions workflows."
+    },
+    "agents-non-negotiable": {
+      "file": "AGENTS.md",
+      "heading": "## 3. The rules that are not negotiable",
+      "maxLines": 75,
+      "summary": "Discord 3s/15m response windows, non-blocking gateway, idempotent jobs & migrations, no bare numeric literals, completeness budgets, prompts, DM approval, structured logs, zero secrets."
+    },
+    "agents-where-things-go": {
+      "file": "AGENTS.md",
+      "heading": "## 4. Where things go",
+      "maxLines": 45,
+      "summary": "Where slash commands, queue jobs, metrics, and disgo-agnostic ictx helpers belong."
+    },
+    "agents-house-style": {
+      "file": "AGENTS.md",
+      "heading": "## 5. House style",
+      "maxLines": 40,
+      "summary": "Why-not-what comments, %w error wrapping, pure-logic Go unit tests with no live services, gofmt/goimports."
+    },
+    "agents-git-conduct": {
+      "file": "AGENTS.md",
+      "heading": "## 6. Git conduct",
+      "maxLines": 40,
+      "summary": "Branch/PR workflow, PR template requirement, and same-commit knob/doc synchronization."
+    },
+    "agents-evidence": {
+      "file": "AGENTS.md",
+      "heading": "## 7. Evidence, not assertion",
+      "maxLines": 35,
+      "summary": "Measured evidence standard: report failures faithfully and distinguish measured from estimated."
+    },
+    "agents-stop-and-ask": {
+      "file": "AGENTS.md",
+      "heading": "## 9. When to stop and ask",
+      "maxLines": 35,
+      "summary": "Stop conditions for recording path changes, data-rewriting migrations, new dependencies, or weakened gates."
+    },
+    "speaker-attribution-capture": {
+      "file": "docs/design-speaker-attribution.md",
+      "heading": "### 1. Gateway capture (`internal/gateway/voice.go`) — the hot path",
+      "maxLines": 45,
+      "summary": "Per-user track capture and per-user checkpoint upload on the voice hot path."
+    },
+    "speaker-attribution-resources": {
+      "file": "docs/design-speaker-attribution.md",
+      "heading": "## Resource impact on the gateway",
+      "maxLines": 60,
+      "summary": "Per-speaker PCM memory bounds under 512Mi gateway pod limit and sliding-window free-after-upload guarantee."
+    },
+    "speaker-attribution-shipped": {
+      "file": "docs/design-speaker-attribution.md",
+      "heading": "### What actually shipped",
+      "maxLines": 45,
+      "summary": "Implemented Option A per-user tracks, SSRC fallback, per-user checkpoint retry, and labeled transcript blocks."
+    },
+    "speaker-attribution-storage": {
+      "file": "docs/design-speaker-attribution.md",
+      "heading": "### Storage layout change (no migration needed — S3 keys)",
+      "maxLines": 30,
+      "summary": "Per-user S3 chunk key layout and automatic fallback to legacy flat chunks."
+    }
+  },
+  "gates": {
+    "gofmt": {
+      "command": "gofmt -l .",
+      "purpose": "Verify Go source formatting matches gofmt.",
+      "evidence": "Empty output and exit 0."
+    },
+    "go-build": {
+      "command": "CGO_ENABLED=1 go build ./...",
+      "purpose": "Compile cmd/gateway, cmd/worker, and all internal packages with CGO/libopus.",
+      "evidence": "Exit 0."
+    },
+    "go-vet": {
+      "command": "CGO_ENABLED=1 go vet ./...",
+      "purpose": "Run Go static vet checks across the module.",
+      "evidence": "Zero diagnostics and exit 0."
+    },
+    "go-test-race": {
+      "command": "CGO_ENABLED=1 go test -race ./...",
+      "purpose": "Run the full pure-Go unit test suite with the race detector enabled.",
+      "evidence": "All packages `ok` (or `[no test files]`) and exit 0."
+    },
+    "go-test-targeted": {
+      "command": "CGO_ENABLED=1 go test -race <package> -run <TestPattern>",
+      "purpose": "Fast targeted race-enabled unit test run for verification and mutation checks.",
+      "evidence": "Targeted test summary line and exit 0 (or intended failure on mutation)."
+    },
+    "golangci-lint": {
+      "command": "CGO_ENABLED=1 golangci-lint run ./...",
+      "purpose": "Run golangci-lint (errcheck, govet, staticcheck, revive, bodyclose, ineffassign, misspell, unconvert, goimports).",
+      "evidence": "0 issues and exit 0."
+    },
+    "helm-lint": {
+      "command": "helm lint charts/discord-dnd-bot && helm template rel charts/discord-dnd-bot > /dev/null",
+      "purpose": "Lint and render the Helm chart templates.",
+      "evidence": "0 chart(s) failed and exit 0."
+    },
+    "brief-validate": {
+      "command": "python3 tools/brief validate && python3 tools/brief --self-test",
+      "purpose": "Verify workflow routes, doc anchors, generated agent drift, hooks, and resolver self-tests.",
+      "evidence": "Validation ok and all self-tests passing with exit 0."
+    }
+  },
+  "routes": [
+    {
+      "id": "session-voice-critical",
+      "description": "Highest-risk live-table surfaces: /session start, /session stop, voice capture, Opus/WAV audio, checkpoint loop, and per-user transcription.",
+      "areas": ["session", "voice", "audio", "transcribe"],
+      "pathGlobs": [
+        "internal/gateway/handlers_session.go",
+        "internal/gateway/voice*.go",
+        "internal/audio/**",
+        "internal/worker/transcribe*.go"
+      ],
+      "domains": [],
+      "anchors": [
+        "agents-repo-overview",
+        "agents-non-negotiable",
+        "agents-stop-and-ask",
+        "speaker-attribution-capture",
+        "speaker-attribution-resources",
+        "speaker-attribution-shipped",
+        "speaker-attribution-storage"
+      ],
+      "gates": ["gofmt", "go-build", "go-vet", "go-test-race", "golangci-lint"],
+      "verifierGates": ["go-test-targeted", "go-test-race", "go-vet"],
+      "obligations": [
+        "HIGH-RISK LIVE-TABLE SURFACE: explicitly assess failure modes for `/session start`, `/session stop`, voice capture, per-user memory freeing after checkpoint, and S3 key backward compatibility.",
+        "Run `CGO_ENABLED=1 go test -race ./...` to verify concurrency safety on voice tracks, anchors, and checkpoint loops.",
+        "Verify with at least one isolated mutation in a detached temp worktree that tests catch a plausible regression (e.g., cross-user track mixing, dropped silence gap, or broken chunk boundary)."
+      ]
+    },
+    {
+      "id": "gateway-interactions",
+      "description": "Discord gateway process, slash commands, interaction timeouts, embeds, modals, reminders, and Discord message chunking.",
+      "areas": ["gateway", "commands", "interactions"],
+      "pathGlobs": [
+        "cmd/gateway/**",
+        "internal/gateway/**",
+        "internal/discordfmt/**"
+      ],
+      "domains": [],
+      "anchors": [
+        "agents-non-negotiable",
+        "agents-where-things-go",
+        "agents-house-style",
+        "agents-evidence"
+      ],
+      "gates": ["gofmt", "go-build", "go-vet", "go-test-race", "golangci-lint"],
+      "verifierGates": ["go-test-targeted", "go-test-race"],
+      "obligations": [
+        "Verify Discord 3-second initial response and ~15-minute deferred followup budgets (`ictx.ackLong`), pinning any changed deadline with a unit test.",
+        "Keep handler bodies disgo-agnostic via `ictx` helpers, ensure slow AI work is queued to `cmd/worker`, and confirm `/help` test coverage for new commands."
+      ]
+    },
+    {
+      "id": "worker-queue-ai",
+      "description": "Redis queue worker, job payloads, LiteLLM client, prompts, campaign-state extraction, embedding, and art jobs.",
+      "areas": ["worker", "queue", "prompts", "extract", "litellm"],
+      "pathGlobs": [
+        "cmd/worker/**",
+        "internal/worker/**",
+        "internal/queue/**",
+        "internal/prompts/**",
+        "internal/extract/**",
+        "internal/litellm/**"
+      ],
+      "domains": [],
+      "anchors": [
+        "agents-non-negotiable",
+        "agents-where-things-go",
+        "agents-house-style"
+      ],
+      "gates": ["gofmt", "go-build", "go-vet", "go-test-race", "golangci-lint"],
+      "verifierGates": ["go-test-targeted", "go-test-race"],
+      "obligations": [
+        "Verify job handlers are idempotent under at-least-once Redis delivery and classify genuinely unretryable errors with `queue.Permanent(err)`.",
+        "Keep all prompts in `internal/prompts/` and preserve the AI-proposes / DM-decides boundary (`/review-session`)."
+      ]
+    },
+    {
+      "id": "db-storage-config",
+      "description": "PostgreSQL store and embedded migrations, envconfig knobs, S3 storage, HTTP health/metrics, logging, and dice logic.",
+      "areas": ["db", "migrations", "config", "storage", "metrics"],
+      "pathGlobs": [
+        "internal/db/**",
+        "internal/config/**",
+        "internal/storage/**",
+        "internal/httpserver/**",
+        "internal/logging/**",
+        "internal/metrics/**",
+        "internal/dice/**"
+      ],
+      "domains": [],
+      "anchors": [
+        "agents-non-negotiable",
+        "agents-where-things-go",
+        "agents-house-style",
+        "agents-git-conduct"
+      ],
+      "gates": ["gofmt", "go-build", "go-vet", "go-test-race", "golangci-lint"],
+      "verifierGates": ["go-test-targeted", "go-test-race"],
+      "obligations": [
+        "Verify migrations in `internal/db/migrations/` are append-only and idempotent (never edit a shipped migration).",
+        "Verify every added or modified operational knob in `internal/config/config.go` is plumbed through `charts/discord-dnd-bot/values.yaml`, `charts/discord-dnd-bot/templates/configmap.yaml`, and `README.md` in the same commit."
+      ]
+    },
+    {
+      "id": "helm-and-deploy",
+      "description": "Helm chart templates, values, dashboards, ArgoCD manifests, and Docker build files.",
+      "areas": ["helm", "deploy", "charts"],
+      "pathGlobs": [
+        "charts/**",
+        "deploy/**",
+        "Dockerfile"
+      ],
+      "domains": [],
+      "anchors": [
+        "agents-build-test",
+        "agents-non-negotiable",
+        "agents-git-conduct"
+      ],
+      "gates": ["helm-lint"],
+      "verifierGates": ["helm-lint"],
+      "obligations": [
+        "Verify gateway `Recreate` deployment strategy is preserved (two live gateway connections on one token is a fault).",
+        "Verify zero secrets are committed and chart values/configmap stay aligned with `internal/config/config.go` and `README.md`."
+      ]
+    },
+    {
+      "id": "agent-workflow",
+      "description": "Shared deterministic agent workflow definitions, rule resolver, Antigravity agent definitions, skills, and hooks.",
+      "areas": ["workflow", "tooling"],
+      "pathGlobs": [
+        "workflow/**",
+        "tools/brief*",
+        ".agents/**"
+      ],
+      "domains": [],
+      "anchors": [
+        "agents-git-conduct",
+        "agents-evidence"
+      ],
+      "gates": ["brief-validate"],
+      "verifierGates": ["brief-validate"],
+      "obligations": [
+        "Verify zero drift between `workflow/roles/` and `.agents/agents/*.md` (`python3 tools/brief generate-agents --check`) and zero `maxTurns` fields.",
+        "Verify strictly public-safe content with zero private organization names, personal host paths, device names, or credentials."
+      ]
+    },
+    {
+      "id": "test-and-gate-integrity",
+      "description": "Changes to unit tests, linter config, workflow routing, or CI workflows requiring explicit test-integrity review.",
+      "areas": [],
+      "pathGlobs": [
+        "**/*_test.go",
+        ".golangci.yml",
+        "workflow/routes.json",
+        ".github/workflows/**"
+      ],
+      "domains": [],
+      "anchors": [
+        "agents-build-test",
+        "agents-house-style",
+        "agents-evidence",
+        "agents-stop-and-ask"
+      ],
+      "gates": ["go-vet", "golangci-lint"],
+      "verifierGates": ["go-vet", "golangci-lint"],
+      "requiresTestIntegrityReview": true,
+      "obligations": [
+        "TEST-INTEGRITY REVIEW REQUIRED: audit for removed assertions, weakened `.golangci.yml` or CI checks, `continue-on-error` bypasses, unpinned GitHub Actions SHAs, LLM calls in CI, or hidden dependencies on live PostgreSQL/Redis/S3/Discord."
+      ]
+    },
+    {
+      "id": "docs-only",
+      "description": "Documentation-only changes outside Go code, Helm charts, and CI workflows.",
+      "areas": ["docs"],
+      "pathGlobs": [
+        "docs/**",
+        "*.md"
+      ],
+      "domains": [],
+      "anchors": [
+        "agents-git-conduct",
+        "agents-evidence"
+      ],
+      "gates": [],
+      "verifierGates": [],
+      "docsOnly": true,
+      "obligations": [
+        "Verify accuracy against current `main` and preserve existing `AGENTS.md` and `CLAUDE.md` contracts."
+      ]
+    }
+  ],
+  "fallbackCodeGlobs": [
+    "cmd/**",
+    "internal/**"
+  ],
+  "fallbackRoute": {
+    "id": "unrecognized-code-fallback",
+    "description": "Catch-all for Go source paths not covered by a specific subsystem route.",
+    "anchors": [
+      "agents-non-negotiable",
+      "agents-house-style",
+      "agents-evidence"
+    ],
+    "gates": ["gofmt", "go-build", "go-vet", "go-test-race", "golangci-lint"],
+    "verifierGates": ["go-test-race", "go-vet"],
+    "obligations": [
+      "ROUTING GAP: One or more changed Go paths matched no specific route in `workflow/routes.json`. Full Go build, vet, lint, and race tests apply; add a targeted route in a follow-up if appropriate."
+    ]
+  }
+}
