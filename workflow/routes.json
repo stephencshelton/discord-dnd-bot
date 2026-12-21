@@ -4,7 +4,7 @@
   "toolConfig": {
     "stateDirName": "discord-dnd-bot-agents",
     "defaultAnchor": "agents-non-negotiable",
-    "docsOnlyNote": "Documentation-only scope: Go and Helm test suites are skipped; run `python3 tools/brief validate` to keep doc anchors intact.",
+    "docsOnlyNote": "Documentation-only scope: Go and Helm test suites are skipped; run `agy-brief validate` to keep doc anchors intact.",
     "researcherNote": "Role is read-only researcher: no Go or Helm test suite applies; deliver verified primary-source citations and a concise portable decision record."
   },
   "roles": [
@@ -135,9 +135,9 @@
       "evidence": "0 chart(s) failed and exit 0."
     },
     "brief-validate": {
-      "command": "python3 tools/brief validate && python3 tools/brief --self-test",
-      "purpose": "Verify workflow routes, doc anchors, generated agent drift, hooks, and resolver self-tests.",
-      "evidence": "Validation ok and all self-tests passing with exit 0."
+      "command": "agy-brief validate",
+      "purpose": "Verify workflow routes, doc anchors, and spoke policy configuration.",
+      "evidence": "Validation ok with exit 0."
     }
   },
   "routes": [
@@ -268,12 +268,10 @@
     },
     {
       "id": "agent-workflow",
-      "description": "Shared deterministic agent workflow definitions, rule resolver, Antigravity agent definitions, skills, and hooks.",
+      "description": "Thin spoke agent workflow manifests (`workflow/policy.md` and `workflow/routes.json`).",
       "areas": ["workflow", "tooling"],
       "pathGlobs": [
-        "workflow/**",
-        "tools/brief*",
-        ".agents/**"
+        "workflow/**"
       ],
       "domains": [],
       "anchors": [
@@ -283,7 +281,7 @@
       "gates": ["brief-validate"],
       "verifierGates": ["brief-validate"],
       "obligations": [
-        "Verify zero drift between `workflow/roles/` and `.agents/agents/*.md` (`python3 tools/brief generate-agents --check`) and zero `maxTurns` fields.",
+        "Verify workflow routes, doc anchors, and spoke policy validate cleanly with `agy-brief validate`.",
         "Verify strictly public-safe content with zero private organization names, personal host paths, device names, or credentials."
       ]
     },
@@ -294,7 +292,7 @@
       "pathGlobs": [
         "**/*_test.go",
         ".golangci.yml",
-        "workflow/routes.json",
+        "workflow/**",
         ".github/workflows/**"
       ],
       "domains": [],
@@ -328,7 +326,7 @@
       "verifierGates": ["brief-validate"],
       "docsOnly": true,
       "obligations": [
-        "Verify accuracy against current `main`, preserve existing `AGENTS.md` and `CLAUDE.md` contracts, and confirm doc anchors stay intact (`python3 tools/brief validate`)."
+        "Verify accuracy against current `main`, preserve existing `AGENTS.md` and `CLAUDE.md` contracts, and confirm doc anchors stay intact (`agy-brief validate`)."
       ]
     }
   ],
