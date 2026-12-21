@@ -30,7 +30,7 @@ type Result struct {
 
 // Term is one component of an expression: a dice group or a flat modifier.
 type Term struct {
-	Text  string // the term as written, e.g. "2d6kh1"
+	Text  string // the term as written, without its sign, e.g. "2d6kh1"
 	Rolls []int  // individual die results (nil for a flat modifier)
 	Kept  []int  // the rolls that counted (after keep/drop)
 	Value int    // signed contribution to the total
@@ -83,6 +83,9 @@ func evalTerm(tok string) (Term, error) {
 	if m[1] == "-" {
 		sign = -1
 	}
+	// Text holds the term body only; formatTerm is the one place that renders
+	// the sign, from Value.
+	body := strings.TrimSpace(strings.TrimLeft(tok, "+-"))
 
 	// Flat modifier.
 	if m[5] != "" {
@@ -90,7 +93,7 @@ func evalTerm(tok string) (Term, error) {
 		if err != nil {
 			return Term{}, fmt.Errorf("invalid modifier %q", tok)
 		}
-		return Term{Text: tok, Value: sign * v}, nil
+		return Term{Text: body, Value: sign * v}, nil
 	}
 
 	// Dice group.
@@ -129,7 +132,7 @@ func evalTerm(tok string) (Term, error) {
 	for _, v := range kept {
 		sum += v
 	}
-	return Term{Text: tok, Rolls: rolls, Kept: kept, Value: sign * sum}, nil
+	return Term{Text: body, Rolls: rolls, Kept: kept, Value: sign * sum}, nil
 }
 
 // applyKeepDrop applies a keep/drop directive (kh/kl/dh/dl + N) to rolls and
