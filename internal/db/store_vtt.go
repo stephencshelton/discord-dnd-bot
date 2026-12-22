@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -16,6 +17,12 @@ import (
 
 // Compile-time guarantee that *Store satisfies vtt.Store.
 var _ vtt.Store = (*Store)(nil)
+
+// vttDispatchLease is the maximum time a dispatched mutation may remain
+// unacknowledged before ClaimPendingMutations reclaims it for redelivery.
+// Prevents a crashed or disconnected VTT client from permanently locking
+// negative currency reservations in the outbox.
+const vttDispatchLease = 5 * time.Minute
 
 const vttTokenCols = `id, campaign_id, label, token_hash, revoked_at, last_used_at, created_at`
 
@@ -288,8 +295,26 @@ func (s *Store) EnqueueCurrencySpend(ctx context.Context, m vtt.Mutation) (*vtt.
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// Idempotency fast-path: if this exact spend was already recorded, return it
-	// without re-checking the post-reservation balance.
+	// Lock the character snapshot row FIRST to serialize concurrent spends
+	// (including concurrent retries with the same idempotency_key) for the
+	// same actor under READ COMMITTED isolation.
+	var systemJSON []byte
+	err = tx.QueryRow(ctx,
+		`SELECT COALESCE(system_data, '{}'::jsonb)
+		 FROM vtt_character_snapshots
+		 WHERE campaign_id = $1 AND external_actor_id = $2
+		 FOR UPDATE`,
+		m.CampaignID, m.ExternalActorID).Scan(&systemJSON)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, vtt.ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lock vtt character snapshot: %w", err)
+	}
+
+	// Idempotency check AFTER acquiring the actor lock: if a concurrent retry
+	// with the same idempotency_key just committed, return the existing row
+	// instead of falsely rejecting on the post-reservation balance.
 	existing, err := scanMutation(tx.QueryRow(ctx,
 		`SELECT `+vttMutationCols+`
 		 FROM vtt_mutation_outbox
@@ -303,22 +328,6 @@ func (s *Store) EnqueueCurrencySpend(ctx context.Context, m vtt.Mutation) (*vtt.
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("check existing vtt spend mutation: %w", err)
-	}
-
-	// Lock the character snapshot row to serialize concurrent spends for the
-	// same actor.
-	var systemJSON []byte
-	err = tx.QueryRow(ctx,
-		`SELECT COALESCE(system_data, '{}'::jsonb)
-		 FROM vtt_character_snapshots
-		 WHERE campaign_id = $1 AND external_actor_id = $2
-		 FOR UPDATE`,
-		m.CampaignID, m.ExternalActorID).Scan(&systemJSON)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, vtt.ErrNotFound
-	}
-	if err != nil {
-		return nil, fmt.Errorf("lock vtt character snapshot: %w", err)
 	}
 
 	var data vtt.SystemData
@@ -378,8 +387,9 @@ func (s *Store) EnqueueCurrencySpend(ctx context.Context, m vtt.Mutation) (*vtt.
 	return saved, nil
 }
 
-// ClaimPendingMutations atomically claims up to limit pending mutations for a
-// campaign using FOR UPDATE SKIP LOCKED, transitioning them to dispatched.
+// ClaimPendingMutations atomically claims up to limit pending mutations (or
+// stale dispatched mutations whose vttDispatchLease has expired) for a campaign
+// using FOR UPDATE SKIP LOCKED, transitioning them to dispatched.
 func (s *Store) ClaimPendingMutations(ctx context.Context, campaignID uuid.UUID, limit int) ([]vtt.Mutation, error) {
 	if limit <= 0 {
 		limit = vtt.DefaultClaimLimit
@@ -388,11 +398,16 @@ func (s *Store) ClaimPendingMutations(ctx context.Context, campaignID uuid.UUID,
 		limit = vtt.MaxClaimLimit
 	}
 
+	leaseInterval := fmt.Sprintf("%d seconds", int(vttDispatchLease.Seconds()))
 	rows, err := s.db.Pool.Query(ctx,
 		`WITH claimed AS (
 		   SELECT id
 		   FROM vtt_mutation_outbox
-		   WHERE campaign_id = $1 AND status = 'pending'
+		   WHERE campaign_id = $1
+		     AND (
+		       status = 'pending'
+		       OR (status = 'dispatched' AND dispatched_at < now() - $3::interval)
+		     )
 		   ORDER BY created_at ASC, id ASC
 		   LIMIT $2
 		   FOR UPDATE SKIP LOCKED
@@ -405,7 +420,7 @@ func (s *Store) ClaimPendingMutations(ctx context.Context, campaignID uuid.UUID,
 		   COALESCE(o.payload, '{}'::jsonb), o.currency_key, o.currency_delta,
 		   o.idempotency_key, o.correlation_id, o.status, o.error_message,
 		   o.created_at, o.dispatched_at, o.applied_at`,
-		campaignID, limit)
+		campaignID, limit, leaseInterval)
 	if err != nil {
 		return nil, fmt.Errorf("claim pending vtt mutations: %w", err)
 	}
@@ -435,6 +450,9 @@ func (s *Store) ClaimPendingMutations(ctx context.Context, campaignID uuid.UUID,
 }
 
 // AckMutation marks a mutation applied or failed, strictly scoped to campaignID.
+// A duplicate ack with the same terminal status is an idempotent no-op that
+// preserves the original applied_at and error_message; attempting to flip a
+// terminal mutation to the opposite terminal status returns vtt.ErrMutationConflict.
 // Returns vtt.ErrNotFound if the mutation does not exist or belongs to another campaign.
 func (s *Store) AckMutation(ctx context.Context, campaignID, mutationID uuid.UUID, status vtt.MutationStatus, errMsg string) (*vtt.Mutation, error) {
 	if status != vtt.StatusApplied && status != vtt.StatusFailed {
@@ -443,13 +461,33 @@ func (s *Store) AckMutation(ctx context.Context, campaignID, mutationID uuid.UUI
 	updated, err := scanMutation(s.db.Pool.QueryRow(ctx,
 		`UPDATE vtt_mutation_outbox
 		 SET status = $3,
-		     error_message = $4,
-		     applied_at = CASE WHEN $3 = 'applied' THEN now() ELSE NULL END
-		 WHERE id = $1 AND campaign_id = $2
+		     error_message = CASE
+		       WHEN status IN ('applied', 'failed') THEN error_message
+		       ELSE $4
+		     END,
+		     applied_at = CASE
+		       WHEN status IN ('applied', 'failed') THEN applied_at
+		       WHEN $3 = 'applied' THEN now()
+		       ELSE NULL
+		     END
+		 WHERE id = $1
+		   AND campaign_id = $2
+		   AND (status NOT IN ('applied', 'failed') OR status = $3)
 		 RETURNING `+vttMutationCols,
 		mutationID, campaignID, string(status), errMsg))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, vtt.ErrNotFound
+		var currentStatus string
+		serr := s.db.Pool.QueryRow(ctx,
+			`SELECT status FROM vtt_mutation_outbox WHERE id = $1 AND campaign_id = $2`,
+			mutationID, campaignID).Scan(&currentStatus)
+		if errors.Is(serr, pgx.ErrNoRows) {
+			return nil, vtt.ErrNotFound
+		}
+		if serr != nil {
+			return nil, fmt.Errorf("check vtt mutation status after ack miss: %w", serr)
+		}
+		return nil, fmt.Errorf("%w: mutation already %q, cannot transition to %q",
+			vtt.ErrMutationConflict, currentStatus, status)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("ack vtt mutation: %w", err)

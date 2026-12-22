@@ -105,7 +105,11 @@ func (s *Server) instrument(next http.Handler) http.Handler {
 				rec.status = http.StatusInternalServerError
 				http.Error(w, "internal server error", http.StatusInternalServerError)
 			}
-			metrics.HTTPRequests.WithLabelValues(r.URL.Path, http.StatusText(rec.status)).Inc()
+			route := r.Pattern
+			if route == "" {
+				route = "unmatched"
+			}
+			metrics.HTTPRequests.WithLabelValues(route, http.StatusText(rec.status)).Inc()
 
 			lvl := slog.LevelDebug
 			if rec.status >= 500 {

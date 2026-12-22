@@ -93,7 +93,7 @@ Required per snapshot: `external_actor_id`, `name` (and `name` on any `inventory
 
 `GET /api/vtt/v1/outbox/pending?limit=50`
 
-Atomically claims up to `limit` (default `50`, range `1..200`) `pending` mutations for the token's campaign in FIFO order using `FOR UPDATE SKIP LOCKED`, transitioning their status to `dispatched`.
+Atomically claims up to `limit` (default `50`, range `1..200`) `pending` mutations for the token's campaign in FIFO order using `FOR UPDATE SKIP LOCKED`, transitioning their status to `dispatched`. Dispatched mutations that go unacknowledged for more than **5 minutes** (`vttDispatchLease`) are automatically reclaimed on subsequent polls so a dropped or crashed VTT client cannot permanently lock negative currency reservations.
 
 #### Supported Mutation Kinds
 
@@ -137,7 +137,7 @@ When no mutations are pending, returns `{"mutations": []}`.
 
 `POST /api/vtt/v1/outbox/{id}/ack`
 
-Marks a mutation `applied` or `failed`. Strictly scoped to the token's `campaign_id` — unknown IDs or IDs belonging to another campaign return `404 Not Found`.
+Marks a mutation `applied` or `failed`. Strictly scoped to the token's `campaign_id` — unknown IDs or IDs belonging to another campaign return `404 Not Found`. Repeating an ack with the same terminal status is idempotent (`200 OK`, preserving the original `applied_at`); attempting to flip a terminal mutation to the opposite terminal status (`applied` ↔ `failed`) returns `409 Conflict`.
 
 #### Request
 

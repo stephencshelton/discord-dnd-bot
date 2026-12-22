@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
@@ -248,6 +249,13 @@ func (m *memStore) AckMutation(_ context.Context, campaignID, mutationID uuid.UU
 	mut, ok := m.mutations[mutationID]
 	if !ok || mut.CampaignID != campaignID {
 		return nil, ErrNotFound
+	}
+	if mut.Status == StatusApplied || mut.Status == StatusFailed {
+		if mut.Status == status {
+			cp := *mut
+			return &cp, nil
+		}
+		return nil, fmt.Errorf("%w: already %s", ErrMutationConflict, mut.Status)
 	}
 	mut.Status = status
 	mut.ErrorMessage = errMsg
@@ -728,5 +736,94 @@ func TestIdempotentEnqueueAndPendingSpendReservation(t *testing.T) {
 		IdempotencyKey:  "shop-rations",
 	}); err != nil {
 		t.Fatalf("EnqueueCurrencySpend 30gp: %v", err)
+	}
+}
+
+// TestAckTerminalStateAndUTF8Truncation verifies that terminal ack states are
+// idempotent on duplicate same-status acks, reject opposite-status flips with
+// 409 Conflict, and truncate multi-byte UTF-8 error messages cleanly on rune
+// boundaries.
+func TestAckTerminalStateAndUTF8Truncation(t *testing.T) {
+	store := newMemStore()
+	ctx := context.Background()
+	campID := uuid.New()
+	rawTok, hashTok, _ := GenerateToken()
+	_, _ = store.CreateBridgeToken(ctx, campID, "foundry", hashTok)
+
+	mApplied, _ := store.EnqueueMutation(ctx, Mutation{
+		CampaignID:      campID,
+		ExternalActorID: "Actor.1",
+		Kind:            MutationGrantItem,
+		Payload:         map[string]any{"name": "Dagger"},
+		IdempotencyKey:  "term-1",
+	})
+	mFailed, _ := store.EnqueueMutation(ctx, Mutation{
+		CampaignID:      campID,
+		ExternalActorID: "Actor.1",
+		Kind:            MutationGrantItem,
+		Payload:         map[string]any{"name": "Shield"},
+		IdempotencyKey:  "term-2",
+	})
+
+	h := NewHandler(store, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
+
+	postAck := func(id uuid.UUID, payload string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/vtt/v1/outbox/"+id.String()+"/ack", strings.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer "+rawTok)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// First applied ack succeeds.
+	rec1 := postAck(mApplied.ID, `{"status":"applied"}`)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("first applied ack = %d, want 200", rec1.Code)
+	}
+	var resp1 ackMutationResponse
+	_ = json.Unmarshal(rec1.Body.Bytes(), &resp1)
+	if resp1.Mutation.AppliedAt == nil {
+		t.Fatal("expected non-nil AppliedAt")
+	}
+
+	// Duplicate applied ack is an idempotent no-op preserving AppliedAt.
+	time.Sleep(2 * time.Millisecond)
+	rec2 := postAck(mApplied.ID, `{"status":"applied"}`)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("duplicate applied ack = %d, want 200", rec2.Code)
+	}
+	var resp2 ackMutationResponse
+	_ = json.Unmarshal(rec2.Body.Bytes(), &resp2)
+	if !resp2.Mutation.AppliedAt.Equal(*resp1.Mutation.AppliedAt) {
+		t.Errorf("duplicate applied ack changed AppliedAt: %v -> %v", resp1.Mutation.AppliedAt, resp2.Mutation.AppliedAt)
+	}
+
+	// Flipping applied -> failed must return 409 Conflict.
+	recFlip1 := postAck(mApplied.ID, `{"status":"failed","error_message":"late failure"}`)
+	if recFlip1.Code != http.StatusConflict {
+		t.Errorf("applied -> failed status = %d, want 409", recFlip1.Code)
+	}
+
+	// Failed ack with long multi-byte UTF-8 message truncates on rune boundary.
+	longUTF8 := strings.Repeat("é", MaxErrorMessageLen+25) // 2 bytes per rune
+	bodyBytes, _ := json.Marshal(ackMutationRequest{Status: StatusFailed, ErrorMessage: longUTF8})
+	recFail := postAck(mFailed.ID, string(bodyBytes))
+	if recFail.Code != http.StatusOK {
+		t.Fatalf("utf8 failed ack = %d, want 200", recFail.Code)
+	}
+	var failResp ackMutationResponse
+	_ = json.Unmarshal(recFail.Body.Bytes(), &failResp)
+	if !utf8.ValidString(failResp.Mutation.ErrorMessage) {
+		t.Error("truncated ErrorMessage is not valid UTF-8")
+	}
+	if got := utf8.RuneCountInString(failResp.Mutation.ErrorMessage); got != MaxErrorMessageLen {
+		t.Errorf("truncated ErrorMessage rune count = %d, want %d", got, MaxErrorMessageLen)
+	}
+
+	// Flipping failed -> applied must return 409 Conflict.
+	recFlip2 := postAck(mFailed.ID, `{"status":"applied"}`)
+	if recFlip2.Code != http.StatusConflict {
+		t.Errorf("failed -> applied status = %d, want 409", recFlip2.Code)
 	}
 }

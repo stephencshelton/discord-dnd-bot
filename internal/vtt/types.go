@@ -29,6 +29,10 @@ var (
 
 	// ErrInvalidInput indicates a request or domain object failed validation.
 	ErrInvalidInput = errors.New("vtt: invalid input")
+
+	// ErrMutationConflict indicates an attempt to transition a mutation out of
+	// an already-reached opposite terminal state (e.g. applied -> failed).
+	ErrMutationConflict = errors.New("vtt: mutation already in a conflicting terminal state")
 )
 
 // Protocol bounds — fixed by gateway memory/timeout limits rather than

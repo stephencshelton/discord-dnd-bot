@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -87,7 +88,11 @@ func (h *handler) authMiddleware(next http.Handler) http.Handler {
 
 		ctx = logging.WithLogger(ctx, log.With("campaign_id", tok.CampaignID.String(), "token_id", tok.ID.String()))
 		ctx = context.WithValue(ctx, tokenCtxKey{}, tok)
-		next.ServeHTTP(w, r.WithContext(ctx))
+		r2 := r.WithContext(ctx)
+		next.ServeHTTP(w, r2)
+		if r2.Pattern != "" {
+			r.Pattern = r2.Pattern
+		}
 	})
 }
 
@@ -248,15 +253,16 @@ func (h *handler) handleAckMutation(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "status must be 'applied' or 'failed'")
 		return
 	}
-	errMsg := strings.TrimSpace(req.ErrorMessage)
-	if len(errMsg) > MaxErrorMessageLen {
-		errMsg = errMsg[:MaxErrorMessageLen]
-	}
+	errMsg := truncateRunes(strings.TrimSpace(req.ErrorMessage), MaxErrorMessageLen)
 
 	updated, err := h.store.AckMutation(r.Context(), tok.CampaignID, mutID, req.Status, errMsg)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			writeJSONError(w, http.StatusNotFound, "mutation not found")
+			return
+		}
+		if errors.Is(err, ErrMutationConflict) {
+			writeJSONError(w, http.StatusConflict, "mutation already acknowledged with a different status")
 			return
 		}
 		log.Error("ack vtt mutation failed", "mutation_id", mutID.String(), "err", err)
@@ -314,4 +320,20 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+// truncateRunes caps s at maxRunes Unicode code points without splitting a
+// multi-byte UTF-8 sequence.
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	var count int
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
+	}
+	return s
 }

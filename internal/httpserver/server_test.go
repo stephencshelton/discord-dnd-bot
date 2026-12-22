@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -90,5 +91,54 @@ func TestHandleMount(t *testing.T) {
 	}
 	if pCode, _ := doRequest(t, s, "/api/vtt/v1/panic"); pCode != http.StatusInternalServerError {
 		t.Errorf("panicking mounted route = %d, want 500", pCode)
+	}
+}
+
+func TestMetricsRouteCardinalityBounded(t *testing.T) {
+	// Prometheus HTTPRequests metrics must use bounded route patterns (r.Pattern,
+	// or "unmatched" for 404s) rather than raw URL paths so parameterized routes
+	// like /api/vtt/v1/outbox/{id}/ack and 404 scans cannot cause unbounded
+	// CounterVec memory growth.
+	s := New(":0", nil, nil)
+	subMux := http.NewServeMux()
+	subMux.HandleFunc("POST /api/vtt/v1/outbox/{id}/ack", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	s.Handle("/api/vtt/v1/", subMux)
+
+	uuids := []string{
+		"11111111-1111-1111-1111-111111111111",
+		"22222222-2222-2222-2222-222222222222",
+		"33333333-3333-3333-3333-333333333333",
+	}
+	for _, id := range uuids {
+		req := httptest.NewRequest(http.MethodPost, "/api/vtt/v1/outbox/"+id+"/ack", nil)
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("ack %s status = %d, want 200", id, rec.Code)
+		}
+	}
+
+	// Also exercise an unmatched 404 path containing a distinct UUID.
+	unmatchedID := "44444444-4444-4444-4444-444444444444"
+	if code, _ := doRequest(t, s, "/nope/"+unmatchedID); code != http.StatusNotFound {
+		t.Fatalf("unmatched route status = %d, want 404", code)
+	}
+
+	code, body := doRequest(t, s, "/metrics")
+	if code != http.StatusOK {
+		t.Fatalf("metrics status = %d, want 200", code)
+	}
+	for _, id := range append(uuids, unmatchedID) {
+		if strings.Contains(body, id) {
+			t.Errorf("/metrics leaked raw UUID %q in label", id)
+		}
+	}
+	if !strings.Contains(body, `path="POST /api/vtt/v1/outbox/{id}/ack"`) {
+		t.Errorf("/metrics missing bounded route pattern label for ack endpoint")
+	}
+	if !strings.Contains(body, `path="unmatched"`) {
+		t.Errorf("/metrics missing bounded \"unmatched\" label for 404 path")
 	}
 }
