@@ -70,9 +70,10 @@ func (s *Store) InsertLedgerEntry(ctx context.Context, entry LedgerEntry) (*Ledg
 		if entry.ProposalID != nil {
 			existing, ferr := scanLedgerEntry(s.db.Pool.QueryRow(ctx,
 				`SELECT `+ledgerCols+` FROM campaign_ledger WHERE proposal_id=$1`, *entry.ProposalID))
-			if ferr == nil {
-				return existing, nil
+			if ferr != nil {
+				return nil, fmt.Errorf("fetch existing ledger entry: %w", ferr)
 			}
+			return existing, nil
 		}
 		return &entry, nil
 	}

@@ -39,7 +39,9 @@ const (
 const (
 	colorCreate = 0x22c55e // green for new world entity
 	colorUpdate = 0x3b82f6 // blue for updated world entity
-	colorLedger = 0x8b5cf6 // violet for ledger-only proposals
+	// DefaultCardColor is the violet embed accent used for ledger-only and
+	// fallback proposal cards so they stand out from world_state creates/updates.
+	DefaultCardColor = 0x8b5cf6
 )
 
 // ErrAlreadyDecided is returned by an Applier when a proposal was already
@@ -316,7 +318,7 @@ func formatGenericCard(kindLabel string, editable bool, p db.StateProposal) Card
 		Title:     title,
 		Summary:   summary,
 		Evidence:  p.Evidence,
-		Color:     colorLedger,
+		Color:     DefaultCardColor,
 		Editable:  editable,
 	}
 }

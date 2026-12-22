@@ -173,7 +173,7 @@ func (s *Store) ListPendingStateProposalsByKind(ctx context.Context, campaignID 
 	}
 	rows, err := s.db.Pool.Query(ctx,
 		`SELECT `+proposalCols+` FROM state_proposals
-		 WHERE campaign_id=$1 AND status=$2 AND COALESCE(proposal_kind,'world_state')=$3
+		 WHERE campaign_id=$1 AND status=$2 AND proposal_kind=$3
 		 ORDER BY created_at, id`, campaignID, ProposalPending, kind)
 	if err != nil {
 		return nil, err
@@ -192,7 +192,7 @@ func (s *Store) ListPendingProposalsForSessionByKind(ctx context.Context, sessio
 	}
 	rows, err := s.db.Pool.Query(ctx,
 		`SELECT `+proposalCols+` FROM state_proposals
-		 WHERE session_id=$1 AND status=$2 AND COALESCE(proposal_kind,'world_state')=$3
+		 WHERE session_id=$1 AND status=$2 AND proposal_kind=$3
 		 ORDER BY created_at, id`, sessionID, ProposalPending, kind)
 	if err != nil {
 		return nil, err

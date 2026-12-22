@@ -30,14 +30,105 @@ func TestReviewCustomIDRoundTrip(t *testing.T) {
 	}
 
 	for _, bad := range []string{
-		"other:approve:" + id.String(),         // wrong prefix
-		reviewIDPrefix + ":approve:not-a-uuid", // bad uuid
-		reviewIDPrefix + ":approve",            // missing id
-		"campaign_autocomplete",                // unrelated component id
+		"other:approve:" + id.String(),                      // wrong prefix
+		reviewIDPrefix + ":approve:not-a-uuid",              // bad uuid
+		reviewIDPrefix + ":approve",                         // missing id
+		reviewIDPrefix + ":approve:" + id.String() + ":",    // empty 4th segment
+		reviewIDPrefix + ":approve:" + id.String() + ":a:b", // extra colon in kind
+		"campaign_autocomplete",                             // unrelated component id
 	} {
+		if _, _, _, ok := parseReviewCustomIDWithKind(bad); ok {
+			t.Errorf("parseReviewCustomIDWithKind(%q) should be rejected", bad)
+		}
 		if _, _, ok := parseReviewCustomID(bad); ok {
 			t.Errorf("parseReviewCustomID(%q) should be rejected", bad)
 		}
+	}
+}
+
+// TestReviewCustomIDWithKindRoundTrip verifies 3-part (unfiltered) and 4-part
+// (kind-filtered) custom IDs encode and decode losslessly so /review-session
+// preserves the active kind filter across Approve/Reject/Edit/Skip/Modal submits.
+func TestReviewCustomIDWithKindRoundTrip(t *testing.T) {
+	id := uuid.New()
+	for _, verb := range []string{reviewApprove, reviewReject, reviewEdit, reviewSkip, reviewModal} {
+		// Unfiltered -> 3 segments, empty kind.
+		unfiltered := reviewCustomIDForKind(verb, id, "")
+		if strings.Count(unfiltered, ":") != 2 {
+			t.Errorf("unfiltered customID %q should have 3 segments (2 colons)", unfiltered)
+		}
+		gotVerb, gotID, gotKind, ok := parseReviewCustomIDWithKind(unfiltered)
+		if !ok || gotVerb != verb || gotID != id || gotKind != "" {
+			t.Errorf("parseReviewCustomIDWithKind(%q) = (%q,%v,%q,%v), want (%q,%v,\"\",true)",
+				unfiltered, gotVerb, gotID, gotKind, ok, verb, id)
+		}
+
+		// Filtered -> 4 segments, preserves kind.
+		filtered := reviewCustomIDForKind(verb, id, proposals.KindLedger)
+		if strings.Count(filtered, ":") != 3 {
+			t.Errorf("filtered customID %q should have 4 segments (3 colons)", filtered)
+		}
+		gotVerb, gotID, gotKind, ok = parseReviewCustomIDWithKind(filtered)
+		if !ok || gotVerb != verb || gotID != id || gotKind != proposals.KindLedger {
+			t.Errorf("parseReviewCustomIDWithKind(%q) = (%q,%v,%q,%v), want (%q,%v,%q,true)",
+				filtered, gotVerb, gotID, gotKind, ok, verb, id, proposals.KindLedger)
+		}
+		// Backward-compatible 3-return parser also accepts 4-segment IDs (used by router.go).
+		v3, id3, ok3 := parseReviewCustomID(filtered)
+		if !ok3 || v3 != verb || id3 != id {
+			t.Errorf("parseReviewCustomID(%q) = (%q,%v,%v), want (%q,%v,true)", filtered, v3, id3, ok3, verb, id)
+		}
+	}
+}
+
+// TestReviewViewEncodesKindFilterInButtons verifies that reviewViewWithRegistry
+// encodes the active kind filter into every button custom ID when filtered and
+// omits the 4th segment when unfiltered (and likewise for editModal).
+func TestReviewViewEncodesKindFilterInButtons(t *testing.T) {
+	p := db.StateProposal{
+		ID:           uuid.New(),
+		ProposalKind: proposals.KindWorldState,
+		Action:       db.ActionCreateEntity,
+		EntityKind:   db.KindNPC,
+		EntityName:   "Captain Varek",
+		Patch:        map[string]any{"description": "Harbor watch captain."},
+		Explanation:  "Introduced at the docks.",
+	}
+
+	// Filtered: every button carries ":world_state".
+	_, filteredComps := reviewViewWithRegistry(defaultFormatRegistry, p, 0, 2, proposals.KindWorldState)
+	fRow := filteredComps[0].(discord.ActionRowComponent)
+	for _, c := range fRow.Components {
+		btn, ok := c.(discord.ButtonComponent)
+		if !ok {
+			continue
+		}
+		_, gotID, gotKind, parsed := parseReviewCustomIDWithKind(btn.CustomID)
+		if !parsed || gotID != p.ID || gotKind != proposals.KindWorldState {
+			t.Errorf("filtered button %q customID = %q -> (%v,%q,%v), want kind %q",
+				btn.Label, btn.CustomID, gotID, gotKind, parsed, proposals.KindWorldState)
+		}
+	}
+	fModal := editModal(p, proposals.KindWorldState)
+	if _, _, gotKind, ok := parseReviewCustomIDWithKind(fModal.CustomID); !ok || gotKind != proposals.KindWorldState {
+		t.Errorf("filtered editModal customID = %q, want kind %q", fModal.CustomID, proposals.KindWorldState)
+	}
+
+	// Unfiltered: buttons have 3 segments (no 4th segment).
+	_, unfilteredComps := reviewViewWithRegistry(defaultFormatRegistry, p, 0, 2, "")
+	uRow := unfilteredComps[0].(discord.ActionRowComponent)
+	for _, c := range uRow.Components {
+		btn, ok := c.(discord.ButtonComponent)
+		if !ok {
+			continue
+		}
+		if strings.Count(btn.CustomID, ":") != 2 {
+			t.Errorf("unfiltered button %q customID = %q should omit 4th segment", btn.Label, btn.CustomID)
+		}
+	}
+	uModal := editModal(p, "")
+	if strings.Count(uModal.CustomID, ":") != 2 {
+		t.Errorf("unfiltered editModal customID = %q should omit 4th segment", uModal.CustomID)
 	}
 }
 
