@@ -123,6 +123,61 @@ func allCommandSpecs() []commandSpec {
 			},
 		}},
 
+		{dm: false, def: discord.SlashCommandCreate{
+			Name:        "campaign-config",
+			Description: "Inspect or update the active campaign's configuration pack",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "show",
+					Description: "Show the active campaign's modules, personas, formulas, channels, and approval policies",
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "import",
+					Description: "Import a JSON campaign configuration pack (requires Manage Server)",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionAttachment{
+							Name:        "file",
+							Description: "JSON campaign pack file (max 64 KiB)",
+							Required:    true,
+						},
+					},
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "toggle-module",
+					Description: "Enable or disable an optional campaign module (requires Manage Server)",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{
+							Name:        "module",
+							Description: "Module key (e.g. downtime, audit_log)",
+							Required:    true,
+						},
+						discord.ApplicationCommandOptionBool{
+							Name:        "enabled",
+							Description: "Whether the module should be enabled",
+							Required:    true,
+						},
+					},
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "set-approval",
+					Description: "Set the approval mode for a proposal or action kind (requires Manage Server)",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{
+							Name:        "kind",
+							Description: "Proposal or action kind (e.g. create_entity, update_entity)",
+							Required:    true,
+						},
+						discord.ApplicationCommandOptionString{
+							Name:        "mode",
+							Description: "Approval mode",
+							Required:    true,
+							Choices:     approvalModeChoices(),
+						},
+					},
+				},
+			},
+		}},
+
 		{dm: true, def: discord.SlashCommandCreate{
 			Name:        "character",
 			Description: "Manage player characters",
@@ -353,6 +408,14 @@ func allCommandSpecs() []commandSpec {
 				discord.ApplicationCommandOptionString{Name: "server", Description: "The server to use for DM chat/recaps (leave empty to see your current choice)", Autocomplete: true},
 			},
 		}},
+	}
+}
+
+// approvalModeChoices are the valid approval policy modes for /campaign-config set-approval.
+func approvalModeChoices() []discord.ApplicationCommandOptionChoiceString {
+	return []discord.ApplicationCommandOptionChoiceString{
+		{Name: "DM review (dm_review)", Value: "dm_review"},
+		{Name: "Automatic (auto)", Value: "auto"},
 	}
 }
 
