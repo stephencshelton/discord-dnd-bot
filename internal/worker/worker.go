@@ -124,6 +124,9 @@ func (w *Worker) registerDefaultHandlers() {
 	w.mustRegister(queue.JobEmbedCanon, func(ctx context.Context, job *queue.Job) error {
 		return w.handleEmbedCanon(ctx, job.Payload)
 	})
+	w.mustRegister(queue.JobAsyncEventTurn, func(ctx context.Context, job *queue.Job) error {
+		return w.handleAsyncEventTurn(ctx, job.Payload)
+	})
 }
 
 // dispatch looks up the registered handler for job.Type and invokes it.

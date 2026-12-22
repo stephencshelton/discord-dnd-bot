@@ -208,3 +208,59 @@ func TestNilPackHelpersSafe(t *testing.T) {
 		t.Errorf("decoded.Version = %d, want %d", decoded.Version, SupportedVersion)
 	}
 }
+
+// TestParsePackEvents verifies valid formula_scene and persona_thread event
+// definitions parse cleanly and invalid references or bounds are rejected.
+func TestParsePackEvents(t *testing.T) {
+	validJSON := `{
+		"version": 1,
+		"modules": {"events": true},
+		"personas": {
+			"host": {"name": "The Host", "instructions": "Ask sharp questions."}
+		},
+		"formulas": {
+			"work_dc": "10 + 2 * tier"
+		},
+		"events": {
+			"workshop": {
+				"label": "Workshop Montage",
+				"mode": "formula_scene",
+				"formula_key": "work_dc",
+				"stat_key": "craft",
+				"clock_key": "downtime",
+				"clock_cost": 4,
+				"success_outcome": {"ledger_summary": "Success!", "meter_key": "renown", "meter_delta": 1}
+			},
+			"interview": {
+				"label": "Patron Interview",
+				"mode": "persona_thread",
+				"persona_key": "host",
+				"max_turns": 6
+			}
+		}
+	}`
+	pack, err := Parse([]byte(validJSON))
+	if err != nil {
+		t.Fatalf("Parse valid events pack failed: %v", err)
+	}
+	if got := pack.Events["workshop"].EffectiveMaxTurns(); got != DefaultFormulaSceneMaxTurns {
+		t.Errorf("workshop EffectiveMaxTurns = %d, want %d", got, DefaultFormulaSceneMaxTurns)
+	}
+	if got := pack.Events["interview"].EffectiveMaxTurns(); got != 6 {
+		t.Errorf("interview EffectiveMaxTurns = %d, want 6", got)
+	}
+
+	invalidCases := map[string]string{
+		"bad_mode":         `{"events":{"e":{"label":"E","mode":"unknown"}}}`,
+		"missing_persona":  `{"events":{"e":{"label":"E","mode":"persona_thread","persona_key":"nope"}}}`,
+		"missing_formula":  `{"events":{"e":{"label":"E","mode":"formula_scene","formula_key":"nope"}}}`,
+		"clock_no_key":     `{"events":{"e":{"label":"E","mode":"formula_scene","clock_cost":2}}}`,
+		"negative_cost":    `{"events":{"e":{"label":"E","mode":"formula_scene","currency_key":"gold","currency_cost":-5}}}`,
+		"max_turns_exceed": `{"events":{"e":{"label":"E","mode":"persona_thread","max_turns":99}}}`,
+	}
+	for name, raw := range invalidCases {
+		if _, err := Parse([]byte(raw)); err == nil {
+			t.Errorf("case %s: expected Parse error, got nil", name)
+		}
+	}
+}

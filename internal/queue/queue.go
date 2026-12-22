@@ -39,6 +39,10 @@ const (
 	// alongside session transcripts. Enqueued whenever such a record is created
 	// or updated; a delete removes the embedding directly (no AI call needed).
 	JobEmbedCanon JobType = "embed_canon"
+	// JobAsyncEventTurn: resolve a between-session formula_scene narration or
+	// one turn of a turn-bounded persona_thread (#47). Always runs in the worker
+	// so the gateway never blocks on slow LLM calls.
+	JobAsyncEventTurn JobType = "async_event_turn"
 )
 
 // Job is a unit of asynchronous work. Payload is type-specific JSON.
@@ -100,6 +104,17 @@ type EmbedCanonPayload struct {
 	// SourceKind is "entity" (world_entities) or "character" (player_characters).
 	SourceKind string `json:"source_kind"`
 	SourceID   string `json:"source_id"`
+}
+
+// AsyncEventTurnPayload requests worker execution for one turn or final
+// resolution of a between-session async event (#47). TurnNumber makes the job
+// idempotent under at-least-once Redis delivery.
+type AsyncEventTurnPayload struct {
+	EventID    string `json:"event_id"`
+	GuildID    string `json:"guild_id"`
+	ChannelID  string `json:"channel_id"`
+	TurnNumber int    `json:"turn_number"`
+	Resolve    bool   `json:"resolve,omitempty"`
 }
 
 const (

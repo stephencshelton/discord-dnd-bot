@@ -456,6 +456,32 @@ func allCommandSpecs() []commandSpec {
 			},
 		}},
 
+		{dm: false, def: discord.SlashCommandCreate{
+			Name:        "event",
+			Description: "Run between-session downtime activities and persona threads",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "start",
+					Description: "Start a configured campaign event (formula scene or persona thread)",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{Name: "type", Description: "Event type key from your campaign pack", Required: true},
+						discord.ApplicationCommandOptionString{Name: "note", Description: "Optional opening note or approach for your character"},
+					},
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "list",
+					Description: "List configured event types and your recent between-session events",
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "cancel",
+					Description: "Cancel an active between-session event",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{Name: "event_id", Description: "Event UUID to cancel", Required: true},
+					},
+				},
+			},
+		}},
+
 		{dm: true, def: discord.SlashCommandCreate{
 			Name:        "feedback",
 			Description: "Send feedback to the bot team",
