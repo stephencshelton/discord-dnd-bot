@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
+	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
 	"github.com/stephencshelton/discord-dnd-bot/internal/discordfmt"
 	"github.com/stephencshelton/discord-dnd-bot/internal/logging"
+	"github.com/stephencshelton/discord-dnd-bot/internal/queue"
 )
 
 // activeCampaign resolves the guild's active campaign or returns a user-facing
@@ -346,8 +349,85 @@ func (g *Gateway) handleWorld(ctx context.Context, ic *ictx) error {
 		logging.FromContext(ctx, g.log).Info("world entity deleted",
 			"campaign", camp.ID, "kind", kind, "name", entity.Name, "user", ic.userID())
 		return ic.reply(fmt.Sprintf("🗑️ Deleted %s **%s**.", entityKindLabel(kind), entity.Name), false)
+
+	case "tick":
+		return g.handleWorldTick(ctx, ic, guildID, camp)
 	}
 	return fmt.Errorf("unknown world subcommand")
+}
+
+// handleWorldTick manually triggers one off-screen simulation tick for either a
+// specific front key or all active non-completed fronts in the active campaign.
+// Requires Manage Server / Administrator permission, syncs any pack-declared
+// fronts, atomically allocates tick epochs, and enqueues JobWorldTick jobs to
+// Redis so the gateway never blocks on slow LLM summarization.
+func (g *Gateway) handleWorldTick(ctx context.Context, ic *ictx, guildID string, camp *db.Campaign) error {
+	if ic.guildID() == "" {
+		return ic.reply("`/world tick` can only be used in a server.", true)
+	}
+	if !ic.canManageGuild() {
+		return ic.reply("You need **Manage Server** permission to run `/world tick`.", true)
+	}
+	if g.queue == nil {
+		return ic.reply("The background job queue is not configured on this gateway.", true)
+	}
+
+	// Defer before DB sync, epoch allocation, and Redis enqueues so we never
+	// risk missing Discord's 3-second initial response window.
+	if err := ic.ack(true); err != nil {
+		return err
+	}
+
+	pack, err := campaignpack.Parse(camp.Config)
+	if err != nil {
+		logging.FromContext(ctx, g.log).Error("world tick: parse campaign pack", "campaign", camp.ID, "err", err)
+		return ic.followup("The stored campaign config could not be parsed. Re-import a valid JSON pack with `/campaign-config import`.")
+	}
+
+	if _, err := g.store.SyncPackFronts(ctx, camp.ID, pack, time.Now().UTC()); err != nil {
+		logging.FromContext(ctx, g.log).Error("world tick: sync pack fronts", "campaign", camp.ID, "err", err)
+		return ic.followup("I couldn't sync fronts from the campaign pack. Please try again.")
+	}
+
+	frontKey := strings.TrimSpace(ic.optString("front"))
+	allocated, err := g.store.AllocateManualWorldTick(ctx, camp.ID, frontKey)
+	if err != nil {
+		logging.FromContext(ctx, g.log).Error("world tick: allocate tick epochs", "campaign", camp.ID, "front", frontKey, "err", err)
+		return ic.followup("I couldn't schedule the front tick. Please try again.")
+	}
+	if len(allocated) == 0 {
+		if frontKey != "" {
+			return ic.followup(fmt.Sprintf("No active (non-completed) front found with key `%s`.", frontKey))
+		}
+		return ic.followup("No active (non-completed) fronts to tick. Define fronts in your campaign pack and import via `/campaign-config import`.")
+	}
+
+	queued := 0
+	var names []string
+	for _, f := range allocated {
+		payload := queue.WorldTickPayload{
+			CampaignID: camp.ID.String(),
+			GuildID:    guildID,
+			ChannelID:  ic.channelID(),
+			FrontID:    f.ID.String(),
+			TickEpoch:  f.LastTickEpoch,
+		}
+		if err := g.queue.Enqueue(ctx, queue.JobWorldTick, payload); err != nil {
+			logging.FromContext(ctx, g.log).Error("world tick: enqueue job",
+				"campaign", camp.ID, "front_id", f.ID, "tick_epoch", f.LastTickEpoch, "err", err)
+			continue
+		}
+		queued++
+		names = append(names, fmt.Sprintf("`%s` (epoch %d)", f.Key, f.LastTickEpoch))
+	}
+	if queued == 0 {
+		return ic.followup("I couldn't enqueue any world tick jobs. Please try again.")
+	}
+
+	logging.FromContext(ctx, g.log).Info("world tick queued",
+		"campaign", camp.ID, "guild", guildID, "count", queued, "user", ic.userID())
+	return ic.followup(fmt.Sprintf("🌍 Queued **%d** world front tick%s: %s. Results will post shortly.",
+		queued, plural(queued, "", "s"), strings.Join(names, ", ")))
 }
 
 // worldMetaSummary renders a short "key: value" summary of an entity's

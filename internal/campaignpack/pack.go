@@ -83,6 +83,31 @@ const (
 	// filters and embed headings.
 	MaxCatalogCategoryLen = 64
 
+	// MaxFronts caps the number of off-screen fronts/groups declared in one
+	// campaign pack so scheduled ticks and Discord summaries stay bounded.
+	MaxFronts = 32
+
+	// MaxFrontTriggerRules caps conditional hook rules on a single front so
+	// one tick cannot fan out into unbounded proposals or ledger rows.
+	MaxFrontTriggerRules = 8
+
+	// DefaultFrontMaxProgress is the default progress ceiling for a front when
+	// max_progress is omitted.
+	DefaultFrontMaxProgress = 6
+
+	// MaxFrontProgress caps a front's progress ceiling so progress bars remain
+	// meaningful and readable.
+	MaxFrontProgress = 100
+
+	// MaxFrontGoalLen bounds a front's goal description.
+	MaxFrontGoalLen = 500
+
+	// MaxFrontHookTitleLen bounds a trigger rule's hook title.
+	MaxFrontHookTitleLen = 120
+
+	// MaxFrontHookSummaryLen bounds a trigger rule's hook summary.
+	MaxFrontHookSummaryLen = 500
+
 	// MaxKeyLen bounds map keys (module names, persona keys, formula names,
 	// approval policy kinds) so Discord summaries stay readable.
 	MaxKeyLen = 64
@@ -280,6 +305,70 @@ type CatalogSpec struct {
 	Recipes map[string]CatalogRecipeSpec `json:"recipes,omitempty"`
 }
 
+// FrontTriggerKind identifies when a front's conditional trigger rule fires.
+type FrontTriggerKind string
+
+const (
+	// FrontTriggerStalledFor fires when a front's consecutive stalled tick
+	// count reaches or exceeds Threshold.
+	FrontTriggerStalledFor FrontTriggerKind = "stalled_for"
+
+	// FrontTriggerProgressAt fires when a tick moves a front's progress across
+	// Threshold (previous_progress < Threshold && new_progress >= Threshold).
+	FrontTriggerProgressAt FrontTriggerKind = "progress_at"
+
+	// FrontTriggerStatusIs fires when a tick transitions a front into Status
+	// (previous_status != Status && new_status == Status).
+	FrontTriggerStatusIs FrontTriggerKind = "status_is"
+)
+
+// ValidFrontTriggerKind reports whether k is a recognized front trigger rule kind.
+func ValidFrontTriggerKind(k FrontTriggerKind) bool {
+	return k == FrontTriggerStalledFor || k == FrontTriggerProgressAt || k == FrontTriggerStatusIs
+}
+
+// validFrontTriggerStatus reports whether s is a recognized world front status
+// value for status_is trigger rules.
+func validFrontTriggerStatus(s string) bool {
+	switch s {
+	case "advancing", "stalled", "crisis", "completed":
+		return true
+	default:
+		return false
+	}
+}
+
+// FrontTriggerRuleSpec declares one conditional hook rule on a campaign front.
+type FrontTriggerRuleSpec struct {
+	Kind        FrontTriggerKind `json:"kind"`
+	Threshold   int              `json:"threshold,omitempty"`
+	Status      string           `json:"status,omitempty"`
+	HookTitle   string           `json:"hook_title"`
+	HookSummary string           `json:"hook_summary,omitempty"`
+}
+
+// FrontSpec declares an off-screen front/group in a campaign pack (#50).
+// Zero hardcoded setting flavor lives in the simulator; campaigns author their
+// own fronts, formulas, schedules, and trigger rules here.
+type FrontSpec struct {
+	Name                  string                 `json:"name"`
+	Goal                  string                 `json:"goal,omitempty"`
+	MaxProgress           int                    `json:"max_progress,omitempty"`
+	DifficultyFormula     string                 `json:"difficulty_formula,omitempty"`
+	Modifier              int                    `json:"modifier,omitempty"`
+	ScheduleIntervalHours int                    `json:"schedule_interval_hours,omitempty"`
+	TriggerRules          []FrontTriggerRuleSpec `json:"trigger_rules,omitempty"`
+}
+
+// EffectiveMaxProgress returns the front's progress ceiling, defaulting to
+// DefaultFrontMaxProgress when unset.
+func (f FrontSpec) EffectiveMaxProgress() int {
+	if f.MaxProgress > 0 {
+		return f.MaxProgress
+	}
+	return DefaultFrontMaxProgress
+}
+
 // Pack is the root declarative configuration stored in campaigns.config.
 type Pack struct {
 	Version          int                      `json:"version,omitempty"`
@@ -290,6 +379,7 @@ type Pack struct {
 	ApprovalPolicies map[string]ApprovalMode  `json:"approval_policies,omitempty"`
 	Events           map[string]EventTypeSpec `json:"events,omitempty"`
 	Catalog          *CatalogSpec             `json:"catalog,omitempty"`
+	Fronts           map[string]FrontSpec     `json:"fronts,omitempty"`
 }
 
 // Default returns a valid empty v1 campaign pack.
@@ -419,6 +509,18 @@ func Validate(p *Pack) error {
 
 	if p.Catalog != nil {
 		if err := validateCatalog(p, p.Catalog); err != nil {
+			return err
+		}
+	}
+
+	if len(p.Fronts) > MaxFronts {
+		return fmt.Errorf("too many fronts (%d > %d)", len(p.Fronts), MaxFronts)
+	}
+	for _, k := range sortedKeys(p.Fronts) {
+		if err := validateKey("front", k); err != nil {
+			return err
+		}
+		if err := validateFront(p, k, p.Fronts[k]); err != nil {
 			return err
 		}
 	}
@@ -782,6 +884,65 @@ func validateCatalog(p *Pack, c *CatalogSpec) error {
 		}
 		if len(r.OutputItemRef) > MaxKeyLen {
 			return fmt.Errorf("catalog recipe %q: output_item_ref exceeds max length (%d > %d)", k, len(r.OutputItemRef), MaxKeyLen)
+		}
+	}
+	return nil
+}
+
+func validateFront(p *Pack, key string, f FrontSpec) error {
+	if strings.TrimSpace(f.Name) == "" {
+		return fmt.Errorf("front %q: name must not be empty", key)
+	}
+	if n := utf8.RuneCountInString(f.Name); n > MaxPersonaNameLen {
+		return fmt.Errorf("front %q: name exceeds max length (%d > %d)", key, n, MaxPersonaNameLen)
+	}
+	if n := utf8.RuneCountInString(f.Goal); n > MaxFrontGoalLen {
+		return fmt.Errorf("front %q: goal exceeds max length (%d > %d)", key, n, MaxFrontGoalLen)
+	}
+	if f.MaxProgress < 0 || f.MaxProgress > MaxFrontProgress {
+		return fmt.Errorf("front %q: max_progress %d out of range [0, %d]", key, f.MaxProgress, MaxFrontProgress)
+	}
+	if f.DifficultyFormula != "" {
+		if err := validateKey("front difficulty_formula", f.DifficultyFormula); err != nil {
+			return fmt.Errorf("front %q: %w", key, err)
+		}
+		if _, ok := p.Formulas[f.DifficultyFormula]; !ok {
+			return fmt.Errorf("front %q: difficulty_formula %q is not defined in formulas", key, f.DifficultyFormula)
+		}
+	}
+	if f.ScheduleIntervalHours < 0 {
+		return fmt.Errorf("front %q: schedule_interval_hours must be >= 0 (got %d)", key, f.ScheduleIntervalHours)
+	}
+	if len(f.TriggerRules) > MaxFrontTriggerRules {
+		return fmt.Errorf("front %q: too many trigger_rules (%d > %d)", key, len(f.TriggerRules), MaxFrontTriggerRules)
+	}
+	maxProg := f.EffectiveMaxProgress()
+	for idx, r := range f.TriggerRules {
+		if !ValidFrontTriggerKind(r.Kind) {
+			return fmt.Errorf("front %q: trigger_rules[%d]: invalid kind %q", key, idx, r.Kind)
+		}
+		switch r.Kind {
+		case FrontTriggerStalledFor:
+			if r.Threshold < 1 {
+				return fmt.Errorf("front %q: trigger_rules[%d]: threshold must be >= 1 for %q (got %d)", key, idx, r.Kind, r.Threshold)
+			}
+		case FrontTriggerProgressAt:
+			if r.Threshold < 1 || r.Threshold > maxProg {
+				return fmt.Errorf("front %q: trigger_rules[%d]: threshold %d out of range [1, %d] for %q", key, idx, r.Threshold, maxProg, r.Kind)
+			}
+		case FrontTriggerStatusIs:
+			if !validFrontTriggerStatus(r.Status) {
+				return fmt.Errorf("front %q: trigger_rules[%d]: invalid status %q for %q", key, idx, r.Status, r.Kind)
+			}
+		}
+		if strings.TrimSpace(r.HookTitle) == "" {
+			return fmt.Errorf("front %q: trigger_rules[%d]: hook_title must not be empty", key, idx)
+		}
+		if n := utf8.RuneCountInString(r.HookTitle); n > MaxFrontHookTitleLen {
+			return fmt.Errorf("front %q: trigger_rules[%d]: hook_title exceeds max length (%d > %d)", key, idx, n, MaxFrontHookTitleLen)
+		}
+		if n := utf8.RuneCountInString(r.HookSummary); n > MaxFrontHookSummaryLen {
+			return fmt.Errorf("front %q: trigger_rules[%d]: hook_summary exceeds max length (%d > %d)", key, idx, n, MaxFrontHookSummaryLen)
 		}
 	}
 	return nil

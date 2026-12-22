@@ -252,6 +252,16 @@ func allCommandSpecs() []commandSpec {
 						discord.ApplicationCommandOptionString{Name: "name", Description: "Which entry to delete", Required: true, Autocomplete: true},
 					},
 				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "tick",
+					Description: "Advance off-screen campaign fronts (DM / Manage Server only)",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{
+							Name:        "front",
+							Description: "Specific front key to tick (omit to tick all active fronts)",
+						},
+					},
+				},
 			},
 		}},
 
