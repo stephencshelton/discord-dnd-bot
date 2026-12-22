@@ -20,6 +20,7 @@ import (
 	"github.com/stephencshelton/discord-dnd-bot/internal/logging"
 	"github.com/stephencshelton/discord-dnd-bot/internal/queue"
 	"github.com/stephencshelton/discord-dnd-bot/internal/storage"
+	"github.com/stephencshelton/discord-dnd-bot/internal/vtt"
 )
 
 func main() {
@@ -69,13 +70,14 @@ func main() {
 		os.Exit(1)
 	}
 
-	// --- health/metrics server ---
+	// --- health/metrics + VTT bridge HTTP server ---
 	health := httpserver.New(cfg.HTTPAddr, log, func(hctx context.Context) error {
 		if err := q.Ping(hctx); err != nil {
 			return err
 		}
 		return gw.Ready(hctx)
 	})
+	health.Handle("/api/vtt/v1/", vtt.NewHandler(store, log))
 	go func() {
 		if err := health.Start(ctx); err != nil {
 			log.Error("health server", "err", err)
