@@ -16,6 +16,7 @@ import (
 	"layeh.com/gopus"
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/audio"
+	"github.com/stephencshelton/discord-dnd-bot/internal/db"
 	"github.com/stephencshelton/discord-dnd-bot/internal/metrics"
 	"github.com/stephencshelton/discord-dnd-bot/internal/queue"
 )
@@ -677,6 +678,18 @@ func (m *voiceManager) resumeActive(ctx context.Context) {
 		m.g.log.Error("list recording sessions for resume", "err", err)
 		return
 	}
+	m.resumeSessions(ctx, sessions, m.g.storage.List, m.join)
+}
+
+// resumeSessions resumes each recording session after listing its existing
+// chunks in storage. Extracted from resumeActive so the storage-error
+// fail-safe can be unit-tested without live DB, S3, or Discord connections.
+func (m *voiceManager) resumeSessions(
+	ctx context.Context,
+	sessions []db.Session,
+	listChunks func(context.Context, string) ([]string, error),
+	join func(guildID, channelID, sessionID string, startSeq int) error,
+) {
 	for _, sess := range sessions {
 		if sess.VoiceChannelID == "" {
 			m.g.log.Warn("cannot resume session with no voice channel; leaving for reaper",
@@ -692,11 +705,18 @@ func (m *voiceManager) resumeActive(ctx context.Context) {
 		if prefix == "" {
 			prefix = chunkPrefixFor(sess.GuildID, sess.ID.String())
 		}
-		lastSeq := 0
-		if keys, lerr := m.g.storage.List(ctx, prefix); lerr == nil {
-			lastSeq = maxChunkSeq(keys)
+		keys, lerr := listChunks(ctx, prefix)
+		if lerr != nil {
+			// Refuse to resume with startSeq=0 when storage cannot be listed:
+			// numbering from chunk-000001.pcm would overwrite pre-restart audio.
+			// Leaving the session unresumed lets the reaper finalize it once
+			// storage recovers.
+			m.g.log.Warn("resume: list chunks failed; leaving for reaper",
+				"session", sess.ID, "guild", sess.GuildID, "prefix", prefix, "err", lerr)
+			continue
 		}
-		if err := m.join(sess.GuildID, sess.VoiceChannelID, sess.ID.String(), lastSeq); err != nil {
+		lastSeq := maxChunkSeq(keys)
+		if err := join(sess.GuildID, sess.VoiceChannelID, sess.ID.String(), lastSeq); err != nil {
 			m.g.log.Warn("failed to resume recording; leaving for reaper",
 				"session", sess.ID, "guild", sess.GuildID, "channel", sess.VoiceChannelID, "err", err)
 			continue

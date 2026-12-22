@@ -1,10 +1,17 @@
 package gateway
 
 import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
 	"testing"
+
+	"github.com/google/uuid"
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/audio"
 	"github.com/stephencshelton/discord-dnd-bot/internal/config"
+	"github.com/stephencshelton/discord-dnd-bot/internal/db"
 )
 
 // newAnchoredRecording builds a recording with a single pre-anchored stream so
@@ -134,5 +141,121 @@ func TestMixFrameStartSeqOffsetsChunkNumbering(t *testing.T) {
 	r.mixFrame("userA", 0, frame)
 	if got := r.tracks["userA"].chunkSeq; got != 6 {
 		t.Fatalf("resumed track chunkSeq = %d, want 6 (startSeq+1)", got)
+	}
+}
+
+func TestResumeSessionsListErrorSkipsJoin(t *testing.T) {
+	// If object storage List fails during startup resume, we must NOT fall back
+	// to startSeq=0 (which would overwrite pre-restart chunk-000001.pcm). The
+	// failed session is skipped for the reaper while other sessions still resume.
+	vm := newVoiceManager(&Gateway{log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	failedID := uuid.New()
+	healthyID := uuid.New()
+
+	sessions := []db.Session{
+		{
+			ID:             failedID,
+			GuildID:        "100",
+			VoiceChannelID: "200",
+			ChunkPrefix:    "sessions/100/" + failedID.String() + "/chunks",
+		},
+		{
+			ID:             healthyID,
+			GuildID:        "101",
+			VoiceChannelID: "201",
+			ChunkPrefix:    "sessions/101/" + healthyID.String() + "/chunks",
+		},
+	}
+
+	type joinCall struct {
+		guildID, channelID, sessionID string
+		startSeq                      int
+	}
+	var joined []joinCall
+
+	listFn := func(_ context.Context, prefix string) ([]string, error) {
+		if prefix == sessions[0].ChunkPrefix {
+			return nil, errors.New("s3 timeout")
+		}
+		return []string{
+			prefix + "/userA/chunk-000003.pcm",
+			prefix + "/userB/chunk-000007.pcm",
+		}, nil
+	}
+	joinFn := func(guildID, channelID, sessionID string, startSeq int) error {
+		joined = append(joined, joinCall{guildID, channelID, sessionID, startSeq})
+		return nil
+	}
+
+	vm.resumeSessions(context.Background(), sessions, listFn, joinFn)
+
+	if len(joined) != 1 {
+		t.Fatalf("join called %d times, want 1 (failed List must skip join)", len(joined))
+	}
+	got := joined[0]
+	if got.sessionID != healthyID.String() || got.guildID != "101" || got.channelID != "201" || got.startSeq != 7 {
+		t.Fatalf("joined = %+v, want healthy session %s with startSeq=7", got, healthyID)
+	}
+}
+
+func TestResumeSessionsPassesMaxChunkSeq(t *testing.T) {
+	// A successful List must pass maxChunkSeq(keys) to join (including 0 when
+	// no chunks exist yet), and derive the default chunk prefix when ChunkPrefix
+	// is empty on the session row.
+	vm := newVoiceManager(&Gateway{log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	withChunksID := uuid.New()
+	emptyID := uuid.New()
+
+	sessions := []db.Session{
+		{
+			ID:             withChunksID,
+			GuildID:        "300",
+			VoiceChannelID: "400",
+		},
+		{
+			ID:             emptyID,
+			GuildID:        "301",
+			VoiceChannelID: "401",
+			ChunkPrefix:    "sessions/301/" + emptyID.String() + "/chunks",
+		},
+	}
+
+	var listedPrefixes []string
+	type joinCall struct {
+		guildID, channelID, sessionID string
+		startSeq                      int
+	}
+	var joined []joinCall
+
+	expectedDefaultPrefix := chunkPrefixFor("300", withChunksID.String())
+	listFn := func(_ context.Context, prefix string) ([]string, error) {
+		listedPrefixes = append(listedPrefixes, prefix)
+		if prefix == expectedDefaultPrefix {
+			return []string{
+				prefix + "/userA/chunk-000002.pcm",
+				prefix + "/userB/chunk-000012.pcm",
+				prefix + "/userA/chunk-000005.pcm",
+			}, nil
+		}
+		return nil, nil
+	}
+	joinFn := func(guildID, channelID, sessionID string, startSeq int) error {
+		joined = append(joined, joinCall{guildID, channelID, sessionID, startSeq})
+		return nil
+	}
+
+	vm.resumeSessions(context.Background(), sessions, listFn, joinFn)
+
+	if len(listedPrefixes) != 2 || listedPrefixes[0] != expectedDefaultPrefix || listedPrefixes[1] != sessions[1].ChunkPrefix {
+		t.Fatalf("listedPrefixes = %v, want [%s %s]", listedPrefixes, expectedDefaultPrefix, sessions[1].ChunkPrefix)
+	}
+	if len(joined) != 2 {
+		t.Fatalf("join called %d times, want 2", len(joined))
+	}
+	if joined[0].sessionID != withChunksID.String() || joined[0].startSeq != 12 {
+		t.Fatalf("joined[0] = %+v, want session %s startSeq=12", joined[0], withChunksID)
+	}
+	if joined[1].sessionID != emptyID.String() || joined[1].startSeq != 0 {
+		t.Fatalf("joined[1] = %+v, want session %s startSeq=0", joined[1], emptyID)
 	}
 }
