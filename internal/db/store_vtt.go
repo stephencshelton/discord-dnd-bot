@@ -24,7 +24,7 @@ var _ vtt.Store = (*Store)(nil)
 // negative currency reservations in the outbox.
 const vttDispatchLease = 5 * time.Minute
 
-const vttTokenCols = `id, campaign_id, label, token_hash, revoked_at, last_used_at, created_at`
+const vttBridgeAuthCols = `id, campaign_id, label, token_hash, revoked_at, last_used_at, created_at`
 
 const vttSnapshotCols = `id, campaign_id, external_actor_id, discord_user_id, name,
 	COALESCE(system_data, '{}'::jsonb), version, synced_at`
@@ -99,7 +99,7 @@ func (s *Store) CreateBridgeToken(ctx context.Context, campaignID uuid.UUID, lab
 	tok, err := scanBridgeToken(s.db.Pool.QueryRow(ctx,
 		`INSERT INTO vtt_bridge_tokens (campaign_id, label, token_hash)
 		 VALUES ($1, $2, $3)
-		 RETURNING `+vttTokenCols,
+		 RETURNING `+vttBridgeAuthCols,
 		campaignID, strings.TrimSpace(label), tokenHash))
 	if err != nil {
 		return nil, fmt.Errorf("create vtt bridge token: %w", err)
@@ -131,7 +131,7 @@ func (s *Store) LookupActiveBridgeToken(ctx context.Context, tokenHash string) (
 		`UPDATE vtt_bridge_tokens
 		 SET last_used_at = now()
 		 WHERE token_hash = $1 AND revoked_at IS NULL
-		 RETURNING `+vttTokenCols,
+		 RETURNING `+vttBridgeAuthCols,
 		tokenHash))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, vtt.ErrNotFound
