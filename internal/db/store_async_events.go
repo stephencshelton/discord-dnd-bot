@@ -24,6 +24,7 @@ type AsyncEvent struct {
 	ChannelID      string
 	TurnCount      int
 	MaxTurns       int
+	NextTurnSeq    int
 	State          map[string]any
 	IdempotencyKey string
 	ExpiresAt      time.Time
@@ -44,7 +45,7 @@ type AsyncEventTurn struct {
 }
 
 const asyncEventCols = `id, campaign_id, character_id, user_id, event_type_key, mode, status,
-	COALESCE(thread_id, ''), channel_id, turn_count, max_turns, state, idempotency_key,
+	COALESCE(thread_id, ''), channel_id, turn_count, max_turns, next_turn_seq, state, idempotency_key,
 	expires_at, created_at, updated_at, completed_at`
 
 const asyncEventTurnCols = `id, event_id, turn_number, role, content, metadata, created_at`
@@ -54,7 +55,7 @@ func scanAsyncEvent(row pgx.Row) (*AsyncEvent, error) {
 	var stateBytes []byte
 	err := row.Scan(
 		&e.ID, &e.CampaignID, &e.CharacterID, &e.UserID, &e.EventTypeKey, &e.Mode, &e.Status,
-		&e.ThreadID, &e.ChannelID, &e.TurnCount, &e.MaxTurns, &stateBytes, &e.IdempotencyKey,
+		&e.ThreadID, &e.ChannelID, &e.TurnCount, &e.MaxTurns, &e.NextTurnSeq, &stateBytes, &e.IdempotencyKey,
 		&e.ExpiresAt, &e.CreatedAt, &e.UpdatedAt, &e.CompletedAt,
 	)
 	if err != nil {
@@ -227,6 +228,112 @@ func (s *Store) SetAsyncEventThread(ctx context.Context, id uuid.UUID, threadID 
 		return fmt.Errorf("set async event thread %s: %w", id, err)
 	}
 	return nil
+}
+
+// ReservedEventTurn reports the atomically allocated sequence numbers from
+// ReserveAsyncEventTurn so concurrent player messages and in-flight worker jobs
+// can never collide on async_event_turns(event_id, turn_number).
+type ReservedEventTurn struct {
+	Event       AsyncEvent
+	PlayerSeq   int
+	WorkerSeq   int
+	ShouldClose bool
+}
+
+// ReserveAsyncEventTurn locks the parent async_events row FOR UPDATE, verifies
+// the event is non-terminal and unexpired, optionally inserts a player turn,
+// allocates a strictly disjoint worker turn_number from next_turn_seq, and
+// updates turn_count/status inside one Postgres transaction.
+//
+// Returns reserved=nil, ok=false when the event is no longer eligible (terminal,
+// resolving, expired, or at max_turns).
+func (s *Store) ReserveAsyncEventTurn(
+	ctx context.Context,
+	eventID uuid.UUID,
+	playerContent string,
+	incrementTurnCount bool,
+	forceResolve bool,
+	now time.Time,
+) (*ReservedEventTurn, bool, error) {
+	tx, err := s.db.Pool.Begin(ctx)
+	if err != nil {
+		return nil, false, fmt.Errorf("begin reserve async event turn: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	ev, err := scanAsyncEvent(tx.QueryRow(ctx,
+		`SELECT `+asyncEventCols+` FROM async_events WHERE id=$1 FOR UPDATE`, eventID,
+	))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("lock async event %s: %w", eventID, err)
+	}
+
+	if ev.Status != "pending" && ev.Status != "active" {
+		return nil, false, nil
+	}
+	if !ev.ExpiresAt.IsZero() && !now.Before(ev.ExpiresAt) {
+		_, _ = tx.Exec(ctx,
+			`UPDATE async_events SET status='expired', updated_at=now(), completed_at=COALESCE(completed_at, now()) WHERE id=$1`,
+			eventID,
+		)
+		_ = tx.Commit(ctx)
+		return nil, false, nil
+	}
+	if incrementTurnCount && ev.TurnCount >= ev.MaxTurns {
+		return nil, false, nil
+	}
+
+	seq := ev.NextTurnSeq
+	if seq < 1 {
+		seq = 1
+	}
+	playerSeq := 0
+	if playerContent != "" {
+		playerSeq = seq
+		seq++
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO async_event_turns (id, event_id, turn_number, role, content, metadata)
+			 VALUES ($1, $2, $3, 'player', $4, '{}'::jsonb)`,
+			uuid.New(), eventID, playerSeq, playerContent,
+		); err != nil {
+			return nil, false, fmt.Errorf("insert player turn %d: %w", playerSeq, err)
+		}
+	}
+	workerSeq := seq
+	seq++
+
+	nextTurnCount := ev.TurnCount
+	if incrementTurnCount {
+		nextTurnCount++
+	}
+	shouldClose := forceResolve || nextTurnCount >= ev.MaxTurns
+	nextStatus := "active"
+	if shouldClose {
+		nextStatus = "resolving"
+	}
+
+	updated, err := scanAsyncEvent(tx.QueryRow(ctx,
+		`UPDATE async_events
+		 SET status=$2, turn_count=$3, next_turn_seq=$4, updated_at=now()
+		 WHERE id=$1
+		 RETURNING `+asyncEventCols,
+		eventID, nextStatus, nextTurnCount, seq,
+	))
+	if err != nil {
+		return nil, false, fmt.Errorf("update reserved async event %s: %w", eventID, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, false, fmt.Errorf("commit reserve async event turn: %w", err)
+	}
+	return &ReservedEventTurn{
+		Event:       *updated,
+		PlayerSeq:   playerSeq,
+		WorkerSeq:   workerSeq,
+		ShouldClose: shouldClose,
+	}, true, nil
 }
 
 // TransitionAsyncEventStatus conditionally moves an async event from fromStatus

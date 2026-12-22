@@ -151,10 +151,12 @@ type fakeCostStore struct {
 	spendCalls    int
 	refundCalls   int
 	currencyCalls int
+	mutationCalls int
 	spendErr      error
 	currencyErr   error
 	lastSpendIdem string
 	lastRefIdem   string
+	lastRefundMut vtt.Mutation
 }
 
 func (f *fakeCostStore) SpendClock(_ context.Context, _ uuid.UUID, _ string, _ int64, _, _, _, idem string) (*trackers.Clock, *trackers.LedgerEntry, error) {
@@ -180,8 +182,44 @@ func (f *fakeCostStore) EnqueueCurrencySpend(_ context.Context, _ vtt.Mutation) 
 	return &vtt.Mutation{ID: uuid.New()}, nil
 }
 
-func (f *fakeCostStore) EnqueueMutation(_ context.Context, _ vtt.Mutation) (*vtt.Mutation, error) {
+func (f *fakeCostStore) EnqueueMutation(_ context.Context, m vtt.Mutation) (*vtt.Mutation, error) {
+	f.mutationCalls++
+	f.lastRefundMut = m
 	return &vtt.Mutation{ID: uuid.New()}, nil
+}
+
+// TestRefundCostsRestoresClockAndCurrency verifies that RefundCosts restores
+// both startup clock spend and VTT currency spend using deterministic
+// idempotency keys when enqueue fails after ChargeCosts.
+func TestRefundCostsRestoresClockAndCurrency(t *testing.T) {
+	store := &fakeCostStore{}
+	campID := uuid.New()
+	evID := uuid.New()
+	spec := campaignpack.EventTypeSpec{
+		Label:        "Sponsor Audition",
+		Mode:         campaignpack.EventModePersonaThread,
+		ClockKey:     "downtime",
+		ClockCost:    4,
+		CurrencyKey:  "gold",
+		CurrencyCost: 50,
+	}
+
+	if err := RefundCosts(context.Background(), store, campID, evID, "u1", "actor-1", "audition", spec); err != nil {
+		t.Fatalf("RefundCosts unexpected error: %v", err)
+	}
+	if store.refundCalls != 1 {
+		t.Fatalf("clock refund calls = %d, want 1", store.refundCalls)
+	}
+	if store.mutationCalls != 1 {
+		t.Fatalf("currency refund mutation calls = %d, want 1", store.mutationCalls)
+	}
+	if store.lastRefundMut.CurrencyDelta != 50 || store.lastRefundMut.CurrencyKey != "gold" {
+		t.Fatalf("unexpected currency refund mutation: %+v", store.lastRefundMut)
+	}
+	wantIdem := "event:" + evID.String() + ":currency_refund"
+	if store.lastRefundMut.IdempotencyKey != wantIdem {
+		t.Fatalf("currency refund idempotency_key = %q, want %q", store.lastRefundMut.IdempotencyKey, wantIdem)
+	}
 }
 
 // TestChargeCostsRefundsClockOnCurrencyFailure verifies atomic cost gating:

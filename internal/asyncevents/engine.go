@@ -274,11 +274,14 @@ func ChargeCosts(
 
 	if spec.CurrencyCost > 0 && spec.CurrencyKey != "" {
 		if strings.TrimSpace(externalActorID) == "" {
-			if clockCharged {
-				_ = RefundClockCost(ctx, store, campaignID, eventID, userID, eventKey, spec)
-			}
-			return fmt.Errorf("event %q requires %d %s, but no synced VTT character sheet was found for your Discord account",
+			baseErr := fmt.Errorf("event %q requires %d %s, but no synced VTT character sheet was found for your Discord account",
 				eventKey, spec.CurrencyCost, spec.CurrencyKey)
+			if clockCharged {
+				if rerr := RefundClockCost(ctx, store, campaignID, eventID, userID, eventKey, spec); rerr != nil {
+					return errors.Join(baseErr, fmt.Errorf("refund clock cost: %w", rerr))
+				}
+			}
+			return baseErr
 		}
 		_, err := store.EnqueueCurrencySpend(ctx, vtt.Mutation{
 			CampaignID:      campaignID,
@@ -295,10 +298,13 @@ func ChargeCosts(
 			IdempotencyKey: fmt.Sprintf("event:%s:currency_cost", eventID),
 		})
 		if err != nil {
+			baseErr := fmt.Errorf("charge currency %q (%d): %w", spec.CurrencyKey, spec.CurrencyCost, err)
 			if clockCharged {
-				_ = RefundClockCost(ctx, store, campaignID, eventID, userID, eventKey, spec)
+				if rerr := RefundClockCost(ctx, store, campaignID, eventID, userID, eventKey, spec); rerr != nil {
+					return errors.Join(baseErr, fmt.Errorf("refund clock cost: %w", rerr))
+				}
 			}
-			return fmt.Errorf("charge currency %q (%d): %w", spec.CurrencyKey, spec.CurrencyCost, err)
+			return baseErr
 		}
 	}
 	return nil
@@ -322,6 +328,55 @@ func RefundClockCost(
 	idem := fmt.Sprintf("event:%s:clock_refund", eventID)
 	_, _, err := store.TickClock(ctx, campaignID, spec.ClockKey, spec.ClockCost, userID, "async_event", reason, idem)
 	return err
+}
+
+// RefundCurrencyCost enqueues an idempotent positive currency credit to restore
+// a startup currency debit if event setup/enqueue fails after ChargeCosts.
+func RefundCurrencyCost(
+	ctx context.Context,
+	store CostStore,
+	campaignID uuid.UUID,
+	eventID uuid.UUID,
+	userID string,
+	externalActorID string,
+	eventKey string,
+	spec campaignpack.EventTypeSpec,
+) error {
+	if spec.CurrencyCost <= 0 || spec.CurrencyKey == "" || strings.TrimSpace(externalActorID) == "" {
+		return nil
+	}
+	_, err := store.EnqueueMutation(ctx, vtt.Mutation{
+		CampaignID:      campaignID,
+		ExternalActorID: externalActorID,
+		DiscordUserID:   userID,
+		Kind:            vtt.MutationAdjustCurrency,
+		CurrencyKey:     spec.CurrencyKey,
+		CurrencyDelta:   spec.CurrencyCost,
+		Payload: map[string]any{
+			"currency": spec.CurrencyKey,
+			"delta":    spec.CurrencyCost,
+			"reason":   fmt.Sprintf("refund failed async event %s start", eventKey),
+		},
+		IdempotencyKey: fmt.Sprintf("event:%s:currency_refund", eventID),
+	})
+	return err
+}
+
+// RefundCosts restores both clock and currency startup costs idempotently when
+// event setup or queue enqueue fails after ChargeCosts succeeded.
+func RefundCosts(
+	ctx context.Context,
+	store CostStore,
+	campaignID uuid.UUID,
+	eventID uuid.UUID,
+	userID string,
+	externalActorID string,
+	eventKey string,
+	spec campaignpack.EventTypeSpec,
+) error {
+	clockErr := RefundClockCost(ctx, store, campaignID, eventID, userID, eventKey, spec)
+	currErr := RefundCurrencyCost(ctx, store, campaignID, eventID, userID, externalActorID, eventKey, spec)
+	return errors.Join(clockErr, currErr)
 }
 
 // OutcomeStore is the persistence surface needed to emit event outcomes under

@@ -16,7 +16,10 @@ import (
 	"github.com/stephencshelton/discord-dnd-bot/internal/asyncevents"
 	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
+	"github.com/stephencshelton/discord-dnd-bot/internal/logging"
 	"github.com/stephencshelton/discord-dnd-bot/internal/queue"
+	"github.com/stephencshelton/discord-dnd-bot/internal/trackers"
+	"github.com/stephencshelton/discord-dnd-bot/internal/vtt"
 )
 
 const (
@@ -44,6 +47,7 @@ func (g *Gateway) handleEvent(ctx context.Context, ic *ictx) error {
 }
 
 func (g *Gateway) handleEventStart(ctx context.Context, ic *ictx) error {
+	log := logging.FromContext(ctx, g.logger())
 	camp, err := g.activeCampaign(ctx, ic.guildID())
 	if err != nil {
 		return err
@@ -120,7 +124,8 @@ func (g *Gateway) handleEventStart(ctx context.Context, ic *ictx) error {
 
 	if err := asyncevents.ChargeCosts(ctx, g.store, camp.ID, ev.ID, ic.userID(), externalActorID, typeKey, spec); err != nil {
 		_, _, _ = g.store.TransitionAsyncEventStatus(ctx, ev.ID, ev.Status, string(asyncevents.StatusCancelled), ev.TurnCount, ev.State)
-		return ic.followup(fmt.Sprintf("Could not start **%s**: %s", spec.Label, err.Error()))
+		log.Warn("async event cost check failed", "event_id", ev.ID, "event_type", typeKey, "err", err)
+		return ic.followup(formatCostError(spec, err))
 	}
 
 	postChannel := targetChannel
@@ -133,32 +138,31 @@ func (g *Gateway) handleEventStart(ctx context.Context, ic *ictx) error {
 		}
 	}
 
-	openingTurn := 1
-	if note != "" {
-		_, _, _ = g.store.AppendAsyncEventTurn(ctx, db.AsyncEventTurn{
-			EventID:    ev.ID,
-			TurnNumber: openingTurn,
-			Role:       string(asyncevents.TurnRolePlayer),
-			Content:    note,
-		})
-		openingTurn = 2
+	incrementTurn := spec.Mode == campaignpack.EventModePersonaThread
+	forceResolve := spec.Mode == campaignpack.EventModeFormulaScene
+	reserved, ok, err := g.store.ReserveAsyncEventTurn(ctx, ev.ID, note, incrementTurn, forceResolve, now)
+	if err != nil || !ok {
+		if rerr := asyncevents.RefundCosts(ctx, g.store, camp.ID, ev.ID, ic.userID(), externalActorID, typeKey, spec); rerr != nil {
+			log.Error("failed to refund async event costs after reserve failure", "event_id", ev.ID, "err", rerr)
+		}
+		_, _, _ = g.store.TransitionAsyncEventStatus(ctx, ev.ID, ev.Status, string(asyncevents.StatusCancelled), ev.TurnCount, ev.State)
+		if err != nil {
+			return fmt.Errorf("reserve opening turn: %w", err)
+		}
+		return ic.followup("Could not start the event right now. Please try again.")
 	}
-
-	nextTurnCount := 0
-	if spec.Mode == campaignpack.EventModePersonaThread {
-		nextTurnCount = 1
-	}
-	_, _, _ = g.store.TransitionAsyncEventStatus(ctx, ev.ID, ev.Status, string(asyncevents.StatusActive), nextTurnCount, ev.State)
 
 	if err := g.queue.Enqueue(ctx, queue.JobAsyncEventTurn, queue.AsyncEventTurnPayload{
 		EventID:    ev.ID.String(),
 		GuildID:    ic.guildID(),
 		ChannelID:  postChannel,
-		TurnNumber: openingTurn,
-		Resolve:    spec.Mode == campaignpack.EventModeFormulaScene,
+		TurnNumber: reserved.WorkerSeq,
+		Resolve:    reserved.ShouldClose,
 	}); err != nil {
-		_ = asyncevents.RefundClockCost(ctx, g.store, camp.ID, ev.ID, ic.userID(), typeKey, spec)
-		_, _, _ = g.store.TransitionAsyncEventStatus(ctx, ev.ID, string(asyncevents.StatusActive), string(asyncevents.StatusCancelled), nextTurnCount, ev.State)
+		if rerr := asyncevents.RefundCosts(ctx, g.store, camp.ID, ev.ID, ic.userID(), externalActorID, typeKey, spec); rerr != nil {
+			log.Error("failed to refund async event costs after enqueue failure", "event_id", ev.ID, "err", rerr)
+		}
+		_, _, _ = g.store.TransitionAsyncEventStatus(ctx, ev.ID, reserved.Event.Status, string(asyncevents.StatusCancelled), reserved.Event.TurnCount, reserved.Event.State)
 		return fmt.Errorf("enqueue async_event_turn: %w", err)
 	}
 
@@ -187,7 +191,7 @@ func (g *Gateway) handleEventList(ctx context.Context, ic *ictx) error {
 	if err != nil {
 		return fmt.Errorf("list async events: %w", err)
 	}
-	return ic.reply(formatEventList(pack, recent), true)
+	return ic.replyLong(formatEventList(pack, recent), true)
 }
 
 func (g *Gateway) handleEventCancel(ctx context.Context, ic *ictx) error {
@@ -220,12 +224,14 @@ func (g *Gateway) handleEventCancel(ctx context.Context, ic *ictx) error {
 }
 
 // handleEventThreadMessage intercepts guild messages sent inside an active
-// persona_thread event, validates turn bounds, persists the player turn, and
-// immediately enqueues a worker job without blocking the gateway.
+// persona_thread event, atomically reserves the player+worker turn sequence
+// numbers under a row lock, and immediately enqueues a worker job without
+// blocking the gateway.
 func (g *Gateway) handleEventThreadMessage(ctx context.Context, guildID string, e *events.MessageCreate) bool {
 	if g.store == nil || g.queue == nil || e == nil {
 		return false
 	}
+	log := logging.FromContext(ctx, g.logger())
 	threadID := e.ChannelID.String()
 	ev, err := g.store.GetActiveAsyncEventByThread(ctx, threadID)
 	if err != nil || ev == nil {
@@ -260,42 +266,29 @@ func (g *Gateway) handleEventThreadMessage(ctx context.Context, guildID string, 
 		content = string([]rune(content)[:asyncevents.MaxPlayerTurnLen])
 	}
 
-	turns, err := g.store.ListAsyncEventTurns(ctx, ev.ID)
+	reserved, ok, err := g.store.ReserveAsyncEventTurn(ctx, ev.ID, content, true, false, now)
 	if err != nil {
+		log.Error("reserve async event turn failed", "event_id", ev.ID, "err", err)
 		return true
 	}
-	nextSeq := len(turns) + 1
-	if _, _, err := g.store.AppendAsyncEventTurn(ctx, db.AsyncEventTurn{
-		EventID:    ev.ID,
-		TurnNumber: nextSeq,
-		Role:       string(asyncevents.TurnRolePlayer),
-		Content:    content,
-	}); err != nil {
+	if !ok {
 		return true
 	}
 
-	nextTurnCount := ev.TurnCount + 1
-	nextStatus := ev.Status
-	isFinal := nextTurnCount >= ev.MaxTurns
-	if isFinal {
-		nextStatus = string(asyncevents.StatusResolving)
-	}
-	_, updated, err := g.store.TransitionAsyncEventStatus(ctx, ev.ID, ev.Status, nextStatus, nextTurnCount, ev.State)
-	if err != nil || !updated {
-		return true
-	}
-
-	_ = g.queue.Enqueue(ctx, queue.JobAsyncEventTurn, queue.AsyncEventTurnPayload{
+	if err := g.queue.Enqueue(ctx, queue.JobAsyncEventTurn, queue.AsyncEventTurnPayload{
 		EventID:    ev.ID.String(),
 		GuildID:    guildID,
 		ChannelID:  threadID,
-		TurnNumber: nextSeq + 1,
-		Resolve:    isFinal,
-	})
+		TurnNumber: reserved.WorkerSeq,
+		Resolve:    reserved.ShouldClose,
+	}); err != nil {
+		log.Error("enqueue async_event_turn failed for thread message", "event_id", ev.ID, "worker_seq", reserved.WorkerSeq, "err", err)
+	}
 	return true
 }
 
 func (g *Gateway) handleEventButton(ctx context.Context, e *events.ComponentInteractionCreate, data discord.ButtonInteractionData) {
+	log := logging.FromContext(ctx, g.logger())
 	verb, eventID, ok := parseEventButtonCustomID(data.CustomID())
 	if !ok {
 		return
@@ -327,6 +320,7 @@ func (g *Gateway) handleEventButton(ctx context.Context, e *events.ComponentInte
 	case "cancel":
 		_, _, err = g.store.TransitionAsyncEventStatus(ctx, ev.ID, ev.Status, string(asyncevents.StatusCancelled), ev.TurnCount, ev.State)
 		if err != nil {
+			log.Error("cancel async event button failed", "event_id", ev.ID, "err", err)
 			_ = e.CreateMessage(discord.MessageCreate{Content: "Failed to cancel event.", Flags: discord.MessageFlagEphemeral})
 			return
 		}
@@ -335,12 +329,16 @@ func (g *Gateway) handleEventButton(ctx context.Context, e *events.ComponentInte
 			Flags:   discord.MessageFlagEphemeral,
 		})
 	case "resolve":
-		_, updated, err := g.store.TransitionAsyncEventStatus(ctx, ev.ID, ev.Status, string(asyncevents.StatusResolving), ev.TurnCount, ev.State)
-		if err != nil || !updated {
+		reserved, ok, err := g.store.ReserveAsyncEventTurn(ctx, ev.ID, "", false, true, time.Now().UTC())
+		if err != nil {
+			log.Error("reserve resolve turn failed", "event_id", ev.ID, "err", err)
+			_ = e.CreateMessage(discord.MessageCreate{Content: "Failed to wrap up event.", Flags: discord.MessageFlagEphemeral})
+			return
+		}
+		if !ok {
 			_ = e.CreateMessage(discord.MessageCreate{Content: "Event is already resolving or completed.", Flags: discord.MessageFlagEphemeral})
 			return
 		}
-		turns, _ := g.store.ListAsyncEventTurns(ctx, ev.ID)
 		targetCh := ev.ThreadID
 		if targetCh == "" {
 			targetCh = ev.ChannelID
@@ -349,13 +347,17 @@ func (g *Gateway) handleEventButton(ctx context.Context, e *events.ComponentInte
 		if e.GuildID() != nil {
 			guildID = e.GuildID().String()
 		}
-		_ = g.queue.Enqueue(ctx, queue.JobAsyncEventTurn, queue.AsyncEventTurnPayload{
+		if err := g.queue.Enqueue(ctx, queue.JobAsyncEventTurn, queue.AsyncEventTurnPayload{
 			EventID:    ev.ID.String(),
 			GuildID:    guildID,
 			ChannelID:  targetCh,
-			TurnNumber: len(turns) + 1,
+			TurnNumber: reserved.WorkerSeq,
 			Resolve:    true,
-		})
+		}); err != nil {
+			log.Error("enqueue resolve async_event_turn failed", "event_id", ev.ID, "err", err)
+			_ = e.CreateMessage(discord.MessageCreate{Content: "Could not queue the wrap-up job. Please try again.", Flags: discord.MessageFlagEphemeral})
+			return
+		}
 		_ = e.CreateMessage(discord.MessageCreate{
 			Content: "Wrapping up this event now — the final response will post shortly.",
 			Flags:   discord.MessageFlagEphemeral,
@@ -380,6 +382,21 @@ func (g *Gateway) createEventThread(parentChannelID, eventLabel, userName string
 		return "", err
 	}
 	return th.ID().String(), nil
+}
+
+func formatCostError(spec campaignpack.EventTypeSpec, err error) string {
+	switch {
+	case errors.Is(err, trackers.ErrInsufficientClock):
+		return fmt.Sprintf("Could not start **%s**: not enough `%s` clock remaining (requires %d).", spec.Label, spec.ClockKey, spec.ClockCost)
+	case errors.Is(err, trackers.ErrNotFound):
+		return fmt.Sprintf("Could not start **%s**: required campaign clock `%s` has not been set up yet.", spec.Label, spec.ClockKey)
+	case errors.Is(err, vtt.ErrInsufficientFunds):
+		return fmt.Sprintf("Could not start **%s**: insufficient `%s` (requires %d).", spec.Label, spec.CurrencyKey, spec.CurrencyCost)
+	case strings.Contains(err.Error(), "no synced VTT character sheet"):
+		return fmt.Sprintf("Could not start **%s**: requires %d `%s`, but no synced VTT character sheet was found for your Discord account.", spec.Label, spec.CurrencyCost, spec.CurrencyKey)
+	default:
+		return fmt.Sprintf("Could not start **%s**: failed to deduct startup costs. Please try again.", spec.Label)
+	}
 }
 
 func eventActionRow(eventID uuid.UUID) []discord.LayoutComponent {

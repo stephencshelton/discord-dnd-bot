@@ -4,12 +4,22 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/asyncevents"
 	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
+	"github.com/stephencshelton/discord-dnd-bot/internal/db"
+	"github.com/stephencshelton/discord-dnd-bot/internal/litellm"
 	"github.com/stephencshelton/discord-dnd-bot/internal/queue"
+	"github.com/stephencshelton/discord-dnd-bot/internal/trackers"
+	"github.com/stephencshelton/discord-dnd-bot/internal/vtt"
 )
 
 // TestExtractHighlightReel verifies the ## Highlight Reel section is extracted
@@ -65,5 +75,266 @@ func TestFormatFormulaMechanicalSummaryAndReceipt(t *testing.T) {
 	autoFooter := formatReceiptFooter(&asyncevents.OutcomeReceipt{ApprovalMode: campaignpack.ApprovalModeAuto})
 	if !strings.Contains(autoFooter, "auto-approved") {
 		t.Fatalf("unexpected auto footer: %q", autoFooter)
+	}
+}
+
+type fakeAsyncEventStore struct {
+	mu           sync.Mutex
+	ev           *db.AsyncEvent
+	camp         *db.Campaign
+	turns        []db.AsyncEventTurn
+	proposals    []db.StateProposal
+	ledgers      []db.LedgerEntry
+	proposalErr  error
+	failPropOnce bool
+}
+
+func (f *fakeAsyncEventStore) GetAsyncEvent(_ context.Context, id uuid.UUID) (*db.AsyncEvent, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ev == nil || f.ev.ID != id {
+		return nil, nil
+	}
+	cp := *f.ev
+	cp.State = cloneStateMap(f.ev.State)
+	return &cp, nil
+}
+
+func (f *fakeAsyncEventStore) GetCampaign(_ context.Context, _ uuid.UUID) (*db.Campaign, error) {
+	return f.camp, nil
+}
+
+func (f *fakeAsyncEventStore) ListAsyncEventTurns(_ context.Context, _ uuid.UUID) ([]db.AsyncEventTurn, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]db.AsyncEventTurn, len(f.turns))
+	copy(out, f.turns)
+	return out, nil
+}
+
+func (f *fakeAsyncEventStore) AppendAsyncEventTurn(_ context.Context, turn db.AsyncEventTurn) (*db.AsyncEventTurn, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, existing := range f.turns {
+		if existing.TurnNumber == turn.TurnNumber {
+			cp := existing
+			return &cp, false, nil
+		}
+	}
+	turn.ID = uuid.New()
+	f.turns = append(f.turns, turn)
+	return &turn, true, nil
+}
+
+func (f *fakeAsyncEventStore) TransitionAsyncEventStatus(_ context.Context, id uuid.UUID, fromStatus, toStatus string, turnCount int, state map[string]any) (*db.AsyncEvent, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ev == nil || f.ev.ID != id || f.ev.Status != fromStatus {
+		return nil, false, nil
+	}
+	f.ev.Status = toStatus
+	f.ev.TurnCount = turnCount
+	f.ev.State = cloneStateMap(state)
+	cp := *f.ev
+	return &cp, true, nil
+}
+
+func (f *fakeAsyncEventStore) CreateStateProposal(_ context.Context, p db.StateProposal) (*db.StateProposal, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failPropOnce {
+		f.failPropOnce = false
+		return nil, errors.New("transient db error")
+	}
+	if f.proposalErr != nil {
+		return nil, f.proposalErr
+	}
+	p.ID = uuid.New()
+	f.proposals = append(f.proposals, p)
+	return &p, nil
+}
+
+func (f *fakeAsyncEventStore) InsertLedgerEntry(_ context.Context, e db.LedgerEntry) (*db.LedgerEntry, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	e.ID = uuid.New()
+	f.ledgers = append(f.ledgers, e)
+	return &e, nil
+}
+
+func (f *fakeAsyncEventStore) UpsertAndAdjustCharacterTracker(_ context.Context, p db.TrackerUpsertAdjustParams) (*trackers.CharacterTracker, *trackers.LedgerEntry, error) {
+	return &trackers.CharacterTracker{Key: p.Key}, &trackers.LedgerEntry{}, nil
+}
+
+func (f *fakeAsyncEventStore) EnqueueMutation(_ context.Context, m vtt.Mutation) (*vtt.Mutation, error) {
+	m.ID = uuid.New()
+	return &m, nil
+}
+
+func (f *fakeAsyncEventStore) GetCharacterSnapshotByUser(_ context.Context, _ uuid.UUID, _ string) (*vtt.SheetSnapshot, error) {
+	return nil, nil
+}
+
+func (f *fakeAsyncEventStore) RecentCompletedNotes(_ context.Context, _ uuid.UUID, _ int) ([]string, error) {
+	return nil, nil
+}
+
+func (f *fakeAsyncEventStore) ListLedgerEntries(_ context.Context, _ uuid.UUID, _ string, _ int) ([]db.LedgerEntry, error) {
+	return nil, nil
+}
+
+func newTestEventFixture(t *testing.T) (*db.Campaign, *db.AsyncEvent) {
+	t.Helper()
+	campID := uuid.New()
+	packJSON := []byte(`{
+		"version": 1,
+		"modules": {"events": true},
+		"formulas": {"dc": "10"},
+		"events": {
+			"workshop": {
+				"label": "Workshop",
+				"mode": "formula_scene",
+				"formula_key": "dc",
+				"success_outcome": {"ledger_summary": "Success"}
+			}
+		}
+	}`)
+	camp := &db.Campaign{ID: campID, Name: "Test", Config: packJSON}
+	ev := &db.AsyncEvent{
+		ID:           uuid.New(),
+		CampaignID:   campID,
+		UserID:       "u1",
+		EventTypeKey: "workshop",
+		Mode:         string(campaignpack.EventModeFormulaScene),
+		Status:       string(asyncevents.StatusResolving),
+		TurnCount:    0,
+		MaxTurns:     1,
+		State:        map[string]any{},
+		ExpiresAt:    time.Now().UTC().Add(time.Hour),
+	}
+	return camp, ev
+}
+
+// TestHandleAsyncEventTurnUsesChatTokensAndMarksTruncated verifies the worker
+// uses cfg.LiteLLM.ChatTokens() (never a small hardcoded cap) and marks
+// length-truncated replies.
+func TestHandleAsyncEventTurnUsesChatTokensAndMarksTruncated(t *testing.T) {
+	var gotMaxTokens int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			MaxTokens int `json:"max_tokens"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		gotMaxTokens = req.MaxTokens
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"Partial narration"},"finish_reason":"length"}]}`))
+	}))
+	defer srv.Close()
+
+	w := newTestWorker()
+	w.cfg.LiteLLM.ChatModel = "test-chat"
+	w.ai = litellm.New(srv.URL, "k", 5*time.Second)
+
+	camp, ev := newTestEventFixture(t)
+	store := &fakeAsyncEventStore{camp: camp, ev: ev}
+
+	raw, _ := json.Marshal(queue.AsyncEventTurnPayload{
+		EventID:    ev.ID.String(),
+		TurnNumber: 1,
+		Resolve:    true,
+	})
+	if err := w.handleAsyncEventTurnWithStore(context.Background(), store, raw); err != nil {
+		t.Fatalf("handleAsyncEventTurnWithStore error: %v", err)
+	}
+	if gotMaxTokens != w.cfg.LiteLLM.ChatTokens() {
+		t.Fatalf("max_tokens = %d, want ChatTokens() = %d", gotMaxTokens, w.cfg.LiteLLM.ChatTokens())
+	}
+	if len(store.turns) != 1 || !strings.Contains(store.turns[0].Content, "hit its length limit") {
+		t.Fatalf("expected truncated turn to include truncation notice, got: %+v", store.turns)
+	}
+}
+
+// TestHandleAsyncEventTurnRetryCompletesWithoutDuplicateLLMOrOutcome verifies
+// that a Redis retry after AppendAsyncEventTurn succeeded (but RouteOutcome
+// failed transiently) reuses the persisted turn without calling the LLM again
+// and completes cleanly with exactly one outcome.
+func TestHandleAsyncEventTurnRetryCompletesWithoutDuplicateLLMOrOutcome(t *testing.T) {
+	var llmCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		llmCalls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"Scene resolved."},"finish_reason":"stop"}]}`))
+	}))
+	defer srv.Close()
+
+	w := newTestWorker()
+	w.cfg.LiteLLM.ChatModel = "test-chat"
+	w.ai = litellm.New(srv.URL, "k", 5*time.Second)
+
+	camp, ev := newTestEventFixture(t)
+	store := &fakeAsyncEventStore{camp: camp, ev: ev, failPropOnce: true}
+	raw, _ := json.Marshal(queue.AsyncEventTurnPayload{
+		EventID:    ev.ID.String(),
+		TurnNumber: 1,
+		Resolve:    true,
+	})
+
+	// Attempt 1 persists the turn, then fails transiently in CreateStateProposal.
+	if err := w.handleAsyncEventTurnWithStore(context.Background(), store, raw); err == nil {
+		t.Fatal("expected attempt 1 to fail transiently")
+	}
+	if llmCalls != 1 {
+		t.Fatalf("attempt 1 llmCalls = %d, want 1", llmCalls)
+	}
+
+	// Attempt 2 reuses the persisted turn (no second LLM call) and completes.
+	if err := w.handleAsyncEventTurnWithStore(context.Background(), store, raw); err != nil {
+		t.Fatalf("attempt 2 unexpected error: %v", err)
+	}
+	if llmCalls != 1 {
+		t.Fatalf("attempt 2 invoked LLM again: llmCalls = %d, want 1", llmCalls)
+	}
+	if store.ev.Status != string(asyncevents.StatusCompleted) {
+		t.Fatalf("final status = %q, want completed", store.ev.Status)
+	}
+	if len(store.proposals) != 1 {
+		t.Fatalf("proposals = %d, want 1", len(store.proposals))
+	}
+}
+
+// TestHandleAsyncEventTurnCancelledDuringLLMNoPhantomOutcome verifies that if
+// a player cancels an event while the worker is executing the LLM call, no
+// proposal or ledger entry is written and the event stays cancelled.
+func TestHandleAsyncEventTurnCancelledDuringLLMNoPhantomOutcome(t *testing.T) {
+	camp, ev := newTestEventFixture(t)
+	store := &fakeAsyncEventStore{camp: camp, ev: ev}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// Simulate user cancelling while the LLM call is in flight.
+		store.mu.Lock()
+		store.ev.Status = string(asyncevents.StatusCancelled)
+		store.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"Too late."},"finish_reason":"stop"}]}`))
+	}))
+	defer srv.Close()
+
+	w := newTestWorker()
+	w.cfg.LiteLLM.ChatModel = "test-chat"
+	w.ai = litellm.New(srv.URL, "k", 5*time.Second)
+
+	raw, _ := json.Marshal(queue.AsyncEventTurnPayload{
+		EventID:    ev.ID.String(),
+		TurnNumber: 1,
+		Resolve:    true,
+	})
+	if err := w.handleAsyncEventTurnWithStore(context.Background(), store, raw); err != nil {
+		t.Fatalf("unexpected error on cancelled event: %v", err)
+	}
+	if len(store.proposals) != 0 || len(store.ledgers) != 0 {
+		t.Fatalf("cancelled event emitted phantom outcomes: proposals=%d ledgers=%d", len(store.proposals), len(store.ledgers))
+	}
+	if store.ev.Status != string(asyncevents.StatusCancelled) {
+		t.Fatalf("status = %q, want cancelled", store.ev.Status)
 	}
 }

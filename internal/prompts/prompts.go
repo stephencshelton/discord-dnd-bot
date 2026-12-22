@@ -726,7 +726,13 @@ func AsyncEventPersonaTurnUser(
 }
 
 func writeFencedExcerpts(b *strings.Builder, label, tag string, items []string) {
-	if len(items) == 0 {
+	cleaned := make([]string, 0, len(items))
+	for _, it := range items {
+		if trimmed := strings.TrimSpace(it); trimmed != "" {
+			cleaned = append(cleaned, trimmed)
+		}
+	}
+	if len(cleaned) == 0 {
 		return
 	}
 	b.WriteString("\n")
@@ -734,13 +740,9 @@ func writeFencedExcerpts(b *strings.Builder, label, tag string, items []string) 
 	b.WriteString(":\n<<<")
 	b.WriteString(tag)
 	b.WriteString("\n")
-	for _, it := range items {
-		trimmed := strings.TrimSpace(it)
-		if trimmed == "" {
-			continue
-		}
+	for _, it := range cleaned {
 		b.WriteString("- ")
-		b.WriteString(fenceSafe(trimmed))
+		b.WriteString(fenceSafe(it))
 		b.WriteString("\n")
 	}
 	b.WriteString(tag)

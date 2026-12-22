@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS async_events (
     channel_id      TEXT NOT NULL DEFAULT '',
     turn_count      INT NOT NULL DEFAULT 0 CHECK (turn_count >= 0),
     max_turns       INT NOT NULL DEFAULT 1 CHECK (max_turns >= 1),
+    next_turn_seq   INT NOT NULL DEFAULT 1 CHECK (next_turn_seq >= 1),
     state           JSONB NOT NULL DEFAULT '{}'::jsonb,
     idempotency_key TEXT NOT NULL,
     expires_at      TIMESTAMPTZ NOT NULL,
