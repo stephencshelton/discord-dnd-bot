@@ -22,13 +22,14 @@ import (
 )
 
 type fakeWorldTickStore struct {
-	mu           sync.Mutex
-	front        *db.WorldFront
-	camp         *db.Campaign
-	ticks        map[int64]db.WorldFrontTick
-	proposals    []db.StateProposal
-	ledgers      []db.LedgerEntry
-	conflictNext bool
+	mu             sync.Mutex
+	front          *db.WorldFront
+	camp           *db.Campaign
+	ticks          map[int64]db.WorldFrontTick
+	proposals      []db.StateProposal
+	ledgers        []db.LedgerEntry
+	conflictNext   bool
+	failCommitOnce error
 }
 
 func newFakeWorldTickStore(front *db.WorldFront, camp *db.Campaign) *fakeWorldTickStore {
@@ -63,9 +64,20 @@ func (f *fakeWorldTickStore) GetWorldFrontTick(_ context.Context, frontID uuid.U
 	return &cp, nil
 }
 
-func (f *fakeWorldTickStore) RecordWorldFrontTick(_ context.Context, front db.WorldFront, tick db.WorldFrontTick) (bool, error) {
+func (f *fakeWorldTickStore) RecordWorldFrontTick(
+	_ context.Context,
+	front db.WorldFront,
+	tick db.WorldFrontTick,
+	proposals []db.StateProposal,
+	ledgers []db.LedgerEntry,
+) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failCommitOnce != nil {
+		err := f.failCommitOnce
+		f.failCommitOnce = nil
+		return false, err
+	}
 	if f.conflictNext {
 		f.conflictNext = false
 		return false, nil
@@ -79,6 +91,14 @@ func (f *fakeWorldTickStore) RecordWorldFrontTick(_ context.Context, front db.Wo
 		f.front.Progress = front.Progress
 		f.front.Status = front.Status
 		f.front.StalledTicks = front.StalledTicks
+	}
+	for _, p := range proposals {
+		p.ID = uuid.New()
+		f.proposals = append(f.proposals, p)
+	}
+	for _, e := range ledgers {
+		e.ID = uuid.New()
+		f.ledgers = append(f.ledgers, e)
 	}
 	return true, nil
 }
@@ -315,5 +335,169 @@ func TestHandleWorldTickAutoModeAndConcurrentConflict(t *testing.T) {
 	}
 	if store.front.Status != string(fronts.StatusCrisis) {
 		t.Fatalf("front.Status = %q, want %q", store.front.Status, fronts.StatusCrisis)
+	}
+}
+
+// TestHandleWorldTickRetryAfterTransientCommitFailure verifies MUST-1: when
+// RecordWorldFrontTick fails transiently on attempt 1, the transaction rolls
+// back completely (zero partial tick/progress/hooks), and replaying the exact
+// same (front_id, tick_epoch) on attempt 2 advances progress once and persists
+// triggered hooks exactly once.
+func TestHandleWorldTickRetryAfterTransientCommitFailure(t *testing.T) {
+	aiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"The front advanced after retry."},"finish_reason":"stop"}]}`))
+	}))
+	defer aiSrv.Close()
+
+	campID := uuid.New()
+	frontID := uuid.New()
+	rulesJSON, _ := json.Marshal([]fronts.TriggerRule{
+		{
+			Kind:        campaignpack.FrontTriggerProgressAt,
+			Threshold:   2,
+			HookTitle:   "Checkpoint Reached",
+			HookSummary: "Watchtowers erected along the ridge.",
+		},
+	})
+	store := newFakeWorldTickStore(
+		&db.WorldFront{
+			ID:           frontID,
+			CampaignID:   campID,
+			Key:          "ridge_watch",
+			Name:         "Ridge Watch",
+			Progress:     1,
+			MaxProgress:  6,
+			Status:       string(fronts.StatusAdvancing),
+			TriggerRules: rulesJSON,
+		},
+		&db.Campaign{
+			ID:     campID,
+			Name:   "Test Campaign",
+			Config: json.RawMessage(`{}`),
+		},
+	)
+	store.failCommitOnce = errors.New("transient postgres connection reset")
+
+	w := newTestWorker()
+	w.cfg.LiteLLM = config.LiteLLMConfig{
+		BaseURL:        aiSrv.URL,
+		ChatModel:      "test-model",
+		ChatMaxTokens:  1024,
+		RequestTimeout: 5 * time.Second,
+	}
+	w.ai = litellm.New(aiSrv.URL, "", 5*time.Second)
+
+	payload, _ := json.Marshal(queue.WorldTickPayload{
+		CampaignID: campID.String(),
+		GuildID:    "123",
+		FrontID:    frontID.String(),
+		TickEpoch:  7,
+	})
+	roller := func(int) (int, error) { return 14, nil }
+
+	// Attempt 1 fails with retryable error (not queue.ErrPermanent) and leaves state clean.
+	err := w.handleWorldTickWithStore(context.Background(), store, roller, payload)
+	if err == nil {
+		t.Fatal("attempt 1 succeeded, want transient commit error")
+	}
+	if errors.Is(err, queue.ErrPermanent) {
+		t.Fatalf("transient commit error must not be queue.ErrPermanent: %v", err)
+	}
+	if store.front.Progress != 1 || len(store.ticks) != 0 || len(store.proposals) != 0 {
+		t.Fatalf("failed attempt 1 left partial state: progress=%d ticks=%d proposals=%d",
+			store.front.Progress, len(store.ticks), len(store.proposals))
+	}
+
+	// Attempt 2 succeeds atomically: progress advances once, 1 proposal persisted.
+	if err := w.handleWorldTickWithStore(context.Background(), store, roller, payload); err != nil {
+		t.Fatalf("attempt 2 failed: %v", err)
+	}
+	if store.front.Progress != 2 || len(store.ticks) != 1 || len(store.proposals) != 1 {
+		t.Fatalf("unexpected state after attempt 2: progress=%d ticks=%d proposals=%d",
+			store.front.Progress, len(store.ticks), len(store.proposals))
+	}
+
+	// Attempt 3 replay is a strict no-op.
+	if err := w.handleWorldTickWithStore(context.Background(), store, roller, payload); err != nil {
+		t.Fatalf("attempt 3 replay failed: %v", err)
+	}
+	if store.front.Progress != 2 || len(store.ticks) != 1 || len(store.proposals) != 1 {
+		t.Fatalf("replay duplicated state: progress=%d ticks=%d proposals=%d",
+			store.front.Progress, len(store.ticks), len(store.proposals))
+	}
+}
+
+// TestHandleWorldTickDynamicFormulaVars verifies SHOULD-2: handleWorldTick
+// populates front state variables (progress, max_progress, stalled_ticks,
+// modifier, tick_epoch) so dynamic difficulty_formula expressions evaluate
+// cleanly instead of failing on missing variables.
+func TestHandleWorldTickDynamicFormulaVars(t *testing.T) {
+	aiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"Escalating difficulty checked."},"finish_reason":"stop"}]}`))
+	}))
+	defer aiSrv.Close()
+
+	campID := uuid.New()
+	frontID := uuid.New()
+	store := newFakeWorldTickStore(
+		&db.WorldFront{
+			ID:                frontID,
+			CampaignID:        campID,
+			Key:               "escalating",
+			Name:              "Escalating Threat",
+			Progress:          3,
+			MaxProgress:       6,
+			Status:            string(fronts.StatusAdvancing),
+			DifficultyFormula: "escalating_dc",
+			Modifier:          0,
+		},
+		&db.Campaign{
+			ID:     campID,
+			Name:   "Test Campaign",
+			Config: json.RawMessage(`{"formulas":{"escalating_dc":"10 + progress"}}`),
+		},
+	)
+
+	w := newTestWorker()
+	w.cfg.LiteLLM = config.LiteLLMConfig{
+		BaseURL:        aiSrv.URL,
+		ChatModel:      "test-model",
+		ChatMaxTokens:  1024,
+		RequestTimeout: 5 * time.Second,
+	}
+	w.ai = litellm.New(aiSrv.URL, "", 5*time.Second)
+
+	// At progress=3, DC = 10 + 3 = 13. Roll 12 must stall (delta 0, DC 13).
+	payload1, _ := json.Marshal(queue.WorldTickPayload{
+		CampaignID: campID.String(),
+		GuildID:    "123",
+		FrontID:    frontID.String(),
+		TickEpoch:  1,
+	})
+	if err := w.handleWorldTickWithStore(context.Background(), store, func(int) (int, error) { return 12, nil }, payload1); err != nil {
+		t.Fatalf("tick 1 with dynamic formula failed: %v", err)
+	}
+	tick1 := store.ticks[1]
+	if tick1.DC != 13 || tick1.Delta != 0 || store.front.Progress != 3 {
+		t.Fatalf("tick 1 expected DC=13 delta=0 progress=3, got DC=%d delta=%d progress=%d",
+			tick1.DC, tick1.Delta, store.front.Progress)
+	}
+
+	// Roll 13 meets DC 13 and advances progress 3 -> 4.
+	payload2, _ := json.Marshal(queue.WorldTickPayload{
+		CampaignID: campID.String(),
+		GuildID:    "123",
+		FrontID:    frontID.String(),
+		TickEpoch:  2,
+	})
+	if err := w.handleWorldTickWithStore(context.Background(), store, func(int) (int, error) { return 13, nil }, payload2); err != nil {
+		t.Fatalf("tick 2 with dynamic formula failed: %v", err)
+	}
+	tick2 := store.ticks[2]
+	if tick2.DC != 13 || tick2.Delta != 1 || store.front.Progress != 4 {
+		t.Fatalf("tick 2 expected DC=13 delta=1 progress=4, got DC=%d delta=%d progress=%d",
+			tick2.DC, tick2.Delta, store.front.Progress)
 	}
 }

@@ -326,26 +326,28 @@ type EmitReceipt struct {
 	LedgerEntryID []uuid.UUID
 }
 
-// EmitHooks persists any triggered hooks from outcome according to the
-// campaign's approval policy for "world_tick". Under dm_review (default), each
-// hook becomes a pending state_proposal (proposal_kind="ledger") for DM review
-// in /review-session; under auto, each hook is written directly to
-// campaign_ledger.
-func EmitHooks(
-	ctx context.Context,
-	store HookStore,
+// BuildHookRecords constructs the exact state_proposals (for dm_review) or
+// campaign_ledger entries (for auto) corresponding to outcome.TriggeredHooks
+// without performing I/O. Callers that commit tick rows and hook records in a
+// single database transaction pass these slices straight to
+// db.Store.RecordWorldFrontTick so hooks can never be lost or duplicated on
+// crash/retry.
+func BuildHookRecords(
 	pack *campaignpack.Pack,
 	front Front,
 	tickEpoch int64,
 	outcome *TickOutcome,
 	summary string,
-) (*EmitReceipt, error) {
+) (campaignpack.ApprovalMode, []db.StateProposal, []db.LedgerEntry) {
 	mode := ApprovalMode(pack)
-	receipt := &EmitReceipt{ApprovalMode: mode}
 	if outcome == nil || len(outcome.TriggeredHooks) == 0 {
-		return receipt, nil
+		return mode, nil, nil
 	}
 
+	var (
+		props   []db.StateProposal
+		ledgers []db.LedgerEntry
+	)
 	mechEvidence := outcome.MechanicalSummary()
 	for _, hook := range outcome.TriggeredHooks {
 		hookSummary := strings.TrimSpace(hook.HookSummary)
@@ -369,7 +371,7 @@ func EmitHooks(
 
 		switch mode {
 		case campaignpack.ApprovalModeAuto:
-			entry, err := store.InsertLedgerEntry(ctx, db.LedgerEntry{
+			ledgers = append(ledgers, db.LedgerEntry{
 				CampaignID: front.CampaignID,
 				Kind:       ProposalKindWorldTick,
 				Title:      hook.HookTitle,
@@ -378,13 +380,8 @@ func EmitHooks(
 				Payload:    payload,
 				ApprovedBy: "auto",
 			})
-			if err != nil {
-				return receipt, fmt.Errorf("insert auto world_tick ledger entry for %q: %w", hook.HookTitle, err)
-			}
-			receipt.LedgerEntryID = append(receipt.LedgerEntryID, entry.ID)
-
 		default:
-			prop, err := store.CreateStateProposal(ctx, db.StateProposal{
+			props = append(props, db.StateProposal{
 				CampaignID:   front.CampaignID,
 				ProposalKind: ProposalKindWorldTick,
 				Action:       db.ActionCreateEntity,
@@ -405,11 +402,41 @@ func EmitHooks(
 				Confidence:  deterministicProposalConfidence,
 				Status:      db.ProposalPending,
 			})
-			if err != nil {
-				return receipt, fmt.Errorf("create dm_review world_tick proposal for %q: %w", hook.HookTitle, err)
-			}
-			receipt.ProposalIDs = append(receipt.ProposalIDs, prop.ID)
 		}
+	}
+	return mode, props, ledgers
+}
+
+// EmitHooks persists any triggered hooks from outcome according to the
+// campaign's approval policy for "world_tick". Under dm_review (default), each
+// hook becomes a pending state_proposal (proposal_kind="ledger") for DM review
+// in /review-session; under auto, each hook is written directly to
+// campaign_ledger.
+func EmitHooks(
+	ctx context.Context,
+	store HookStore,
+	pack *campaignpack.Pack,
+	front Front,
+	tickEpoch int64,
+	outcome *TickOutcome,
+	summary string,
+) (*EmitReceipt, error) {
+	mode, props, ledgers := BuildHookRecords(pack, front, tickEpoch, outcome, summary)
+	receipt := &EmitReceipt{ApprovalMode: mode}
+
+	for _, e := range ledgers {
+		entry, err := store.InsertLedgerEntry(ctx, e)
+		if err != nil {
+			return receipt, fmt.Errorf("insert auto world_tick ledger entry for %q: %w", e.Title, err)
+		}
+		receipt.LedgerEntryID = append(receipt.LedgerEntryID, entry.ID)
+	}
+	for _, p := range props {
+		prop, err := store.CreateStateProposal(ctx, p)
+		if err != nil {
+			return receipt, fmt.Errorf("create dm_review world_tick proposal for %q: %w", p.EntityName, err)
+		}
+		receipt.ProposalIDs = append(receipt.ProposalIDs, prop.ID)
 	}
 
 	return receipt, nil

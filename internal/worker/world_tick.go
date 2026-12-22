@@ -30,12 +30,12 @@ const (
 
 // worldTickStore is the minimal persistence surface needed by handleWorldTick.
 // *db.Store satisfies it directly; abstracting it allows pure-Go unit tests for
-// idempotent replay, approval modes, and token budgets without PostgreSQL.
+// idempotent replay, atomic hook persistence, approval modes, and token budgets
+// without PostgreSQL.
 type worldTickStore interface {
-	fronts.HookStore
 	GetWorldFront(ctx context.Context, id uuid.UUID) (*db.WorldFront, error)
 	GetWorldFrontTick(ctx context.Context, frontID uuid.UUID, tickEpoch int64) (*db.WorldFrontTick, error)
-	RecordWorldFrontTick(ctx context.Context, front db.WorldFront, tick db.WorldFrontTick) (bool, error)
+	RecordWorldFrontTick(ctx context.Context, front db.WorldFront, tick db.WorldFrontTick, proposals []db.StateProposal, ledgers []db.LedgerEntry) (bool, error)
 	GetCampaign(ctx context.Context, id uuid.UUID) (*db.Campaign, error)
 	ListLedgerEntries(ctx context.Context, campaignID uuid.UUID, kind string, limit int) ([]db.LedgerEntry, error)
 }
@@ -120,8 +120,16 @@ func (w *Worker) handleWorldTickWithStore(
 		return queue.Permanent(fmt.Errorf("decode world front %s trigger rules: %w", frontID, err))
 	}
 
-	// Deterministic simulation runs FIRST before any LLM prose call.
-	outcome, err := fronts.ResolveTick(pack, engineFront, nil, rollFn)
+	// Deterministic simulation runs FIRST before any LLM prose call, supplying
+	// front state variables so dynamic difficulty_formula expressions evaluate.
+	vars := map[string]int{
+		"progress":      engineFront.Progress,
+		"max_progress":  engineFront.MaxProgress,
+		"stalled_ticks": engineFront.StalledTicks,
+		"modifier":      engineFront.Modifier,
+		"tick_epoch":    int(p.TickEpoch),
+	}
+	outcome, err := fronts.ResolveTick(pack, engineFront, vars, rollFn)
 	if err != nil {
 		return queue.Permanent(fmt.Errorf("resolve world front tick %q: %w", engineFront.Key, err))
 	}
@@ -179,7 +187,11 @@ func (w *Worker) handleWorldTickWithStore(
 		Summary:          summary,
 	}
 
-	inserted, err := store.RecordWorldFrontTick(ctx, updatedFront, tickRow)
+	approvalMode, hookProposals, hookLedgers := fronts.BuildHookRecords(
+		pack, engineFront, p.TickEpoch, outcome, summary,
+	)
+
+	inserted, err := store.RecordWorldFrontTick(ctx, updatedFront, tickRow, hookProposals, hookLedgers)
 	if err != nil {
 		return fmt.Errorf("record world front tick (%s, %d): %w", frontID, p.TickEpoch, err)
 	}
@@ -191,15 +203,10 @@ func (w *Worker) handleWorldTickWithStore(
 		return nil
 	}
 
-	receipt, err := fronts.EmitHooks(ctx, store, pack, engineFront, p.TickEpoch, outcome, summary)
-	if err != nil {
-		return fmt.Errorf("emit world_tick hooks for %q: %w", engineFront.Key, err)
-	}
-
 	targetChannel := resolveWorldTickChannel(p.ChannelID, pack)
-	msg := formatWorldTickMessage(engineFront, outcome, summary, receipt)
+	msg := formatWorldTickMessage(engineFront, outcome, summary, approvalMode)
 	w.postEventChunks(targetChannel, msg)
-	w.postWorldTickAuditNotice(pack, receipt, engineFront, mechSummary)
+	w.postWorldTickAuditNotice(pack, approvalMode, len(hookLedgers), engineFront, mechSummary)
 	return nil
 }
 
@@ -258,13 +265,13 @@ func resolveWorldTickChannel(payloadChannel string, pack *campaignpack.Pack) str
 	return ""
 }
 
-func formatWorldTickMessage(front fronts.Front, outcome *fronts.TickOutcome, summary string, receipt *fronts.EmitReceipt) string {
+func formatWorldTickMessage(front fronts.Front, outcome *fronts.TickOutcome, summary string, approvalMode campaignpack.ApprovalMode) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "🌍 **World Front Update — %s** (`%d/%d`, `%s`)\n",
 		front.Name, outcome.NewProgress, front.MaxProgress, outcome.NewStatus)
 	fmt.Fprintf(&b, "_%s_\n\n%s", outcome.MechanicalSummary(), summary)
-	if len(outcome.TriggeredHooks) > 0 && receipt != nil {
-		if receipt.ApprovalMode == campaignpack.ApprovalModeAuto {
+	if len(outcome.TriggeredHooks) > 0 {
+		if approvalMode == campaignpack.ApprovalModeAuto {
 			fmt.Fprintf(&b, "\n\n_%d triggered hook(s) recorded to the campaign ledger (auto-approved)._", len(outcome.TriggeredHooks))
 		} else {
 			fmt.Fprintf(&b, "\n\n_%d triggered hook(s) queued for DM review in `/review-session`._", len(outcome.TriggeredHooks))
@@ -273,8 +280,8 @@ func formatWorldTickMessage(front fronts.Front, outcome *fronts.TickOutcome, sum
 	return b.String()
 }
 
-func (w *Worker) postWorldTickAuditNotice(pack *campaignpack.Pack, receipt *fronts.EmitReceipt, front fronts.Front, mechSummary string) {
-	if pack == nil || receipt == nil || receipt.ApprovalMode != campaignpack.ApprovalModeAuto || len(receipt.LedgerEntryID) == 0 {
+func (w *Worker) postWorldTickAuditNotice(pack *campaignpack.Pack, approvalMode campaignpack.ApprovalMode, ledgerCount int, front fronts.Front, mechSummary string) {
+	if pack == nil || approvalMode != campaignpack.ApprovalModeAuto || ledgerCount == 0 {
 		return
 	}
 	auditCh := strings.TrimSpace(pack.Channels.AuditLogChannelID)
@@ -282,6 +289,6 @@ func (w *Worker) postWorldTickAuditNotice(pack *campaignpack.Pack, receipt *fron
 		return
 	}
 	msg := fmt.Sprintf("📋 **Auto-applied world_tick** `%s` (%s): %s (%d ledger entry/entries)",
-		front.Key, front.Name, mechSummary, len(receipt.LedgerEntryID))
+		front.Key, front.Name, mechSummary, ledgerCount)
 	w.postEventChunks(auditCh, msg)
 }

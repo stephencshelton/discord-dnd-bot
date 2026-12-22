@@ -125,6 +125,12 @@ func (g *Gateway) campaignConfigImport(ctx context.Context, ic *ictx, guildID st
 	if err := g.store.UpdateCampaignConfig(ctx, c.ID, canonical); err != nil {
 		return err
 	}
+	if len(pack.Fronts) > 0 {
+		if _, serr := g.store.SyncPackFronts(ctx, c.ID, pack, time.Now().UTC()); serr != nil {
+			logging.FromContext(ctx, g.log).Warn("campaign config import: sync pack fronts failed",
+				"campaign", c.ID, "err", serr)
+		}
+	}
 
 	logging.FromContext(ctx, g.log).Info("campaign config imported",
 		"campaign", c.ID, "filename", att.Filename, "bytes", len(canonical), "user", ic.userID())

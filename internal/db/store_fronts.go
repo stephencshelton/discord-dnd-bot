@@ -331,12 +331,20 @@ func (s *Store) AllocateManualWorldTick(ctx context.Context, campaignID uuid.UUI
 	return collectWorldFronts(rows)
 }
 
-// RecordWorldFrontTick commits a tick row and advances world_fronts in a single
-// transaction. UNIQUE (front_id, tick_epoch) with ON CONFLICT DO NOTHING
-// guarantees idempotent replay under at-least-once Redis delivery: world_fronts
-// is updated ONLY when the tick row is newly inserted. Returns inserted=false
-// when (front_id, tick_epoch) was already committed.
-func (s *Store) RecordWorldFrontTick(ctx context.Context, front WorldFront, tick WorldFrontTick) (bool, error) {
+// RecordWorldFrontTick commits a tick row, advances world_fronts, and persists
+// any triggered hook proposals or auto-approved ledger entries in a single
+// Postgres transaction. UNIQUE (front_id, tick_epoch) with ON CONFLICT DO
+// NOTHING guarantees idempotent replay under at-least-once Redis delivery:
+// world_fronts and hook records are written ONLY when the tick row is newly
+// inserted. Returns inserted=false when (front_id, tick_epoch) was already
+// committed.
+func (s *Store) RecordWorldFrontTick(
+	ctx context.Context,
+	front WorldFront,
+	tick WorldFrontTick,
+	proposals []StateProposal,
+	ledgers []LedgerEntry,
+) (bool, error) {
 	tx, err := s.db.Pool.Begin(ctx)
 	if err != nil {
 		return false, err
@@ -374,6 +382,34 @@ func (s *Store) RecordWorldFrontTick(ctx context.Context, front WorldFront, tick
 		front.ID, front.Progress, front.Status, front.StalledTicks,
 	); err != nil {
 		return false, fmt.Errorf("update world_fronts after tick: %w", err)
+	}
+
+	for i := range proposals {
+		p := proposals[i]
+		patch, err := marshalMetadata(p.Patch)
+		if err != nil {
+			return false, fmt.Errorf("marshal world_tick proposal patch: %w", err)
+		}
+		if p.Status == "" {
+			p.Status = ProposalPending
+		}
+		p.ProposalKind = proposalKindOrDefault(p.ProposalKind)
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO state_proposals
+			   (campaign_id, session_id, proposal_kind, action, entity_kind, entity_id, entity_name,
+			    patch, explanation, evidence, confidence, status)
+			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+			p.CampaignID, p.SessionID, p.ProposalKind, string(p.Action), string(p.EntityKind), p.EntityID,
+			p.EntityName, patch, p.Explanation, p.Evidence, p.Confidence, p.Status,
+		); err != nil {
+			return false, fmt.Errorf("insert world_tick proposal %q: %w", p.EntityName, err)
+		}
+	}
+
+	for i := range ledgers {
+		if err := insertLedgerEntryTx(ctx, tx, ledgers[i]); err != nil {
+			return false, fmt.Errorf("insert world_tick ledger entry %q: %w", ledgers[i].Title, err)
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
