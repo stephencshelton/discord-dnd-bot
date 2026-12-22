@@ -147,9 +147,10 @@ func allCommandSpecs() []commandSpec {
 					Description: "Enable or disable an optional campaign module (requires Manage Server)",
 					Options: []discord.ApplicationCommandOption{
 						discord.ApplicationCommandOptionString{
-							Name:        "module",
-							Description: "Module key (e.g. downtime, audit_log)",
-							Required:    true,
+							Name:         "module",
+							Description:  "Module key (e.g. downtime, audit_log)",
+							Required:     true,
+							Autocomplete: true,
 						},
 						discord.ApplicationCommandOptionBool{
 							Name:        "enabled",
@@ -163,9 +164,10 @@ func allCommandSpecs() []commandSpec {
 					Description: "Set the approval mode for a proposal or action kind (requires Manage Server)",
 					Options: []discord.ApplicationCommandOption{
 						discord.ApplicationCommandOptionString{
-							Name:        "kind",
-							Description: "Proposal or action kind (e.g. create_entity, update_entity)",
-							Required:    true,
+							Name:         "kind",
+							Description:  "Proposal or action kind (e.g. create_entity, update_entity)",
+							Required:     true,
+							Autocomplete: true,
 						},
 						discord.ApplicationCommandOptionString{
 							Name:        "mode",
@@ -292,7 +294,7 @@ func allCommandSpecs() []commandSpec {
 					Name:        "requeue",
 					Description: "Re-run transcription/notes for a session",
 					Options: []discord.ApplicationCommandOption{
-						discord.ApplicationCommandOptionString{Name: "session_id", Description: "Session ID from /session list", Required: true},
+						discord.ApplicationCommandOptionString{Name: "session_id", Description: "Session ID from /session list", Required: true, Autocomplete: true},
 						// Re-running only the extraction step is cheap (the transcript and
 						// notes already exist), whereas a full requeue re-transcribes hours
 						// of audio. Worth its own switch so recovering missing
@@ -413,7 +415,7 @@ func allCommandSpecs() []commandSpec {
 					Name:        "tick",
 					Description: "Apply a positive or negative delta to a clock (requires Manage Server)",
 					Options: []discord.ApplicationCommandOption{
-						discord.ApplicationCommandOptionString{Name: "key", Description: "Clock key", Required: true},
+						discord.ApplicationCommandOptionString{Name: "key", Description: "Clock key", Required: true, Autocomplete: true},
 						discord.ApplicationCommandOptionInt{Name: "delta", Description: "Amount to add (negative to spend/decrement)", Required: true},
 						discord.ApplicationCommandOptionString{Name: "reason", Description: "Optional reason recorded in the ledger"},
 					},
@@ -422,7 +424,7 @@ func allCommandSpecs() []commandSpec {
 					Name:        "reset",
 					Description: "Reset a clock to its starting value (requires Manage Server)",
 					Options: []discord.ApplicationCommandOption{
-						discord.ApplicationCommandOptionString{Name: "key", Description: "Clock key", Required: true},
+						discord.ApplicationCommandOptionString{Name: "key", Description: "Clock key", Required: true, Autocomplete: true},
 						discord.ApplicationCommandOptionString{Name: "reason", Description: "Optional reason recorded in the ledger"},
 					},
 				},
@@ -437,15 +439,15 @@ func allCommandSpecs() []commandSpec {
 					Name:        "show",
 					Description: "Show tracked character meters",
 					Options: []discord.ApplicationCommandOption{
-						discord.ApplicationCommandOptionString{Name: "character", Description: "Optional character name filter"},
+						discord.ApplicationCommandOptionString{Name: "character", Description: "Optional character name filter", Autocomplete: true},
 					},
 				},
 				discord.ApplicationCommandOptionSubCommand{
 					Name:        "adjust",
 					Description: "Adjust a character meter, creating it on first use (requires Manage Server)",
 					Options: []discord.ApplicationCommandOption{
-						discord.ApplicationCommandOptionString{Name: "character", Description: "Character name", Required: true},
-						discord.ApplicationCommandOptionString{Name: "key", Description: "Meter key (e.g. stress, luck, ammo)", Required: true},
+						discord.ApplicationCommandOptionString{Name: "character", Description: "Character name", Required: true, Autocomplete: true},
+						discord.ApplicationCommandOptionString{Name: "key", Description: "Meter key (e.g. stress, luck, ammo)", Required: true, Autocomplete: true},
 						discord.ApplicationCommandOptionInt{Name: "delta", Description: "Amount to add (negative to subtract)", Required: true},
 						discord.ApplicationCommandOptionString{Name: "label", Description: "Display label (defaults to key on creation)"},
 						discord.ApplicationCommandOptionInt{Name: "min", Description: "Optional lower bound (applied on creation or update)"},
@@ -462,7 +464,7 @@ func allCommandSpecs() []commandSpec {
 			Description: "Review AI-proposed campaign-world changes and approve/reject them",
 			Options: []discord.ApplicationCommandOption{
 				discord.ApplicationCommandOptionString{Name: "session_id", Description: "Review a specific session's proposals (leave empty for all pending)", Autocomplete: true},
-				discord.ApplicationCommandOptionString{Name: "kind", Description: "Filter by proposal kind (e.g. world_state, ledger; leave empty for all pending)"},
+				discord.ApplicationCommandOptionString{Name: "kind", Description: "Filter by proposal kind (e.g. world_state, ledger; leave empty for all pending)", Autocomplete: true},
 			},
 		}},
 
@@ -474,7 +476,7 @@ func allCommandSpecs() []commandSpec {
 					Name:        "start",
 					Description: "Start a configured campaign event (formula scene or persona thread)",
 					Options: []discord.ApplicationCommandOption{
-						discord.ApplicationCommandOptionString{Name: "type", Description: "Event type key from your campaign pack", Required: true},
+						discord.ApplicationCommandOptionString{Name: "type", Description: "Event type key from your campaign pack", Required: true, Autocomplete: true},
 						discord.ApplicationCommandOptionString{Name: "note", Description: "Optional opening note or approach for your character"},
 					},
 				},
@@ -486,7 +488,7 @@ func allCommandSpecs() []commandSpec {
 					Name:        "cancel",
 					Description: "Cancel an active between-session event",
 					Options: []discord.ApplicationCommandOption{
-						discord.ApplicationCommandOptionString{Name: "event_id", Description: "Event UUID to cancel", Required: true},
+						discord.ApplicationCommandOptionString{Name: "event_id", Description: "Event UUID to cancel", Required: true, Autocomplete: true},
 					},
 				},
 			},
@@ -508,21 +510,21 @@ func allCommandSpecs() []commandSpec {
 								{Name: "Recipes", Value: "recipes"},
 							},
 						},
-						discord.ApplicationCommandOptionString{Name: "category", Description: "Optional category filter"},
+						discord.ApplicationCommandOptionString{Name: "category", Description: "Optional category filter", Autocomplete: true},
 					},
 				},
 				discord.ApplicationCommandOptionSubCommand{
 					Name:        "buy",
 					Description: "Purchase an item from the campaign catalog",
 					Options: []discord.ApplicationCommandOption{
-						discord.ApplicationCommandOptionString{Name: "item", Description: "Catalog item key", Required: true},
+						discord.ApplicationCommandOptionString{Name: "item", Description: "Catalog item key", Required: true, Autocomplete: true},
 					},
 				},
 				discord.ApplicationCommandOptionSubCommand{
 					Name:        "craft",
 					Description: "Craft an item using a campaign recipe",
 					Options: []discord.ApplicationCommandOption{
-						discord.ApplicationCommandOptionString{Name: "recipe", Description: "Catalog recipe key", Required: true},
+						discord.ApplicationCommandOptionString{Name: "recipe", Description: "Catalog recipe key", Required: true, Autocomplete: true},
 					},
 				},
 				discord.ApplicationCommandOptionSubCommand{
@@ -576,7 +578,7 @@ func allCommandSpecs() []commandSpec {
 						discord.ApplicationCommandOptionString{Name: "title", Description: "Short sealed drop title", Required: true},
 						discord.ApplicationCommandOptionString{Name: "summary", Description: "Teaser shown before opening or accepting", Required: true},
 						discord.ApplicationCommandOptionString{Name: "reveal", Description: "Private reveal text shown after claiming", Required: true},
-						discord.ApplicationCommandOptionString{Name: "persona", Description: "Optional campaign pack persona key for embed styling"},
+						discord.ApplicationCommandOptionString{Name: "persona", Description: "Optional campaign pack persona key for embed styling", Autocomplete: true},
 						discord.ApplicationCommandOptionString{Name: "item_name", Description: "Optional item name to grant on claim"},
 						discord.ApplicationCommandOptionString{Name: "item_ref", Description: "Optional VTT item reference to grant on claim"},
 						discord.ApplicationCommandOptionString{Name: "currency_key", Description: "Optional currency key to adjust on claim"},

@@ -361,7 +361,7 @@ func formatCampaignConfigSummary(campaignName string, pack *campaignpack.Pack) s
 			p := pack.Personas[k]
 			line := fmt.Sprintf("• `%s` — **%s**", k, p.Name)
 			if p.Style != "" {
-				line += " _(" + p.Style + ")_"
+				line += " *(" + p.Style + ")*"
 			}
 			b.WriteString(listLine(line) + "\n")
 		}

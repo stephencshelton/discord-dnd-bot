@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"github.com/disgoorg/disgo/discord"
+
+	"github.com/stephencshelton/discord-dnd-bot/internal/db"
 )
 
 // handleSearch searches the active campaign's completed session memory without
@@ -32,21 +34,29 @@ func (g *Gateway) handleSearch(ctx context.Context, ic *ictx) error {
 		return ic.reply(fmt.Sprintf("I couldn't find `%s` in this campaign's completed sessions.", query), true)
 	}
 
+	return ic.replyEmbed(searchResultsEmbed(results))
+}
+
+// searchResultsEmbed builds the /search embed. Discord does not reliably render
+// <t:...> timestamp markup inside EmbedField.Name, so the field name uses a
+// plain UTC date while the localized timestamp leads the field value.
+func searchResultsEmbed(results []db.SessionSearchResult) discord.Embed {
 	fields := make([]discord.EmbedField, 0, len(results))
 	for _, result := range results {
+		unix := result.StartedAt.Unix()
 		fields = append(fields, discord.EmbedField{
-			Name: fmt.Sprintf("Session · <t:%d:d>", result.StartedAt.Unix()),
+			Name: fmt.Sprintf("Session · %s", result.StartedAt.UTC().Format("2006-01-02")),
 			// Field values cap at 1024 (not the 4096 an embed DESCRIPTION allows),
 			// and the whole embed caps at 6000 — so the snippets are budgeted
 			// together by fitEmbedFields rather than trimmed independently.
-			Value:  result.Snippet,
+			Value:  fmt.Sprintf("<t:%d:d> (<t:%d:R>)\n%s", unix, unix, result.Snippet),
 			Inline: boolPtr(false),
 		})
 	}
 	const title = "Campaign memory"
-	return ic.replyEmbed(discord.Embed{
+	return discord.Embed{
 		Title:  title,
 		Color:  0x0ea5e9,
 		Fields: fitEmbedFields(len(title), fields),
-	})
+	}
 }
