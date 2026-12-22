@@ -12,6 +12,7 @@ import (
 	"github.com/disgoorg/snowflake/v2"
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/litellm"
+	"github.com/stephencshelton/discord-dnd-bot/internal/logging"
 	"github.com/stephencshelton/discord-dnd-bot/internal/metrics"
 	"github.com/stephencshelton/discord-dnd-bot/internal/prompts"
 )
@@ -40,7 +41,7 @@ func (g *Gateway) handleMessageCreate(e *events.MessageCreate) {
 	defer func() {
 		if r := recover(); r != nil {
 			metrics.PanicsRecovered.WithLabelValues("message").Inc()
-			g.log.Error("message handler panicked; recovered",
+			g.logger().Error("message handler panicked; recovered",
 				"panic", fmt.Sprintf("%v", r), "stack", string(debug.Stack()),
 				"user", authorID, "channel", channelID.String())
 		}
@@ -51,6 +52,10 @@ func (g *Gateway) handleMessageCreate(e *events.MessageCreate) {
 	// budget as a deferred command rather than interactionTimeout.
 	ctx, cancel := context.WithTimeout(context.Background(), g.deferredTimeout())
 	defer cancel()
+	corrID := logging.NewCorrelationID()
+	baseLog := g.logger()
+	msgLog := baseLog.With(logging.CorrelationIDField, corrID, "user", authorID, "channel", channelID.String())
+	ctx = logging.WithLogger(logging.WithCorrelationID(ctx, baseLog, corrID), msgLog)
 
 	isDM := e.GuildID == nil
 	var guildID string
@@ -69,6 +74,13 @@ func (g *Gateway) handleMessageCreate(e *events.MessageCreate) {
 		return
 	} else {
 		guildID = e.GuildID.String()
+	}
+
+	// Give registered thread-message handlers (e.g. active async persona
+	// threads) first crack at guild messages before requiring an @mention. If
+	// no handler claims the message, fall through to normal @mention/DM chat.
+	if !isDM && g.router != nil && g.router.dispatchThreadMessage(ctx, guildID, e) {
+		return
 	}
 
 	// Self ID is populated after Ready; guard against an early message.
