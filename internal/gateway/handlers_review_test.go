@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
+	"github.com/stephencshelton/discord-dnd-bot/internal/proposals"
 )
 
 // TestReviewCustomIDRoundTrip verifies review button/modal custom IDs encode and
@@ -145,6 +146,90 @@ func TestReviewSessionCommandRegistered(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("review-session command not registered")
+	}
+}
+
+// TestReviewViewLedgerOmitsEditButton verifies that non-editable ledger
+// proposals display their kind label, summary, and evidence quote while
+// omitting the Edit button cleanly (leaving Approve, Reject, Skip).
+func TestReviewViewLedgerOmitsEditButton(t *testing.T) {
+	p := db.StateProposal{
+		ID:           uuid.New(),
+		ProposalKind: proposals.KindLedger,
+		EntityName:   "Debt to the Harbor Guild",
+		Explanation:  "Party promised 200gp in exchange for safe passage.",
+		Evidence:     "\"Two hundred gold when we dock, you have our word.\"",
+		Confidence:   0.85,
+	}
+	embed, components := reviewView(p, 0, 2)
+	if !strings.Contains(embed.Description, "Ledger") {
+		t.Errorf("embed description should include kind label Ledger, got %q", embed.Description)
+	}
+	if !strings.Contains(embed.Title, "Debt to the Harbor Guild") {
+		t.Errorf("embed title should include proposal title, got %q", embed.Title)
+	}
+	var hasSummary, hasEvidence bool
+	for _, f := range embed.Fields {
+		if f.Name == "Summary" && strings.Contains(f.Value, "200gp") {
+			hasSummary = true
+		}
+		if f.Name == "Evidence" && strings.Contains(f.Value, "Two hundred gold") {
+			hasEvidence = true
+		}
+	}
+	if !hasSummary {
+		t.Errorf("expected Summary field in ledger card, got fields: %+v", embed.Fields)
+	}
+	if !hasEvidence {
+		t.Errorf("expected Evidence field in ledger card, got fields: %+v", embed.Fields)
+	}
+	if len(components) != 1 {
+		t.Fatalf("expected 1 action row, got %d", len(components))
+	}
+	row, ok := components[0].(discord.ActionRowComponent)
+	if !ok {
+		t.Fatalf("component is not an action row: %T", components[0])
+	}
+	if len(row.Components) != 3 {
+		t.Fatalf("expected 3 buttons (approve/reject/skip) for non-editable ledger kind, got %d", len(row.Components))
+	}
+	for _, c := range row.Components {
+		if btn, ok := c.(discord.ButtonComponent); ok && strings.EqualFold(btn.Label, "Edit") {
+			t.Error("non-editable ledger proposal must not render an Edit button")
+		}
+	}
+}
+
+// TestReviewSessionHasOptionalKindOption guards the /review-session kind filter
+// option and verifies it surfaces in /help command detail rendering.
+func TestReviewSessionHasOptionalKindOption(t *testing.T) {
+	var found bool
+	for _, sp := range allCommandSpecs() {
+		if sp.def.Name != "review-session" {
+			continue
+		}
+		for _, opt := range sp.def.Options {
+			s, ok := opt.(discord.ApplicationCommandOptionString)
+			if !ok || s.Name != "kind" {
+				continue
+			}
+			found = true
+			if s.Required {
+				t.Error("review-session kind option must be optional so empty shows all pending kinds")
+			}
+		}
+	}
+	if !found {
+		t.Fatal("/review-session is missing the optional kind option")
+	}
+
+	helpEmbed := commandDetailEmbed("review-session")
+	joined := helpEmbed.Description
+	for _, f := range helpEmbed.Fields {
+		joined += "\n" + f.Name + "\n" + f.Value
+	}
+	if !strings.Contains(joined, "kind") {
+		t.Errorf("/help command:review-session detail missing option %q; got:\n%s", "kind", joined)
 	}
 }
 

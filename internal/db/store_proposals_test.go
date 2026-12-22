@@ -108,6 +108,7 @@ func applyMinimalProposalSchema(ctx context.Context, dbc *DB) error {
 			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
 			campaign_id UUID NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
 			session_id UUID REFERENCES sessions(id) ON DELETE SET NULL,
+			proposal_kind TEXT NOT NULL DEFAULT 'world_state',
 			action TEXT NOT NULL, entity_kind TEXT NOT NULL,
 			entity_id UUID REFERENCES world_entities(id) ON DELETE SET NULL,
 			entity_name TEXT NOT NULL, patch JSONB NOT NULL DEFAULT '{}'::jsonb,
@@ -115,6 +116,18 @@ func applyMinimalProposalSchema(ctx context.Context, dbc *DB) error {
 			confidence DOUBLE PRECISION NOT NULL DEFAULT 0,
 			status TEXT NOT NULL DEFAULT 'pending', reviewed_by TEXT,
 			created_at TIMESTAMPTZ NOT NULL DEFAULT now(), reviewed_at TIMESTAMPTZ)`,
+		`CREATE TABLE IF NOT EXISTS campaign_ledger (
+			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+			campaign_id UUID NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+			session_id UUID REFERENCES sessions(id) ON DELETE SET NULL,
+			proposal_id UUID REFERENCES state_proposals(id) ON DELETE SET NULL,
+			kind TEXT NOT NULL, title TEXT NOT NULL,
+			summary TEXT NOT NULL DEFAULT '', evidence TEXT NOT NULL DEFAULT '',
+			payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+			approved_by TEXT NOT NULL DEFAULT '',
+			created_at TIMESTAMPTZ NOT NULL DEFAULT now())`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS uq_campaign_ledger_proposal
+			ON campaign_ledger(proposal_id) WHERE proposal_id IS NOT NULL`,
 	}
 	for _, s := range stmts {
 		if _, err := dbc.Pool.Exec(ctx, s); err != nil {

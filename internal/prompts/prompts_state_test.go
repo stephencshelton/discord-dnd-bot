@@ -68,3 +68,14 @@ func TestStateExtractionSchemaEnumeratesKinds(t *testing.T) {
 		}
 	}
 }
+
+// TestStateExtractionSchemaNPCMetadataGuidance ensures the extraction schema
+// guides the model to populate structured attitude, promises, and grudges
+// metadata on NPCs when evidenced in the transcript.
+func TestStateExtractionSchemaNPCMetadataGuidance(t *testing.T) {
+	for _, field := range []string{`"attitude"`, `"promises"`, `"grudges"`} {
+		if !strings.Contains(StateExtractionSchema, field) {
+			t.Errorf("StateExtractionSchema missing NPC metadata guidance for %s", field)
+		}
+	}
+}
