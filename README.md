@@ -390,13 +390,13 @@ To test slash commands, voice capture, S3 audio checkpointing, prompts, and work
    - Gateway health/metrics: `http://127.0.0.1:8080/readyz`
    - Worker health/metrics: `http://127.0.0.1:8081/readyz`
    - RustFS S3 web console (inspect uploaded `.pcm` audio chunks & generated art): `http://127.0.0.1:9001` (credentials from `.env`, default `rustfsadmin` / `rustfsadmin`)
-4. **Or run only backing services in Docker** for faster native `go run` iteration (the same `.env` works for both modes):
+4. **Or run only backing services in Docker** for faster native `go run` iteration (the same `.env` works for both modes; on Linux without Docker Desktop, set `LITELLM_BASE_URL` to `http://localhost:<port>` or your dev cluster URL when running natively):
 
    ```bash
    docker compose up -d postgres redis s3 s3-init
    set -a && source .env && set +a
    CGO_ENABLED=1 go run ./cmd/gateway
-   CGO_ENABLED=1 go run ./cmd/worker
+   HTTP_ADDR=:8081 CGO_ENABLED=1 go run ./cmd/worker
    ```
 5. **Tear down and reset local state** (for example, if you change `LITELLM_EMBED_DIM`):
 
