@@ -14,6 +14,7 @@ import (
 	"github.com/stephencshelton/discord-dnd-bot/internal/discordfmt"
 	"github.com/stephencshelton/discord-dnd-bot/internal/logging"
 	"github.com/stephencshelton/discord-dnd-bot/internal/metrics"
+	"github.com/stephencshelton/discord-dnd-bot/internal/proposals"
 )
 
 // The review workflow lets a DM step through AI-proposed campaign-state changes
@@ -23,10 +24,11 @@ import (
 // untouched. Every action is idempotent (see db.ApproveProposal/RejectProposal),
 // so a double-click or retried interaction can't create duplicates.
 
-// Custom-ID scheme for the review buttons/modals. Format: "rs:<verb>:<uuid>".
-// Keeping the proposal ID in the custom ID makes each button self-describing and
-// stateless — the gateway needs no per-message session state (which wouldn't
-// survive a pod restart anyway).
+// Custom-ID scheme for the review buttons/modals. Format: "rs:<verb>:<uuid>"
+// when unfiltered, or "rs:<verb>:<uuid>:<kind>" when /review-session was
+// invoked with a kind filter so Approve/Reject/Skip/Edit preserve the filter
+// across stateless interactions (which must survive a pod restart without
+// in-memory session state).
 const (
 	reviewIDPrefix = "rs"
 	reviewApprove  = "approve"
@@ -36,23 +38,49 @@ const (
 	reviewModal    = "editmodal"
 )
 
-// reviewCustomID builds a button/modal custom ID for a proposal action.
+// reviewCustomID builds a 3-segment button/modal custom ID for an unfiltered
+// proposal action.
 func reviewCustomID(verb string, proposalID uuid.UUID) string {
-	return fmt.Sprintf("%s:%s:%s", reviewIDPrefix, verb, proposalID)
+	return reviewCustomIDForKind(verb, proposalID, "")
+}
+
+// reviewCustomIDForKind builds a button/modal custom ID that optionally carries
+// the active /review-session kind filter in a 4th segment.
+func reviewCustomIDForKind(verb string, proposalID uuid.UUID, kindFilter string) string {
+	kindFilter = strings.TrimSpace(kindFilter)
+	if kindFilter == "" {
+		return fmt.Sprintf("%s:%s:%s", reviewIDPrefix, verb, proposalID)
+	}
+	return fmt.Sprintf("%s:%s:%s:%s", reviewIDPrefix, verb, proposalID, kindFilter)
 }
 
 // parseReviewCustomID splits a review custom ID back into its verb + proposal
-// ID. ok is false if it's not one of ours.
+// ID. ok is false if it's not one of ours. Accepts both 3-segment (unfiltered)
+// and 4-segment (kind-filtered) IDs.
 func parseReviewCustomID(id string) (verb string, proposalID uuid.UUID, ok bool) {
-	parts := strings.SplitN(id, ":", 3)
-	if len(parts) != 3 || parts[0] != reviewIDPrefix {
-		return "", uuid.Nil, false
+	verb, proposalID, _, ok = parseReviewCustomIDWithKind(id)
+	return verb, proposalID, ok
+}
+
+// parseReviewCustomIDWithKind splits a review custom ID back into its verb,
+// proposal ID, and optional kind filter. ok is false if the ID is malformed or
+// not a review custom ID.
+func parseReviewCustomIDWithKind(id string) (verb string, proposalID uuid.UUID, kindFilter string, ok bool) {
+	parts := strings.SplitN(id, ":", 4)
+	if len(parts) < 3 || parts[0] != reviewIDPrefix {
+		return "", uuid.Nil, "", false
 	}
 	pid, err := uuid.Parse(parts[2])
 	if err != nil {
-		return "", uuid.Nil, false
+		return "", uuid.Nil, "", false
 	}
-	return parts[1], pid, true
+	if len(parts) == 4 {
+		kindFilter = strings.TrimSpace(parts[3])
+		if kindFilter == "" || strings.Contains(kindFilter, ":") {
+			return "", uuid.Nil, "", false
+		}
+	}
+	return parts[1], pid, kindFilter, true
 }
 
 // handleReviewSession is the /review-session command: it finds the pending
@@ -70,9 +98,10 @@ func (g *Gateway) handleReviewSession(ctx context.Context, ic *ictx) error {
 		return ic.reply(err.Error(), true)
 	}
 
-	// Resolve which proposals to review. An optional session_id narrows it to a
-	// single session; otherwise all pending proposals for the campaign.
-	var proposals []db.StateProposal
+	// Resolve which proposals to review. Optional session_id and kind narrow
+	// the queue; leaving both empty shows all pending proposals for the campaign.
+	kind := strings.TrimSpace(ic.optString("kind"))
+	var pending []db.StateProposal
 	if raw := strings.TrimSpace(ic.optString("session_id")); raw != "" {
 		sid, perr := uuid.Parse(raw)
 		if perr != nil {
@@ -85,20 +114,23 @@ func (g *Gateway) handleReviewSession(ctx context.Context, ic *ictx) error {
 		if serr != nil {
 			return serr
 		}
-		proposals, err = g.store.ListPendingProposalsForSession(ctx, sid)
+		pending, err = g.store.ListPendingProposalsForSessionByKind(ctx, sid, kind)
 	} else {
-		proposals, err = g.store.ListPendingProposalsForCampaign(ctx, camp.ID)
+		pending, err = g.store.ListPendingStateProposalsByKind(ctx, camp.ID, kind)
 	}
 	if err != nil {
 		return err
 	}
-	if len(proposals) == 0 {
+	if len(pending) == 0 {
+		if kind != "" {
+			return ic.reply(fmt.Sprintf("✅ No pending `%s` proposals to review.", kind), true)
+		}
 		return ic.reply("✅ No pending campaign-state proposals to review. I'll suggest some after your next recorded session.", true)
 	}
 
 	// Show the first proposal, ephemerally, with action buttons. Remaining count
 	// drives the "N more" hint so the DM knows how far they are.
-	embed, components := reviewView(proposals[0], 0, len(proposals))
+	embed, components := reviewViewWithRegistry(g.proposalRegistry(), pending[0], 0, len(pending), kind)
 	return ic.e.CreateMessage(discord.MessageCreate{
 		Embeds:     []discord.Embed{embed},
 		Components: components,
@@ -106,59 +138,139 @@ func (g *Gateway) handleReviewSession(ctx context.Context, ic *ictx) error {
 	})
 }
 
-// reviewView renders one proposal as an embed + action buttons. idx is the
-// proposal's zero-based position within the pending queue and total how many are
-// pending, so the footer can show "3 of 11" — without it a DM clicking Skip has
-// no way to tell they actually moved.
+// defaultFormatRegistry is a store-less registry used solely to format review
+// cards when a caller invokes reviewView without a wired Gateway (e.g. unit
+// tests).
+var defaultFormatRegistry = mustDefaultFormatRegistry()
+
+func mustDefaultFormatRegistry() *proposals.Registry {
+	reg, err := proposals.NewDefaultRegistry(nil, nil)
+	if err != nil {
+		panic(err)
+	}
+	return reg
+}
+
+func (g *Gateway) proposalRegistry() *proposals.Registry {
+	if g != nil && g.proposals != nil {
+		return g.proposals
+	}
+	return defaultFormatRegistry
+}
+
+type worldApplyCaptureKey struct{}
+
+type worldApplyCapture struct {
+	change *db.AppliedChange
+}
+
+// onWorldProposalApplied runs after a world_state proposal is newly applied.
+// It logs the canonical change, records it on the per-interaction capture (if
+// present), and enqueues an async canon-embedding job.
+func (g *Gateway) onWorldProposalApplied(ctx context.Context, _ db.StateProposal, change *db.AppliedChange) {
+	if change == nil {
+		return
+	}
+	if capVal, ok := ctx.Value(worldApplyCaptureKey{}).(*worldApplyCapture); ok && capVal != nil {
+		capVal.change = change
+	}
+	logging.FromContext(ctx, g.log).Info("proposal approved",
+		"source_kind", change.SourceKind, "source", change.SourceID, "name", change.DisplayName)
+	// Make the newly-canon record retrievable by /ask (async, best-effort).
+	// A character proposal with no matching PC has a zero SourceID — skip.
+	if change.SourceID != uuid.Nil {
+		g.enqueueCanonEmbed(ctx, change.CampaignID, change.SourceKind, change.SourceID)
+	}
+}
+
+// reviewView renders one proposal using the default built-in proposal registry.
 func reviewView(p db.StateProposal, idx, total int) (discord.Embed, []discord.LayoutComponent) {
-	title := "🆕 New " + entityKindLabel(p.EntityKind)
-	color := 0x22c55e // green for create
-	if p.Action == db.ActionUpdateEntity {
-		title = "✏️ Update " + entityKindLabel(p.EntityKind)
-		color = 0x3b82f6 // blue for update
+	return reviewViewWithRegistry(defaultFormatRegistry, p, idx, total, "")
+}
+
+// reviewViewWithRegistry renders one proposal as an embed + action buttons
+// using the registered KindSpec's formatter. idx is the proposal's zero-based
+// position within the pending queue and total how many are pending, so the
+// footer can show "3 of 11" — without it a DM clicking Skip has no way to tell
+// they actually moved. kindFilter (empty when unfiltered) is encoded into the
+// button custom IDs so Approve/Reject/Skip/Edit preserve the active filter.
+func reviewViewWithRegistry(reg *proposals.Registry, p db.StateProposal, idx, total int, kindFilter string) (discord.Embed, []discord.LayoutComponent) {
+	kind := proposals.NormalizeKind(p.ProposalKind)
+	var card proposals.CardView
+	if spec, ok := reg.Get(kind); ok && spec.FormatCard != nil {
+		card = spec.FormatCard(p)
+	} else {
+		card = proposals.CardView{
+			KindLabel: kind,
+			Title:     p.EntityName,
+			Summary:   p.Explanation,
+			Evidence:  p.Evidence,
+			Color:     proposals.DefaultCardColor,
+			Editable:  false,
+		}
 	}
 
-	desc := p.Description()
-	if desc == "" {
-		desc = "_(no description proposed)_"
+	title := card.Title
+	if title == "" {
+		title = card.KindLabel
 	}
 
 	// Field names/values here all come from MODEL output, so none of it can be
 	// trusted to fit: entity names cap at 256, values at 1024, and the embed as a
 	// whole at 6000. fitEmbedFields enforces all three (an over-length embed makes
 	// Discord reject the interaction outright, showing the DM nothing).
-	fields := []discord.EmbedField{
-		{Name: p.EntityName, Value: desc},
+	var fields []discord.EmbedField
+	desc := p.Description()
+	if kind == proposals.KindWorldState {
+		if desc == "" {
+			desc = "_(no description proposed)_"
+		}
+		fields = append(fields, discord.EmbedField{Name: p.EntityName, Value: desc})
+		if card.Summary != "" && card.Summary != desc {
+			fields = append(fields, discord.EmbedField{Name: "Change", Value: card.Summary})
+		}
+	} else {
+		if card.Summary != "" {
+			fields = append(fields, discord.EmbedField{Name: "Summary", Value: card.Summary})
+		} else if desc != "" {
+			name := p.EntityName
+			if name == "" {
+				name = "Proposal"
+			}
+			fields = append(fields, discord.EmbedField{Name: name, Value: desc})
+		}
 	}
-	if p.Explanation != "" {
-		fields = append(fields, discord.EmbedField{Name: "Change", Value: p.Explanation})
+	if card.Evidence != "" {
+		fields = append(fields, discord.EmbedField{Name: "Evidence", Value: card.Evidence})
 	}
-	if p.Evidence != "" {
-		fields = append(fields, discord.EmbedField{Name: "Evidence", Value: p.Evidence})
-	}
-	// Surface any extra structured patch fields (e.g. quest status) so the DM
-	// sees exactly what will be merged into the entity's metadata.
+	// Surface any extra structured patch fields (e.g. quest status, NPC attitude)
+	// so the DM sees exactly what will be merged or recorded.
 	if extra := patchExtras(p); extra != "" {
 		fields = append(fields, discord.EmbedField{Name: "Details", Value: extra})
 	}
 
 	footer := fmt.Sprintf("Confidence %.0f%% · proposal %d of %d pending · nothing changes until you approve", p.Confidence*100, idx+1, total)
-	description := fmt.Sprintf("Proposed change to **%s**", discordfmt.Truncate(p.EntityName, 200))
+	description := fmt.Sprintf("**%s** · Proposed change to **%s**", card.KindLabel, discordfmt.Truncate(p.EntityName, 200))
+	if p.EntityName == "" {
+		description = fmt.Sprintf("**%s**", card.KindLabel)
+	}
 	embed := discord.Embed{
 		Title:       title,
 		Description: description,
-		Color:       color,
+		Color:       card.Color,
 		Fields:      fitEmbedFields(len([]rune(title))+len([]rune(description))+len([]rune(footer)), fields),
 		Footer:      &discord.EmbedFooter{Text: footer},
 	}
 
-	buttons := discord.NewActionRow(
-		discord.NewSuccessButton("Approve", reviewCustomID(reviewApprove, p.ID)),
-		discord.NewDangerButton("Reject", reviewCustomID(reviewReject, p.ID)),
-		discord.NewSecondaryButton("Edit", reviewCustomID(reviewEdit, p.ID)),
-		discord.NewSecondaryButton("Skip", reviewCustomID(reviewSkip, p.ID)),
-	)
-	return embed, []discord.LayoutComponent{buttons}
+	rowBtns := []discord.InteractiveComponent{
+		discord.NewSuccessButton("Approve", reviewCustomIDForKind(reviewApprove, p.ID, kindFilter)),
+		discord.NewDangerButton("Reject", reviewCustomIDForKind(reviewReject, p.ID, kindFilter)),
+	}
+	if card.Editable {
+		rowBtns = append(rowBtns, discord.NewSecondaryButton("Edit", reviewCustomIDForKind(reviewEdit, p.ID, kindFilter)))
+	}
+	rowBtns = append(rowBtns, discord.NewSecondaryButton("Skip", reviewCustomIDForKind(reviewSkip, p.ID, kindFilter)))
+	return embed, []discord.LayoutComponent{discord.NewActionRow(rowBtns...)}
 }
 
 // patchExtras renders non-description patch fields as a short "key: value" list.
@@ -200,14 +312,14 @@ func entityKindLabel(k db.WorldEntityKind) string {
 // logger with review metadata, and updates the ephemeral message on error so
 // the user isn't left with a failed interaction.
 func (g *Gateway) handleReviewButtonInteraction(ctx context.Context, e *events.ComponentInteractionCreate, data discord.ButtonInteractionData) {
-	verb, proposalID, ok := parseReviewCustomID(data.CustomID())
+	verb, proposalID, kindFilter, ok := parseReviewCustomIDWithKind(data.CustomID())
 	if !ok {
 		return
 	}
 	log := logging.FromContext(ctx, g.log).With("component", "review-session", "verb", verb, "proposal", proposalID.String())
 	ctx = logging.WithLogger(ctx, log)
 
-	if err := g.handleReviewButton(ctx, e, verb, proposalID); err != nil {
+	if err := g.handleReviewButton(ctx, e, verb, proposalID, kindFilter); err != nil {
 		log.Error("review button failed", "err", err)
 		_ = e.UpdateMessage(discord.MessageUpdate{
 			Content:    ptr("Something went wrong handling that. Please run `/review-session` again."),
@@ -220,7 +332,7 @@ func (g *Gateway) handleReviewButtonInteraction(ctx context.Context, e *events.C
 // handleReviewButton applies one review action and advances to the next pending
 // proposal in the SAME ephemeral message (edit-in-place), so the DM moves
 // through the queue without re-running the command.
-func (g *Gateway) handleReviewButton(ctx context.Context, e *events.ComponentInteractionCreate, verb string, proposalID uuid.UUID) error {
+func (g *Gateway) handleReviewButton(ctx context.Context, e *events.ComponentInteractionCreate, verb string, proposalID uuid.UUID, kindFilter string) error {
 	reviewerID := e.User().ID.String()
 
 	prop, err := g.store.GetStateProposal(ctx, proposalID)
@@ -233,35 +345,46 @@ func (g *Gateway) handleReviewButton(ctx context.Context, e *events.ComponentInt
 
 	switch verb {
 	case reviewEdit:
+		spec, ok := g.proposalRegistry().Get(proposals.NormalizeKind(prop.ProposalKind))
+		if !ok || !spec.Editable {
+			return g.advanceReviewForCampaign(ctx, e, prop.CampaignID, kindFilter, "This proposal kind cannot be edited directly.")
+		}
 		// Open a modal pre-filled with the current name/description. The modal's
 		// submit (onModalSubmit) saves the edit; the queue isn't advanced here.
-		return e.Modal(editModal(*prop))
+		return e.Modal(editModal(*prop, kindFilter))
 
 	case reviewApprove:
-		change, applied, aerr := g.store.ApproveProposal(ctx, proposalID, reviewerID)
-		if aerr != nil {
-			return aerr
-		}
-		msg := ""
-		if applied {
-			metrics.StateProposalsReviewed.WithLabelValues("approved").Inc()
-			logging.FromContext(ctx, g.log).Info("proposal approved",
-				"source_kind", change.SourceKind, "source", change.SourceID, "name", change.DisplayName, "reviewer", reviewerID)
-			// Make the newly-canon record retrievable by /ask (async, best-effort).
-			// A character proposal with no matching PC has a zero SourceID — skip.
-			if change.SourceID != uuid.Nil {
-				g.enqueueCanonEmbed(ctx, change.CampaignID, change.SourceKind, change.SourceID)
+		reg := g.proposalRegistry()
+		kind := proposals.NormalizeKind(prop.ProposalKind)
+		spec, ok := reg.Get(kind)
+		if !ok {
+			// Fall back to the default ledger applier for unregistered kinds so
+			// a DM is never stuck unable to clear a pending proposal.
+			spec, ok = reg.Get(proposals.KindLedger)
+			if !ok {
+				return fmt.Errorf("no applier registered for proposal kind %q", kind)
 			}
-			if change.SourceKind == db.CanonSourceCharacter && change.SourceID == uuid.Nil {
+		}
+
+		capVal := &worldApplyCapture{}
+		applyCtx := context.WithValue(ctx, worldApplyCaptureKey{}, capVal)
+		aerr := spec.Apply(applyCtx, *prop, reviewerID)
+		var msg string
+		switch {
+		case errors.Is(aerr, proposals.ErrAlreadyDecided):
+			// Idempotent no-op (already decided / double-click).
+			msg = "That proposal was already decided."
+		case aerr != nil:
+			return aerr
+		default:
+			metrics.StateProposalsReviewed.WithLabelValues("approved").Inc()
+			if capVal.change != nil && capVal.change.SourceKind == db.CanonSourceCharacter && capVal.change.SourceID == uuid.Nil {
 				msg = fmt.Sprintf("✅ Approved — but I couldn't find a player character named **%s** to attach it to.", prop.EntityName)
 			} else {
 				msg = fmt.Sprintf("✅ Approved — **%s** is now part of your campaign records.", prop.EntityName)
 			}
-		} else {
-			// Idempotent no-op (already decided / double-click).
-			msg = "That proposal was already decided."
 		}
-		return g.advanceReviewForCampaign(ctx, e, prop.CampaignID, msg)
+		return g.advanceReviewForCampaign(ctx, e, prop.CampaignID, kindFilter, msg)
 
 	case reviewReject:
 		changed, rerr := g.store.RejectProposal(ctx, proposalID, reviewerID)
@@ -273,13 +396,13 @@ func (g *Gateway) handleReviewButton(ctx context.Context, e *events.ComponentInt
 			metrics.StateProposalsReviewed.WithLabelValues("rejected").Inc()
 			msg = fmt.Sprintf("🚫 Rejected — **%s** was not added. Your canon is unchanged.", prop.EntityName)
 		}
-		return g.advanceReviewForCampaign(ctx, e, prop.CampaignID, msg)
+		return g.advanceReviewForCampaign(ctx, e, prop.CampaignID, kindFilter, msg)
 
 	case reviewSkip:
 		// Skip leaves the proposal PENDING, so we must explicitly move to the one
 		// AFTER it — re-rendering "the first pending proposal" would just show the
 		// same card again and look like the button did nothing.
-		return g.advanceReviewAfter(ctx, e, prop.CampaignID, proposalID,
+		return g.advanceReviewAfter(ctx, e, prop.CampaignID, proposalID, kindFilter,
 			fmt.Sprintf("⏭️ Skipped **%s** (still pending).", prop.EntityName))
 
 	default:
@@ -288,35 +411,35 @@ func (g *Gateway) handleReviewButton(ctx context.Context, e *events.ComponentInt
 }
 
 // advanceReviewForCampaign re-queries the campaign's remaining pending proposals
-// and edits the ephemeral message to show the next one (or a done note),
-// prefixing the given status line. Used after a proposal has been DECIDED
-// (approved/rejected), so it has dropped out of the pending list and the head of
-// that list is genuinely the next thing to review.
-func (g *Gateway) advanceReviewForCampaign(ctx context.Context, e *events.ComponentInteractionCreate, campaignID uuid.UUID, status string) error {
-	proposals, err := g.store.ListPendingProposalsForCampaign(ctx, campaignID)
+// (respecting any active kindFilter) and edits the ephemeral message to show
+// the next one (or a done note), prefixing the given status line. Used after a
+// proposal has been DECIDED (approved/rejected), so it has dropped out of the
+// pending list and the head of that list is genuinely the next thing to review.
+func (g *Gateway) advanceReviewForCampaign(ctx context.Context, e *events.ComponentInteractionCreate, campaignID uuid.UUID, kindFilter, status string) error {
+	pending, err := g.store.ListPendingStateProposalsByKind(ctx, campaignID, kindFilter)
 	if err != nil {
 		return err
 	}
-	return g.renderAdvance(e, proposals, 0, status)
+	return g.renderAdvance(e, pending, 0, kindFilter, status)
 }
 
 // advanceReviewAfter shows the pending proposal that FOLLOWS afterID in the
-// stable review order, wrapping around to the first when afterID is last. This
-// is the Skip path: the skipped proposal stays pending, so position — not the
-// pending set — is what changes.
-func (g *Gateway) advanceReviewAfter(ctx context.Context, e *events.ComponentInteractionCreate, campaignID, afterID uuid.UUID, status string) error {
-	proposals, err := g.store.ListPendingProposalsForCampaign(ctx, campaignID)
+// stable review order (respecting any active kindFilter), wrapping around to
+// the first when afterID is last. This is the Skip path: the skipped proposal
+// stays pending, so position — not the pending set — is what changes.
+func (g *Gateway) advanceReviewAfter(ctx context.Context, e *events.ComponentInteractionCreate, campaignID, afterID uuid.UUID, kindFilter, status string) error {
+	pending, err := g.store.ListPendingStateProposalsByKind(ctx, campaignID, kindFilter)
 	if err != nil {
 		return err
 	}
-	next, wrapped := nextPendingIndex(proposals, afterID)
+	next, wrapped := nextPendingIndex(pending, afterID)
 	switch {
-	case len(proposals) == 1 && next == 0:
+	case len(pending) == 1 && next == 0:
 		status += " It's the only proposal still pending, so here it is again — approve or reject it to clear the queue."
 	case wrapped:
 		status += " That was the last one — back to the top of the queue."
 	}
-	return g.renderAdvance(e, proposals, next, status)
+	return g.renderAdvance(e, pending, next, kindFilter, status)
 }
 
 // nextPendingIndex returns the index of the proposal after afterID in ps,
@@ -339,11 +462,11 @@ func nextPendingIndex(ps []db.StateProposal, afterID uuid.UUID) (idx int, wrappe
 // advanceReview is used when we couldn't resolve the campaign (proposal gone);
 // it just clears the message with a status note.
 func (g *Gateway) advanceReview(_ context.Context, e *events.ComponentInteractionCreate, _ uuid.UUID, status string) error {
-	return g.renderAdvance(e, nil, 0, status)
+	return g.renderAdvance(e, nil, 0, "", status)
 }
 
-func (g *Gateway) renderAdvance(e *events.ComponentInteractionCreate, proposals []db.StateProposal, idx int, status string) error {
-	if len(proposals) == 0 {
+func (g *Gateway) renderAdvance(e *events.ComponentInteractionCreate, pending []db.StateProposal, idx int, kindFilter, status string) error {
+	if len(pending) == 0 {
 		content := status + "\n\n🎉 All caught up — no more pending proposals."
 		return e.UpdateMessage(discord.MessageUpdate{
 			Content:    &content,
@@ -351,10 +474,10 @@ func (g *Gateway) renderAdvance(e *events.ComponentInteractionCreate, proposals 
 			Components: &[]discord.LayoutComponent{},
 		})
 	}
-	if idx < 0 || idx >= len(proposals) {
+	if idx < 0 || idx >= len(pending) {
 		idx = 0
 	}
-	embed, components := reviewView(proposals[idx], idx, len(proposals))
+	embed, components := reviewViewWithRegistry(g.proposalRegistry(), pending[idx], idx, len(pending), kindFilter)
 	return e.UpdateMessage(discord.MessageUpdate{
 		Content:    &status,
 		Embeds:     &[]discord.Embed{embed},
@@ -364,8 +487,9 @@ func (g *Gateway) renderAdvance(e *events.ComponentInteractionCreate, proposals 
 
 // editModal builds the modal for editing a proposal's name/description before
 // approval. Field custom IDs are fixed; the modal's own custom ID carries the
-// proposal ID so the submit handler knows which proposal to update.
-func editModal(p db.StateProposal) discord.ModalCreate {
+// proposal ID (and optional kind filter) so the submit handler knows which
+// proposal to update and which filtered queue to re-render.
+func editModal(p db.StateProposal, kindFilter string) discord.ModalCreate {
 	name := discord.NewShortTextInput("name").
 		WithValue(p.EntityName).
 		WithRequired(true).
@@ -374,14 +498,14 @@ func editModal(p db.StateProposal) discord.ModalCreate {
 		WithValue(p.Description()).
 		WithRequired(false).
 		WithPlaceholder("What should the campaign remember about this?")
-	return discord.NewModalCreate(reviewCustomID(reviewModal, p.ID), "Edit proposal").
+	return discord.NewModalCreate(reviewCustomIDForKind(reviewModal, p.ID, kindFilter), "Edit proposal").
 		AddLabel("Name", name).
 		AddLabel("Description", desc)
 }
 
 // handleReviewModalSubmit handles the edit-proposal modal submission.
 func (g *Gateway) handleReviewModalSubmit(ctx context.Context, e *events.ModalSubmitInteractionCreate) {
-	verb, proposalID, ok := parseReviewCustomID(e.Data.CustomID)
+	verb, proposalID, kindFilter, ok := parseReviewCustomIDWithKind(e.Data.CustomID)
 	if !ok || verb != reviewModal {
 		return
 	}
@@ -404,14 +528,15 @@ func (g *Gateway) handleReviewModalSubmit(ctx context.Context, e *events.ModalSu
 	}
 
 	// Re-show the (now edited) proposal so the DM can approve it, keeping its
-	// position in the pending queue so the footer stays accurate.
+	// position in the pending queue (and active kind filter) so the footer
+	// stays accurate.
 	prop, err := g.store.GetStateProposal(ctx, proposalID)
 	if err != nil {
 		_ = e.CreateMessage(discord.MessageCreate{Content: "Saved your edit. Run `/review-session` to continue.", Flags: discord.MessageFlagEphemeral})
 		return
 	}
 	idx, total := 0, 1
-	if pending, lerr := g.store.ListPendingProposalsForCampaign(ctx, prop.CampaignID); lerr == nil && len(pending) > 0 {
+	if pending, lerr := g.store.ListPendingStateProposalsByKind(ctx, prop.CampaignID, kindFilter); lerr == nil && len(pending) > 0 {
 		total = len(pending)
 		for i, p := range pending {
 			if p.ID == proposalID {
@@ -420,7 +545,7 @@ func (g *Gateway) handleReviewModalSubmit(ctx context.Context, e *events.ModalSu
 			}
 		}
 	}
-	embed, components := reviewView(*prop, idx, total)
+	embed, components := reviewViewWithRegistry(g.proposalRegistry(), *prop, idx, total, kindFilter)
 	_ = e.CreateMessage(discord.MessageCreate{
 		Content:    "✏️ Saved your edit — review it below.",
 		Embeds:     []discord.Embed{embed},

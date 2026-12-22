@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -17,6 +18,16 @@ import (
 // DM approves (atomically applying the change to world_entities) or rejects
 // (leaving canon untouched) via /review-session.
 
+// proposalKindOrDefault normalizes an empty proposal kind to DefaultProposalKind
+// ("world_state") so legacy callers and pre-0005 rows behave identically.
+func proposalKindOrDefault(kind string) string {
+	k := strings.TrimSpace(kind)
+	if k == "" {
+		return DefaultProposalKind
+	}
+	return k
+}
+
 // CreateStateProposal inserts a pending proposal and returns it with its
 // generated ID/timestamp populated.
 func (s *Store) CreateStateProposal(ctx context.Context, p StateProposal) (*StateProposal, error) {
@@ -27,13 +38,14 @@ func (s *Store) CreateStateProposal(ctx context.Context, p StateProposal) (*Stat
 	if p.Status == "" {
 		p.Status = ProposalPending
 	}
+	p.ProposalKind = proposalKindOrDefault(p.ProposalKind)
 	err = s.db.Pool.QueryRow(ctx,
 		`INSERT INTO state_proposals
-		   (campaign_id, session_id, action, entity_kind, entity_id, entity_name,
+		   (campaign_id, session_id, proposal_kind, action, entity_kind, entity_id, entity_name,
 		    patch, explanation, evidence, confidence, status)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
 		 RETURNING id, created_at`,
-		p.CampaignID, p.SessionID, string(p.Action), string(p.EntityKind), p.EntityID,
+		p.CampaignID, p.SessionID, p.ProposalKind, string(p.Action), string(p.EntityKind), p.EntityID,
 		p.EntityName, patch, p.Explanation, p.Evidence, p.Confidence, p.Status).
 		Scan(&p.ID, &p.CreatedAt)
 	return &p, err
@@ -66,10 +78,10 @@ func (s *Store) ReplacePendingSessionProposals(ctx context.Context, campaignID, 
 		}
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO state_proposals
-			   (campaign_id, session_id, action, entity_kind, entity_id, entity_name,
+			   (campaign_id, session_id, proposal_kind, action, entity_kind, entity_id, entity_name,
 			    patch, explanation, evidence, confidence, status)
-			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
-			campaignID, sessionID, string(p.Action), string(p.EntityKind), p.EntityID,
+			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+			campaignID, sessionID, proposalKindOrDefault(p.ProposalKind), string(p.Action), string(p.EntityKind), p.EntityID,
 			p.EntityName, patch, p.Explanation, p.Evidence, p.Confidence, ProposalPending); err != nil {
 			return fmt.Errorf("insert proposal: %w", err)
 		}
@@ -87,11 +99,12 @@ func scanProposal(row pgx.Row) (*StateProposal, error) {
 		session *uuid.UUID
 		entity  *uuid.UUID
 	)
-	if err := row.Scan(&p.ID, &p.CampaignID, &session, &action, &kind, &entity,
+	if err := row.Scan(&p.ID, &p.CampaignID, &session, &p.ProposalKind, &action, &kind, &entity,
 		&p.EntityName, &patch, &p.Explanation, &p.Evidence, &p.Confidence,
 		&p.Status, &p.ReviewedBy, &p.CreatedAt, &p.ReviewedAt); err != nil {
 		return nil, err
 	}
+	p.ProposalKind = proposalKindOrDefault(p.ProposalKind)
 	p.SessionID = session
 	p.Action = ProposalAction(action)
 	p.EntityKind = WorldEntityKind(kind)
@@ -102,7 +115,7 @@ func scanProposal(row pgx.Row) (*StateProposal, error) {
 	return &p, nil
 }
 
-const proposalCols = `id, campaign_id, session_id, action, entity_kind, entity_id,
+const proposalCols = `id, campaign_id, session_id, COALESCE(proposal_kind,'world_state'), action, entity_kind, entity_id,
 	entity_name, patch, COALESCE(explanation,''), COALESCE(evidence,''), confidence,
 	status, reviewed_by, created_at, reviewed_at`
 
@@ -143,6 +156,44 @@ func (s *Store) ListPendingProposalsForCampaign(ctx context.Context, campaignID 
 	rows, err := s.db.Pool.Query(ctx,
 		`SELECT `+proposalCols+` FROM state_proposals
 		 WHERE campaign_id=$1 AND status=$2 ORDER BY created_at, id`, campaignID, ProposalPending)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return collectProposals(rows)
+}
+
+// ListPendingStateProposalsByKind returns pending proposals for a campaign
+// filtered by proposal_kind. When kind is empty, all pending proposals across
+// every kind are returned in stable review order.
+func (s *Store) ListPendingStateProposalsByKind(ctx context.Context, campaignID uuid.UUID, kind string) ([]StateProposal, error) {
+	kind = strings.TrimSpace(kind)
+	if kind == "" {
+		return s.ListPendingProposalsForCampaign(ctx, campaignID)
+	}
+	rows, err := s.db.Pool.Query(ctx,
+		`SELECT `+proposalCols+` FROM state_proposals
+		 WHERE campaign_id=$1 AND status=$2 AND proposal_kind=$3
+		 ORDER BY created_at, id`, campaignID, ProposalPending, kind)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return collectProposals(rows)
+}
+
+// ListPendingProposalsForSessionByKind returns pending proposals for a session
+// filtered by proposal_kind. When kind is empty, all pending proposals for the
+// session are returned.
+func (s *Store) ListPendingProposalsForSessionByKind(ctx context.Context, sessionID uuid.UUID, kind string) ([]StateProposal, error) {
+	kind = strings.TrimSpace(kind)
+	if kind == "" {
+		return s.ListPendingProposalsForSession(ctx, sessionID)
+	}
+	rows, err := s.db.Pool.Query(ctx,
+		`SELECT `+proposalCols+` FROM state_proposals
+		 WHERE session_id=$1 AND status=$2 AND proposal_kind=$3
+		 ORDER BY created_at, id`, sessionID, ProposalPending, kind)
 	if err != nil {
 		return nil, err
 	}
@@ -275,10 +326,83 @@ func (s *Store) ApproveProposal(ctx context.Context, id uuid.UUID, reviewerID st
 		return nil, false, err
 	}
 
+	// 3) Record an idempotent campaign_ledger entry in the same transaction so
+	// world_state approvals leave a durable history record alongside the entity
+	// mutation.
+	summary := strings.TrimSpace(p.Explanation)
+	if summary == "" {
+		summary = strings.TrimSpace(p.Description())
+	}
+	propID := p.ID
+	if err := insertLedgerEntryTx(ctx, tx, LedgerEntry{
+		CampaignID: p.CampaignID,
+		SessionID:  p.SessionID,
+		ProposalID: &propID,
+		Kind:       proposalKindOrDefault(p.ProposalKind),
+		Title:      p.EntityName,
+		Summary:    summary,
+		Evidence:   p.Evidence,
+		Payload:    p.Patch,
+		ApprovedBy: reviewerID,
+	}); err != nil {
+		return nil, false, err
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return nil, false, err
 	}
 	return ch, true, nil
+}
+
+// ApproveLedgerOnlyProposal atomically claims a pending proposal (status
+// pending -> approved) and appends an idempotent entry to campaign_ledger
+// without mutating world_entities or player_characters. Safe under retries and
+// double-clicks: an already-decided proposal returns (false, nil).
+func (s *Store) ApproveLedgerOnlyProposal(ctx context.Context, proposalID uuid.UUID, reviewerID string, entry LedgerEntry) (applied bool, err error) {
+	tx, err := s.db.Pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	row := tx.QueryRow(ctx,
+		`UPDATE state_proposals
+		 SET status=$2, reviewed_by=$3, reviewed_at=now()
+		 WHERE id=$1 AND status=$4
+		 RETURNING `+proposalCols,
+		proposalID, ProposalApproved, reviewerID, ProposalPending)
+	p, err := scanProposal(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+
+	propID := p.ID
+	entry.ProposalID = &propID
+	if entry.CampaignID == uuid.Nil {
+		entry.CampaignID = p.CampaignID
+	}
+	if entry.SessionID == nil {
+		entry.SessionID = p.SessionID
+	}
+	if strings.TrimSpace(entry.Kind) == "" {
+		entry.Kind = proposalKindOrDefault(p.ProposalKind)
+	}
+	if strings.TrimSpace(entry.Title) == "" {
+		entry.Title = p.EntityName
+	}
+	if entry.ApprovedBy == "" {
+		entry.ApprovedBy = reviewerID
+	}
+	if err := insertLedgerEntryTx(ctx, tx, entry); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // applyProposalTx performs the canonical change for an approved proposal inside

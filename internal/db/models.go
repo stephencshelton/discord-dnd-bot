@@ -155,27 +155,50 @@ const (
 	ProposalRejected = "rejected"
 )
 
+// DefaultProposalKind is the proposal_kind assigned when a caller leaves
+// StateProposal.ProposalKind empty or reads a pre-0005 row.
+const DefaultProposalKind = "world_state"
+
 // StateProposal is an AI- or human-suggested change to the persistent campaign
 // world, awaiting DM review. It is NEVER canon until approved: approving
-// atomically applies Patch to world_entities and marks the row approved;
-// rejecting leaves canon untouched. This is the guardrail that keeps AI-derived
-// information from silently becoming campaign truth.
+// atomically applies Patch to world_entities (or the registered kind's applier)
+// and marks the row approved; rejecting leaves canon untouched. This is the
+// guardrail that keeps AI-derived information from silently becoming campaign
+// truth.
 type StateProposal struct {
-	ID          uuid.UUID
-	CampaignID  uuid.UUID
-	SessionID   *uuid.UUID // nil for proposals not tied to a specific recording
-	Action      ProposalAction
-	EntityKind  WorldEntityKind
-	EntityID    *uuid.UUID // set for update_entity; nil for create_entity
-	EntityName  string
-	Patch       map[string]any // structured proposed data (description + metadata)
-	Explanation string
-	Evidence    string
-	Confidence  float64
-	Status      string
-	ReviewedBy  *string
-	CreatedAt   time.Time
-	ReviewedAt  *time.Time
+	ID           uuid.UUID
+	CampaignID   uuid.UUID
+	SessionID    *uuid.UUID // nil for proposals not tied to a specific recording
+	ProposalKind string     // discriminator for pluggable proposal kinds (default: "world_state")
+	Action       ProposalAction
+	EntityKind   WorldEntityKind
+	EntityID     *uuid.UUID // set for update_entity; nil for create_entity
+	EntityName   string
+	Patch        map[string]any // structured proposed data (description + metadata)
+	Explanation  string
+	Evidence     string
+	Confidence   float64
+	Status       string
+	ReviewedBy   *string
+	CreatedAt    time.Time
+	ReviewedAt   *time.Time
+}
+
+// LedgerEntry is an append-only campaign history record created when a proposal
+// is approved (or recorded directly). It provides an immutable audit trail for
+// world_state changes and the default persistence target for ledger-only kinds.
+type LedgerEntry struct {
+	ID         uuid.UUID
+	CampaignID uuid.UUID
+	SessionID  *uuid.UUID
+	ProposalID *uuid.UUID
+	Kind       string
+	Title      string
+	Summary    string
+	Evidence   string
+	Payload    map[string]any
+	ApprovedBy string
+	CreatedAt  time.Time
 }
 
 // Description extracts the proposed description string from Patch, if present.

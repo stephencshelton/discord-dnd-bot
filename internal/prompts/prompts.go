@@ -447,7 +447,10 @@ optional, but prefer filling them so entries are consistent with hand-authored
 ones). Put freeform prose in "description" and specifics in these keys:
 - npc: a character (new NPC discovered, or new info about an existing one).
   Fields: "role" (title/role), "location" (where usually found), "status"
-  (attitude: ally/hostile/missing/...). Relationship changes with the party go
+  (alive/missing/...), "attitude" (ally/friendly/neutral/suspicious/hostile),
+  "promises" (commitments made to or by the party, when evidenced in the
+  transcript), and "grudges" (grievances or slights held against the party,
+  when evidenced in the transcript). Relationship changes with the party go
   here on the relevant NPC.
 - location: a place discovered or changed.
   Fields: "region" (larger area), "features" (notable features).

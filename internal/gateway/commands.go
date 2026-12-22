@@ -382,6 +382,7 @@ func allCommandSpecs() []commandSpec {
 			Description: "Review AI-proposed campaign-world changes and approve/reject them",
 			Options: []discord.ApplicationCommandOption{
 				discord.ApplicationCommandOptionString{Name: "session_id", Description: "Review a specific session's proposals (leave empty for all pending)", Autocomplete: true},
+				discord.ApplicationCommandOptionString{Name: "kind", Description: "Filter by proposal kind (e.g. world_state, ledger; leave empty for all pending)"},
 			},
 		}},
 

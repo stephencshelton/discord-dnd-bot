@@ -29,6 +29,7 @@ import (
 	"github.com/stephencshelton/discord-dnd-bot/internal/config"
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
 	"github.com/stephencshelton/discord-dnd-bot/internal/litellm"
+	"github.com/stephencshelton/discord-dnd-bot/internal/proposals"
 	"github.com/stephencshelton/discord-dnd-bot/internal/queue"
 	"github.com/stephencshelton/discord-dnd-bot/internal/storage"
 )
@@ -44,6 +45,7 @@ type Gateway struct {
 	storage       *storage.Store
 	voice         *voiceManager
 	router        *eventRouter
+	proposals     *proposals.Registry
 	appID         snowflake.ID
 	allowedGuilds map[string]struct{}
 	isGuildMember func(guildID, userID string) bool
@@ -68,6 +70,11 @@ func New(cfg *config.Config, log *slog.Logger, store *db.Store, q *queue.Queue, 
 	g.voice = newVoiceManager(g)
 	g.router = newEventRouter()
 	g.registerDefaultRoutes()
+	reg, err := proposals.NewDefaultRegistry(store, g.onWorldProposalApplied)
+	if err != nil {
+		return nil, fmt.Errorf("init proposal registry: %w", err)
+	}
+	g.proposals = reg
 
 	client, err := disgo.New(cfg.Discord.Token,
 		// Surface disgo's internal logs (incl. voice gateway / UDP / DAVE
