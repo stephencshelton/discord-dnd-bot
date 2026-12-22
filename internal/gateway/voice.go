@@ -761,6 +761,7 @@ func (m *voiceManager) reapStale(ctx context.Context, staleAfter time.Duration) 
 			continue
 		}
 		// Move to processing and enqueue transcription of the recovered chunks.
+		// Pass 0 for duration because the reaper only learns a session died after staleAfter, so its true end time is unknown.
 		if err := m.g.store.EndSession(ctx, sess.ID, 0); err != nil {
 			m.g.log.Warn("reaper: end session", "session", sess.ID, "err", err)
 			continue

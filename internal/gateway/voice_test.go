@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -257,5 +258,45 @@ func TestResumeSessionsPassesMaxChunkSeq(t *testing.T) {
 	}
 	if joined[1].sessionID != emptyID.String() || joined[1].startSeq != 0 {
 		t.Fatalf("joined[1] = %+v, want session %s startSeq=0", joined[1], emptyID)
+	}
+}
+
+func TestSessionDurationUsesPersistedStartOverFallback(t *testing.T) {
+	// A resumed session's in-memory capture duration only reflects time since
+	// the gateway restarted, whereas sess.StartedAt holds the original session
+	// start persisted in Postgres. sessionDuration must prefer startedAt.
+	now := time.Date(2026, 4, 15, 22, 15, 0, 0, time.UTC)
+	startedAt := now.Add(-(3*time.Hour + 15*time.Minute))
+	fallback := 12 * time.Minute
+
+	got := sessionDuration(startedAt, now, fallback)
+	want := 3*time.Hour + 15*time.Minute
+	if got != want {
+		t.Fatalf("sessionDuration() = %v, want %v", got, want)
+	}
+}
+
+func TestSessionDurationClampsClockSkewToZero(t *testing.T) {
+	// Minor clock skew between Postgres and the gateway pod can place startedAt
+	// slightly after time.Now(); duration must clamp to 0 rather than persist
+	// or display a negative length.
+	now := time.Date(2026, 4, 15, 22, 0, 0, 0, time.UTC)
+	startedAt := now.Add(5 * time.Second)
+
+	if got := sessionDuration(startedAt, now, 30*time.Second); got != 0 {
+		t.Fatalf("sessionDuration() with clock skew = %v, want 0", got)
+	}
+}
+
+func TestSessionDurationZeroStartUsesFallback(t *testing.T) {
+	// When startedAt is zero (unset), sessionDuration must fall back to the
+	// in-memory capture duration, still clamped to >= 0.
+	now := time.Date(2026, 4, 15, 22, 0, 0, 0, time.UTC)
+
+	if got := sessionDuration(time.Time{}, now, 42*time.Minute); got != 42*time.Minute {
+		t.Fatalf("sessionDuration() with zero startedAt = %v, want 42m0s", got)
+	}
+	if got := sessionDuration(time.Time{}, now, -5*time.Second); got != 0 {
+		t.Fatalf("sessionDuration() with zero startedAt and negative fallback = %v, want 0", got)
 	}
 }
