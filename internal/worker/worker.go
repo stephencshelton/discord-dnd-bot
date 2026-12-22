@@ -54,7 +54,15 @@ type Worker struct {
 func New(cfg *config.Config, log *slog.Logger, q *queue.Queue, store *db.Store, ai *litellm.Client, st *storage.Store) (*Worker, error) {
 	// A separate client for transcription: its HTTP timeout must cover a whole
 	// (possibly multi-hour) recording, so it tracks the transcribe job timeout.
-	transcribeAI := litellm.New(cfg.LiteLLM.BaseURL, cfg.LiteLLM.APIKey, cfg.Worker.TranscribeJobTimeout, litellm.WithLogger(log))
+	// Forward TranscribeBaseURL here too so dedicated local STT hosts actually
+	// receive /v1/audio/transcriptions instead of falling back to BaseURL.
+	transcribeAI := litellm.New(
+		cfg.LiteLLM.BaseURL,
+		cfg.LiteLLM.APIKey,
+		cfg.Worker.TranscribeJobTimeout,
+		litellm.WithLogger(log),
+		litellm.WithTranscribeBaseURL(cfg.LiteLLM.TranscribeBaseURL),
+	)
 	w := &Worker{
 		cfg:          cfg,
 		log:          log,

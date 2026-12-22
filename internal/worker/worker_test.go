@@ -6,6 +6,9 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -222,5 +225,56 @@ func TestWorkerProcessPanicRecovery(t *testing.T) {
 	}
 	if delta := counterValue(t, "discord_dnd_bot_jobs_processed_total", map[string]string{"type": string(panicType), "status": "panic"}) - processedBefore; delta != 1 {
 		t.Errorf("JobsProcessed(%q, panic) delta = %v, want 1", panicType, delta)
+	}
+}
+
+// TestNewWiresTranscribeBaseURL verifies that Worker.New forwards
+// cfg.LiteLLM.TranscribeBaseURL to its dedicated transcribeAI client (and does
+// not leak the LiteLLM API key to the separate STT host).
+func TestNewWiresTranscribeBaseURL(t *testing.T) {
+	mainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected transcription request sent to main LiteLLM base URL: %s", r.URL.Path)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer mainSrv.Close()
+
+	var sttHits int
+	var gotAuth string
+	sttSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sttHits++
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"text":"hello tavern"}`))
+	}))
+	defer sttSrv.Close()
+
+	cfg := &config.Config{
+		LiteLLM: config.LiteLLMConfig{
+			BaseURL:           mainSrv.URL,
+			TranscribeBaseURL: sttSrv.URL,
+			APIKey:            "secret-litellm-key",
+		},
+		Worker: config.WorkerConfig{
+			JobTimeout:           30 * time.Second,
+			TranscribeJobTimeout: 5 * time.Second,
+		},
+	}
+
+	w, err := New(cfg, discardLogger(), nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("New() unexpected error: %v", err)
+	}
+	got, err := w.transcribeAI.Transcribe(context.Background(), "Systran/faster-whisper-small", "clip.wav", "", strings.NewReader("RIFF"))
+	if err != nil {
+		t.Fatalf("transcribeAI.Transcribe() unexpected error: %v", err)
+	}
+	if got != "hello tavern" {
+		t.Fatalf("transcript = %q, want %q", got, "hello tavern")
+	}
+	if sttHits != 1 {
+		t.Fatalf("sttHits = %d, want 1", sttHits)
+	}
+	if gotAuth != "" {
+		t.Fatalf("Authorization header leaked to dedicated STT host: %q", gotAuth)
 	}
 }
