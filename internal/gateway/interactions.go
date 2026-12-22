@@ -131,10 +131,16 @@ func (ic *ictx) subcommand() string {
 	return seg
 }
 
+// interactionID returns the unique Discord snowflake ID for this interaction,
+// suitable as a deterministic idempotency key for mutating slash commands.
+func (ic *ictx) interactionID() string { return ic.e.ID().String() }
+
 // option reads (disgo flattens options across subcommands).
-func (ic *ictx) optString(name string) string { return ic.data.String(name) }
-func (ic *ictx) optInt(name string) int       { return ic.data.Int(name) }
-func (ic *ictx) optBool(name string) bool     { return ic.data.Bool(name) }
+func (ic *ictx) optString(name string) string        { return ic.data.String(name) }
+func (ic *ictx) optInt(name string) int              { return ic.data.Int(name) }
+func (ic *ictx) optIntOpt(name string) (int, bool)   { return ic.data.OptInt(name) }
+func (ic *ictx) optBool(name string) bool            { return ic.data.Bool(name) }
+func (ic *ictx) optBoolOpt(name string) (bool, bool) { return ic.data.OptBool(name) }
 
 // optChannel returns a selected channel option's ID as a string, or "".
 func (ic *ictx) optChannel(name string) string {
@@ -460,6 +466,10 @@ func (g *Gateway) routeCommand(ic *ictx) {
 		err = g.handleCampaign(ctx, ic)
 	case "campaign-config":
 		err = g.handleCampaignConfig(ctx, ic)
+	case "clock":
+		err = g.handleClock(ctx, ic)
+	case "meter":
+		err = g.handleMeter(ctx, ic)
 	case "character":
 		err = g.handleCharacter(ctx, ic)
 	case "world":

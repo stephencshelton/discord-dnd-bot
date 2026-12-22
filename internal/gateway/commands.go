@@ -378,6 +378,76 @@ func allCommandSpecs() []commandSpec {
 		}},
 
 		{dm: false, def: discord.SlashCommandCreate{
+			Name:        "clock",
+			Description: "Track campaign clocks and countdowns",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "status",
+					Description: "Show active campaign clocks",
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "set",
+					Description: "Create or update a campaign clock (requires Manage Server)",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{Name: "key", Description: "Short slug key (e.g. siege_timer)", Required: true},
+						discord.ApplicationCommandOptionString{Name: "label", Description: "Display label (e.g. Siege Countdown)", Required: true},
+						discord.ApplicationCommandOptionInt{Name: "max", Description: "Maximum value (0 for open-ended)", Required: true},
+						discord.ApplicationCommandOptionInt{Name: "current", Description: "Starting/current value (defaults to max for count_down, 0 for count_up)"},
+						discord.ApplicationCommandOptionString{Name: "direction", Description: "Clock direction (default: count_down)", Choices: clockDirectionChoices()},
+						discord.ApplicationCommandOptionString{Name: "unit", Description: "Unit label (default: segments)"},
+						discord.ApplicationCommandOptionString{Name: "visibility", Description: "Who can see this clock (default: public)", Choices: clockVisibilityChoices()},
+						discord.ApplicationCommandOptionBool{Name: "hard_capped", Description: "Reject deltas outside [0, max] (default: true)"},
+					},
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "tick",
+					Description: "Apply a positive or negative delta to a clock (requires Manage Server)",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{Name: "key", Description: "Clock key", Required: true},
+						discord.ApplicationCommandOptionInt{Name: "delta", Description: "Amount to add (negative to spend/decrement)", Required: true},
+						discord.ApplicationCommandOptionString{Name: "reason", Description: "Optional reason recorded in the ledger"},
+					},
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "reset",
+					Description: "Reset a clock to its starting value (requires Manage Server)",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{Name: "key", Description: "Clock key", Required: true},
+						discord.ApplicationCommandOptionString{Name: "reason", Description: "Optional reason recorded in the ledger"},
+					},
+				},
+			},
+		}},
+
+		{dm: false, def: discord.SlashCommandCreate{
+			Name:        "meter",
+			Description: "View and adjust per-character numeric meters",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "show",
+					Description: "Show tracked character meters",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{Name: "character", Description: "Optional character name filter"},
+					},
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "adjust",
+					Description: "Adjust a character meter, creating it on first use (requires Manage Server)",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{Name: "character", Description: "Character name", Required: true},
+						discord.ApplicationCommandOptionString{Name: "key", Description: "Meter key (e.g. stress, luck, ammo)", Required: true},
+						discord.ApplicationCommandOptionInt{Name: "delta", Description: "Amount to add (negative to subtract)", Required: true},
+						discord.ApplicationCommandOptionString{Name: "label", Description: "Display label (defaults to key on creation)"},
+						discord.ApplicationCommandOptionInt{Name: "min", Description: "Optional lower bound (applied on creation or update)"},
+						discord.ApplicationCommandOptionInt{Name: "max", Description: "Optional upper bound (applied on creation or update)"},
+						discord.ApplicationCommandOptionString{Name: "vtt_meter_key", Description: "Optional external VTT meter key for outbox sync"},
+						discord.ApplicationCommandOptionString{Name: "reason", Description: "Optional reason recorded in the ledger"},
+					},
+				},
+			},
+		}},
+
+		{dm: false, def: discord.SlashCommandCreate{
 			Name:        "review-session",
 			Description: "Review AI-proposed campaign-world changes and approve/reject them",
 			Options: []discord.ApplicationCommandOption{
@@ -409,6 +479,22 @@ func allCommandSpecs() []commandSpec {
 				discord.ApplicationCommandOptionString{Name: "server", Description: "The server to use for DM chat/recaps (leave empty to see your current choice)", Autocomplete: true},
 			},
 		}},
+	}
+}
+
+// clockDirectionChoices are the valid directions for /clock set.
+func clockDirectionChoices() []discord.ApplicationCommandOptionChoiceString {
+	return []discord.ApplicationCommandOptionChoiceString{
+		{Name: "Count down (from max to 0)", Value: "count_down"},
+		{Name: "Count up (from 0 to max)", Value: "count_up"},
+	}
+}
+
+// clockVisibilityChoices are the valid visibility modes for /clock set.
+func clockVisibilityChoices() []discord.ApplicationCommandOptionChoiceString {
+	return []discord.ApplicationCommandOptionChoiceString{
+		{Name: "Public (visible to players)", Value: "public"},
+		{Name: "DM only (hidden from players)", Value: "dm_only"},
 	}
 }
 
