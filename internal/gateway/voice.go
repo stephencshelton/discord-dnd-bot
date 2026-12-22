@@ -752,7 +752,6 @@ func (m *voiceManager) reapStale(ctx context.Context, staleAfter time.Duration) 
 			m.g.log.Warn("reaper: enqueue transcribe", "session", sess.ID, "err", err)
 			continue
 		}
-		metrics.JobsEnqueued.WithLabelValues(string(queue.JobTranscribeSession)).Inc()
 		m.g.log.Info("reaper: recovered crashed session from checkpoints",
 			"session", sess.ID, "guild", sess.GuildID, "chunks", len(keys))
 	}

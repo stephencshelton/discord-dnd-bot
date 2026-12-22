@@ -22,6 +22,8 @@ var (
 	}, []string{"command"})
 
 	// JobsEnqueued counts jobs pushed to the queue by type.
+	// Owned by Queue.Enqueue, which increments it after LPush succeeds; call
+	// sites must not increment this counter directly or each job is double-counted.
 	JobsEnqueued = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "discord_dnd_bot_jobs_enqueued_total",
 		Help: "Jobs enqueued, by type.",

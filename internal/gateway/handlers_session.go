@@ -156,7 +156,6 @@ func (g *Gateway) sessionStop(ctx context.Context, ic *ictx, guildID string) err
 	}); err != nil {
 		return err
 	}
-	metrics.JobsEnqueued.WithLabelValues(string(queue.JobTranscribeSession)).Inc()
 	return ic.followup(fmt.Sprintf("⏹️ Recorded %s. Transcribing and writing your session notes now — I'll post them when ready.", duration.Round(time.Second)))
 }
 
@@ -262,7 +261,6 @@ func (g *Gateway) sessionRequeue(ctx context.Context, ic *ictx, guildID string) 
 		}); err != nil {
 			return err
 		}
-		metrics.JobsEnqueued.WithLabelValues(string(queue.JobExtractState)).Inc()
 		log.Info("session state-extraction requeued", "session", sess.ID, "user", ic.userID())
 		return ic.reply(fmt.Sprintf(
 			"🧭 Re-deriving world-state proposals for session `%s` from the saved transcript (transcript and notes are untouched). I'll post when they're ready, then run `/review-session`.",
@@ -280,7 +278,6 @@ func (g *Gateway) sessionRequeue(ctx context.Context, ic *ictx, guildID string) 
 	}); err != nil {
 		return err
 	}
-	metrics.JobsEnqueued.WithLabelValues(string(queue.JobTranscribeSession)).Inc()
 	log.Info("session requeued by admin", "session", sess.ID, "user", ic.userID())
 	return ic.reply(fmt.Sprintf("🔁 Requeued session `%s`. I'll post the notes when they're ready.", sess.ID), true)
 }
