@@ -1,7 +1,9 @@
 package db
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 
 	"github.com/google/uuid"
@@ -57,15 +59,15 @@ func (s *Store) CreateCampaign(ctx context.Context, guildID, name, system, premi
 	err := s.db.Pool.QueryRow(ctx,
 		`INSERT INTO campaigns (guild_id, name, system, premise)
 		 VALUES ($1,$2,$3,$4)
-		 RETURNING id, guild_id, name, COALESCE(system,''), COALESCE(premise,''), archived, created_at, updated_at`,
+		 RETURNING id, guild_id, name, COALESCE(system,''), COALESCE(premise,''), COALESCE(config, '{}'::jsonb), archived, created_at, updated_at`,
 		guildID, name, system, premise).
-		Scan(&c.ID, &c.GuildID, &c.Name, &c.System, &c.Premise, &c.Archived, &c.CreatedAt, &c.UpdatedAt)
+		Scan(&c.ID, &c.GuildID, &c.Name, &c.System, &c.Premise, &c.Config, &c.Archived, &c.CreatedAt, &c.UpdatedAt)
 	return &c, err
 }
 
 // ListCampaigns returns campaigns for a guild, optionally including archived.
 func (s *Store) ListCampaigns(ctx context.Context, guildID string, includeArchived bool) ([]Campaign, error) {
-	q := `SELECT id, guild_id, name, COALESCE(system,''), COALESCE(premise,''), archived, created_at, updated_at
+	q := `SELECT id, guild_id, name, COALESCE(system,''), COALESCE(premise,''), COALESCE(config, '{}'::jsonb), archived, created_at, updated_at
 	      FROM campaigns WHERE guild_id=$1`
 	if !includeArchived {
 		q += ` AND NOT archived`
@@ -79,7 +81,7 @@ func (s *Store) ListCampaigns(ctx context.Context, guildID string, includeArchiv
 	var out []Campaign
 	for rows.Next() {
 		var c Campaign
-		if err := rows.Scan(&c.ID, &c.GuildID, &c.Name, &c.System, &c.Premise, &c.Archived, &c.CreatedAt, &c.UpdatedAt); err != nil {
+		if err := rows.Scan(&c.ID, &c.GuildID, &c.Name, &c.System, &c.Premise, &c.Config, &c.Archived, &c.CreatedAt, &c.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, c)
@@ -91,9 +93,9 @@ func (s *Store) ListCampaigns(ctx context.Context, guildID string, includeArchiv
 func (s *Store) GetCampaign(ctx context.Context, id uuid.UUID) (*Campaign, error) {
 	var c Campaign
 	err := s.db.Pool.QueryRow(ctx,
-		`SELECT id, guild_id, name, COALESCE(system,''), COALESCE(premise,''), archived, created_at, updated_at
+		`SELECT id, guild_id, name, COALESCE(system,''), COALESCE(premise,''), COALESCE(config, '{}'::jsonb), archived, created_at, updated_at
 		 FROM campaigns WHERE id=$1`, id).
-		Scan(&c.ID, &c.GuildID, &c.Name, &c.System, &c.Premise, &c.Archived, &c.CreatedAt, &c.UpdatedAt)
+		Scan(&c.ID, &c.GuildID, &c.Name, &c.System, &c.Premise, &c.Config, &c.Archived, &c.CreatedAt, &c.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -105,6 +107,19 @@ func (s *Store) UpdateCampaign(ctx context.Context, id uuid.UUID, name, system, 
 	_, err := s.db.Pool.Exec(ctx,
 		`UPDATE campaigns SET name=$2, system=$3, premise=$4, updated_at=now() WHERE id=$1`,
 		id, name, system, premise)
+	return err
+}
+
+// UpdateCampaignConfig persists a validated JSON campaign configuration pack.
+// Empty or nil input is normalized to "{}" so the NOT NULL JSONB column always
+// holds a valid JSON object.
+func (s *Store) UpdateCampaignConfig(ctx context.Context, id uuid.UUID, raw json.RawMessage) error {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		raw = json.RawMessage("{}")
+	}
+	_, err := s.db.Pool.Exec(ctx,
+		`UPDATE campaigns SET config=$2::jsonb, updated_at=now() WHERE id=$1`,
+		id, []byte(raw))
 	return err
 }
 
@@ -134,10 +149,10 @@ func (s *Store) SetActiveCampaign(ctx context.Context, guildID string, campaignI
 func (s *Store) GetActiveCampaign(ctx context.Context, guildID string) (*Campaign, error) {
 	var c Campaign
 	err := s.db.Pool.QueryRow(ctx,
-		`SELECT c.id, c.guild_id, c.name, COALESCE(c.system,''), COALESCE(c.premise,''), c.archived, c.created_at, c.updated_at
+		`SELECT c.id, c.guild_id, c.name, COALESCE(c.system,''), COALESCE(c.premise,''), COALESCE(c.config, '{}'::jsonb), c.archived, c.created_at, c.updated_at
 		 FROM active_campaign a JOIN campaigns c ON c.id=a.campaign_id
 		 WHERE a.guild_id=$1`, guildID).
-		Scan(&c.ID, &c.GuildID, &c.Name, &c.System, &c.Premise, &c.Archived, &c.CreatedAt, &c.UpdatedAt)
+		Scan(&c.ID, &c.GuildID, &c.Name, &c.System, &c.Premise, &c.Config, &c.Archived, &c.CreatedAt, &c.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}

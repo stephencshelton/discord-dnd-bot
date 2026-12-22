@@ -51,8 +51,9 @@ func TestDeferredTimeoutUnconfigured(t *testing.T) {
 // "thinking..." message.
 func TestDeferredBudgetsFitDiscordFollowupWindow(t *testing.T) {
 	budgets := map[string]time.Duration{
-		"deferredVoiceTimeout": deferredVoiceTimeout,
-		"deferredPurgeTimeout": deferredPurgeTimeout,
+		"deferredVoiceTimeout":  deferredVoiceTimeout,
+		"deferredPurgeTimeout":  deferredPurgeTimeout,
+		"deferredImportTimeout": deferredImportTimeout,
 	}
 	for name, d := range budgets {
 		if d <= interactionTimeout {

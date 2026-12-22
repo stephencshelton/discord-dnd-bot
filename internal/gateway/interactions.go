@@ -43,6 +43,13 @@ const (
 	// call) before touching the DB. It gets the widest budget because giving up
 	// partway leaves orphaned audio the operator has to clean up by hand.
 	deferredPurgeTimeout = 5 * time.Minute
+
+	// deferredImportTimeout bounds /campaign-config import, which downloads a
+	// bounded JSON attachment (<= 64 KiB) from Discord's CDN, validates it, and
+	// persists it to PostgreSQL. Longer than interactionTimeout so transient
+	// CDN latency does not abort a valid import, while staying well inside
+	// Discord's ~15-minute followup window.
+	deferredImportTimeout = 30 * time.Second
 )
 
 // deferredTimeout is how long a handler may keep working AFTER it has deferred.
@@ -135,6 +142,38 @@ func (ic *ictx) optChannel(name string) string {
 		return ch.ID.String()
 	}
 	return ""
+}
+
+// attachmentInfo is the disgo-agnostic view of a slash-command file attachment.
+type attachmentInfo struct {
+	URL      string
+	Filename string
+	Size     int
+}
+
+// optAttachment returns a selected attachment option, if present.
+func (ic *ictx) optAttachment(name string) (attachmentInfo, bool) {
+	att, ok := ic.data.OptAttachment(name)
+	if !ok {
+		return attachmentInfo{}, false
+	}
+	return attachmentInfo{
+		URL:      att.URL,
+		Filename: att.Filename,
+		Size:     att.Size,
+	}, true
+}
+
+// canManageGuild reports whether the invoking guild member holds Manage Server
+// or Administrator permissions. Returns false in DMs or when member metadata
+// is absent.
+func (ic *ictx) canManageGuild() bool {
+	m := ic.e.Member()
+	if m == nil {
+		return false
+	}
+	return m.Permissions.Has(discord.PermissionManageGuild) ||
+		m.Permissions.Has(discord.PermissionAdministrator)
 }
 
 // --- reply helpers ---
@@ -281,6 +320,17 @@ func (ic *ictx) followup(content string) error {
 // A pathological reply is still bounded: at most maxFollowupMessages parts are
 // sent and the last one is marked as trimmed.
 func (ic *ictx) followupLong(content string) error {
+	return ic.followupLongWithVisibility(content, false)
+}
+
+// followupLongEphemeral is the ephemeral counterpart to followupLong for
+// handlers that deferred with ephemeral=true, ensuring overflow chunks stay
+// ephemeral instead of posting publicly in the channel.
+func (ic *ictx) followupLongEphemeral(content string) error {
+	return ic.followupLongWithVisibility(content, true)
+}
+
+func (ic *ictx) followupLongWithVisibility(content string, ephemeral bool) error {
 	chunks := discordfmt.ChunkMarkdown(content, discordfmt.ChunkLimit)
 	switch len(chunks) {
 	case 0:
@@ -292,8 +342,7 @@ func (ic *ictx) followupLong(content string) error {
 	if err := ic.followup(chunks[0]); err != nil {
 		return err
 	}
-	// These paths ack non-ephemerally, so the overflow is public to match.
-	return ic.sendFollowups(chunks[1:], false)
+	return ic.sendFollowups(chunks[1:], ephemeral)
 }
 
 // maxFollowupMessages bounds how many messages one command reply may occupy, so
@@ -409,6 +458,8 @@ func (g *Gateway) routeCommand(ic *ictx) {
 	switch name {
 	case "campaign":
 		err = g.handleCampaign(ctx, ic)
+	case "campaign-config":
+		err = g.handleCampaignConfig(ctx, ic)
 	case "character":
 		err = g.handleCharacter(ctx, ic)
 	case "world":

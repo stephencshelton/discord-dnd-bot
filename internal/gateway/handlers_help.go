@@ -60,6 +60,8 @@ func optionRequired(o discord.ApplicationCommandOption) bool {
 		return v.Required
 	case discord.ApplicationCommandOptionRole:
 		return v.Required
+	case discord.ApplicationCommandOptionAttachment:
+		return v.Required
 	}
 	return false
 }
@@ -239,6 +241,8 @@ func optionTypeName(t discord.ApplicationCommandOptionType) string {
 		return "user"
 	case discord.ApplicationCommandOptionTypeRole:
 		return "role"
+	case discord.ApplicationCommandOptionTypeAttachment:
+		return "file"
 	default:
 		return "value"
 	}

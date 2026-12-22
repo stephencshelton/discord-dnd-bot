@@ -1,6 +1,7 @@
 package db
 
 import (
+	"encoding/json"
 	"time"
 
 	"github.com/google/uuid"
@@ -21,6 +22,7 @@ type Campaign struct {
 	Name      string
 	System    string
 	Premise   string
+	Config    json.RawMessage
 	Archived  bool
 	CreatedAt time.Time
 	UpdatedAt time.Time

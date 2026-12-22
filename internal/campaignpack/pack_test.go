@@ -1,0 +1,207 @@
+package campaignpack
+
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+// TestParseEmptyAndDefault ensures empty input and "{}" produce a valid v1
+// pack with all optional modules disabled and dm_review as the default approval
+// mode, preserving backward compatibility for existing campaign rows.
+func TestParseEmptyAndDefault(t *testing.T) {
+	for _, raw := range []string{"", "   ", "{}"} {
+		p, err := Parse([]byte(raw))
+		if err != nil {
+			t.Fatalf("Parse(%q) unexpected error: %v", raw, err)
+		}
+		if p.Version != SupportedVersion {
+			t.Errorf("Parse(%q).Version = %d, want %d", raw, p.Version, SupportedVersion)
+		}
+		if p.ModuleEnabled("downtime") {
+			t.Errorf("Parse(%q): unset module must default to false", raw)
+		}
+		if got := p.ApprovalModeFor("create_entity", ""); got != ApprovalModeDMReview {
+			t.Errorf("Parse(%q).ApprovalModeFor() = %q, want %q", raw, got, ApprovalModeDMReview)
+		}
+	}
+}
+
+// TestParseValidFullPack verifies round-trip parsing, validation, marshaling,
+// and helper accessors on a complete generic campaign pack.
+func TestParseValidFullPack(t *testing.T) {
+	raw := `{
+		"version": 1,
+		"modules": {
+			"downtime": true,
+			"audit_log": false
+		},
+		"personas": {
+			"chronicler": {
+				"name": "The Chronicler",
+				"instructions": "Summarize events concisely in third person.",
+				"style": "matter-of-fact",
+				"color": 3447003
+			}
+		},
+		"channels": {
+			"broadcast_channel_id": "123456789012345678",
+			"downtime_channel_id": "234567890123456789",
+			"audit_log_channel_id": "345678901234567890"
+		},
+		"formulas": {
+			"standard_dc": "10 + 2 * tier",
+			"contested_dc": "10 + mod + tier"
+		},
+		"approval_policies": {
+			"create_entity": "dm_review",
+			"downtime_roll": "auto"
+		}
+	}`
+
+	p, err := Parse([]byte(raw))
+	if err != nil {
+		t.Fatalf("Parse valid pack failed: %v", err)
+	}
+	if !p.ModuleEnabled("downtime") {
+		t.Error("expected downtime module to be enabled")
+	}
+	if p.ModuleEnabled("audit_log") {
+		t.Error("expected audit_log module to be disabled")
+	}
+	if p.ModuleEnabled("missing") {
+		t.Error("expected missing module to be disabled")
+	}
+	if got := p.ApprovalModeFor("downtime_roll", ApprovalModeDMReview); got != ApprovalModeAuto {
+		t.Errorf("ApprovalModeFor(downtime_roll) = %q, want %q", got, ApprovalModeAuto)
+	}
+	if got := p.ApprovalModeFor("create_entity", ApprovalModeAuto); got != ApprovalModeDMReview {
+		t.Errorf("ApprovalModeFor(create_entity) = %q, want %q", got, ApprovalModeDMReview)
+	}
+	if got := p.ApprovalModeFor("unset_kind", ApprovalModeAuto); got != ApprovalModeAuto {
+		t.Errorf("ApprovalModeFor(unset_kind, auto) = %q, want %q", got, ApprovalModeAuto)
+	}
+	if got := p.ApprovalModeFor("unset_kind", ""); got != ApprovalModeDMReview {
+		t.Errorf("ApprovalModeFor(unset_kind, empty) = %q, want %q", got, ApprovalModeDMReview)
+	}
+
+	dc, err := p.EvalFormula("standard_dc", map[string]int{"tier": 3})
+	if err != nil {
+		t.Fatalf("EvalFormula(standard_dc) error: %v", err)
+	}
+	if dc != 16 {
+		t.Errorf("standard_dc(tier=3) = %d, want 16", dc)
+	}
+
+	marshaled, err := p.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal failed: %v", err)
+	}
+	reparsed, err := Parse(marshaled)
+	if err != nil {
+		t.Fatalf("re-Parse after Marshal failed: %v", err)
+	}
+	if !reparsed.ModuleEnabled("downtime") || reparsed.Personas["chronicler"].Name != "The Chronicler" {
+		t.Errorf("round-trip mismatch: %+v", reparsed)
+	}
+}
+
+// TestParseRejectsUnknownFieldsAndTrailingData guards strict decoding so typos
+// in imported JSON files fail loudly instead of being silently ignored.
+func TestParseRejectsUnknownFieldsAndTrailingData(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"unknown top-level field", `{"version": 1, "unknown_key": true}`},
+		{"unknown persona field", `{"personas": {"a": {"name": "A", "instructions": "Hi", "extra": 1}}}`},
+		{"unknown channel field", `{"channels": {"other_channel_id": "123"}}`},
+		{"trailing JSON object", `{"version": 1}{"version": 1}`},
+		{"malformed JSON", `{"version": 1`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Parse([]byte(tc.raw)); err == nil {
+				t.Fatalf("Parse(%s) succeeded, want error", tc.raw)
+			}
+		})
+	}
+}
+
+// TestParseRejectsOversizedPack guards the MaxPackBytes cap against oversized
+// uploads before JSON decoding runs.
+func TestParseRejectsOversizedPack(t *testing.T) {
+	oversized := bytes.Repeat([]byte(" "), MaxPackBytes+1)
+	if _, err := Parse(oversized); err == nil {
+		t.Fatal("expected error for oversized pack")
+	}
+}
+
+// TestValidateRejectsInvalidSchemas verifies every schema invariant: version,
+// key characters, persona bounds/color, channel snowflake format, formula
+// syntax, approval mode values, and collection caps.
+func TestValidateRejectsInvalidSchemas(t *testing.T) {
+	tooManyModules := make(map[string]bool, MaxModules+1)
+	for i := 0; i <= MaxModules; i++ {
+		tooManyModules["m"+strings.Repeat("x", 2)+string(rune('a'+i%26))+string(rune('0'+i/26))] = true
+	}
+
+	cases := []struct {
+		name string
+		pack *Pack
+	}{
+		{"nil pack", nil},
+		{"unsupported version", &Pack{Version: 99}},
+		{"negative version", &Pack{Version: -1}},
+		{"empty module key", &Pack{Version: 1, Modules: map[string]bool{"": true}}},
+		{"invalid module key char", &Pack{Version: 1, Modules: map[string]bool{"bad key!": true}}},
+		{"overlong key", &Pack{Version: 1, Modules: map[string]bool{strings.Repeat("a", MaxKeyLen+1): true}}},
+		{"too many modules", &Pack{Version: 1, Modules: tooManyModules}},
+		{"persona empty name", &Pack{Version: 1, Personas: map[string]Persona{"p": {Name: "   ", Instructions: "ok"}}}},
+		{"persona empty instructions", &Pack{Version: 1, Personas: map[string]Persona{"p": {Name: "A", Instructions: ""}}}},
+		{"persona overlong name", &Pack{Version: 1, Personas: map[string]Persona{"p": {Name: strings.Repeat("a", MaxPersonaNameLen+1), Instructions: "ok"}}}},
+		{"persona overlong instructions", &Pack{Version: 1, Personas: map[string]Persona{"p": {Name: "A", Instructions: strings.Repeat("a", MaxPersonaInstructionsLen+1)}}}},
+		{"persona overlong style", &Pack{Version: 1, Personas: map[string]Persona{"p": {Name: "A", Instructions: "ok", Style: strings.Repeat("s", MaxPersonaStyleLen+1)}}}},
+		{"persona negative color", &Pack{Version: 1, Personas: map[string]Persona{"p": {Name: "A", Instructions: "ok", Color: -1}}}},
+		{"persona color exceeds 24-bit", &Pack{Version: 1, Personas: map[string]Persona{"p": {Name: "A", Instructions: "ok", Color: MaxEmbedColor + 1}}}},
+		{"non-numeric channel ID", &Pack{Version: 1, Channels: ChannelBindings{BroadcastChannelID: "#general"}}},
+		{"overlong channel ID", &Pack{Version: 1, Channels: ChannelBindings{AuditLogChannelID: strings.Repeat("1", MaxChannelIDLen+1)}}},
+		{"invalid formula syntax", &Pack{Version: 1, Formulas: map[string]string{"dc": "10 + * 2"}}},
+		{"empty formula", &Pack{Version: 1, Formulas: map[string]string{"dc": ""}}},
+		{"invalid approval mode", &Pack{Version: 1, ApprovalPolicies: map[string]ApprovalMode{"create_entity": "yolo"}}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := Validate(tc.pack); err == nil {
+				t.Fatalf("Validate(%s) succeeded, want error", tc.name)
+			}
+		})
+	}
+}
+
+// TestNilPackHelpersSafe verifies nil-receiver safety on Pack helper methods.
+func TestNilPackHelpersSafe(t *testing.T) {
+	var p *Pack
+	if p.ModuleEnabled("x") {
+		t.Error("nil pack ModuleEnabled must be false")
+	}
+	if got := p.ApprovalModeFor("x", ""); got != ApprovalModeDMReview {
+		t.Errorf("nil pack ApprovalModeFor = %q, want %q", got, ApprovalModeDMReview)
+	}
+	if _, err := p.EvalFormula("x", nil); err == nil {
+		t.Error("nil pack EvalFormula must error")
+	}
+	raw, err := p.Marshal()
+	if err != nil {
+		t.Fatalf("nil pack Marshal error: %v", err)
+	}
+	var decoded Pack
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal nil-pack output: %v", err)
+	}
+	if decoded.Version != SupportedVersion {
+		t.Errorf("decoded.Version = %d, want %d", decoded.Version, SupportedVersion)
+	}
+}
