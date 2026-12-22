@@ -139,6 +139,7 @@ Configuration is loaded from environment variables. The same configuration is us
 | `BROADCAST_WEBHOOK_URL` | No | empty | Optional HTTP(S) endpoint that receives a versioned (`v1`) JSON payload when an in-world broadcast is published; empty disables outbound webhooks |
 | `BROADCAST_WEBHOOK_SECRET` | No | empty | Optional shared secret sent via `Authorization: Bearer` and `X-Broadcast-Signature` (HMAC-SHA256) on outbound broadcast webhooks — supply via Secret / ExternalSecret, never in a ConfigMap |
 | `BROADCAST_WEBHOOK_TIMEOUT` | No | `10s` | Per-attempt HTTP timeout for outbound broadcast webhook delivery (falls back to `10s` when unset or non-positive) |
+| `VTT_BRIDGE_ALLOWED_ORIGINS` | No | empty | Comma-separated exact-origin CORS allowlist for browser-based VTT clients (e.g. `http://127.0.0.1:30000,https://vtt.example.com`); empty disables CORS headers completely, and wildcard `*` is ignored |
 
 Each chat endpoint (notes, recap, lore, ask) can point at a different LiteLLM
 route, so operators can pick the cheapest capable model per task purely through
@@ -400,6 +401,14 @@ To test slash commands, voice capture, S3 audio checkpointing, prompts, and work
    - Gateway health/metrics: `http://127.0.0.1:8080/readyz`
    - Worker health/metrics: `http://127.0.0.1:8081/readyz`
    - RustFS S3 web console (inspect uploaded `.pcm` audio chunks & generated art): `http://127.0.0.1:9001` (credentials from `.env`, default `rustfsadmin` / `rustfsadmin`)
+
+   To also run a local Foundry VTT container for developing and testing the `/api/vtt/v1` bridge, set `FOUNDRY_USERNAME`, `FOUNDRY_PASSWORD`, and `FOUNDRY_VTT_KEY` in your gitignored `.env` and start with:
+
+   ```bash
+   docker compose --profile foundry up -d
+   ```
+
+   Foundry listens on `http://127.0.0.1:30000` (default admin key `foundrydev`), with the generic `foundry-module/discord-dnd-bridge` module mounted read-only into `/data/Data/modules/discord-dnd-bridge`. The `gateway` container pre-allows `http://127.0.0.1:30000` and `http://localhost:30000` via `VTT_BRIDGE_ALLOWED_ORIGINS`. Enable **Discord D&D Bridge** in your Foundry world's **Manage Modules** dialog, generate a bridge token via `/vtt-bridge token`, and configure the module's **Bridge URL** and **Bridge Token** settings (see [`foundry-module/discord-dnd-bridge/README.md`](foundry-module/discord-dnd-bridge/README.md)).
 4. **Or run only backing services in Docker** for faster native `go run` iteration (the same `.env` works for both modes; on Linux without Docker Desktop, set `LITELLM_BASE_URL` to `http://localhost:<port>` or your dev cluster URL when running natively):
 
    ```bash

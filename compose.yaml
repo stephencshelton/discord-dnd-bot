@@ -134,6 +134,7 @@ services:
       STORAGE_ACCESS_KEY_ID: ${STORAGE_ACCESS_KEY_ID:-rustfsadmin}
       STORAGE_SECRET_ACCESS_KEY: ${STORAGE_SECRET_ACCESS_KEY:-rustfsadmin}
       STORAGE_USE_PATH_STYLE: "true"
+      VTT_BRIDGE_ALLOWED_ORIGINS: ${VTT_BRIDGE_ALLOWED_ORIGINS:-http://127.0.0.1:30000,http://localhost:30000}
     extra_hosts:
       # Lets containers reach a LiteLLM dev proxy running on the host via
       # LITELLM_BASE_URL=http://host.docker.internal:<port>.
@@ -210,8 +211,34 @@ services:
       retries: 12
     restart: unless-stopped
 
+  # Optional local Foundry VTT container for developing and testing the
+  # /api/vtt/v1 bridge against a real VTT instance. Enable with
+  # `docker compose --profile foundry up -d` after setting FOUNDRY_USERNAME,
+  # FOUNDRY_PASSWORD, and FOUNDRY_VTT_KEY in your local (gitignored) .env.
+  # All Foundry application/world/module data stays in the named Docker volume
+  # `foundry-data`, never inside the repository or Docker build context.
+  foundry:
+    image: felddy/foundryvtt:release
+    profiles: ["foundry"]
+    environment:
+      FOUNDRY_USERNAME: ${FOUNDRY_USERNAME:-}
+      FOUNDRY_PASSWORD: ${FOUNDRY_PASSWORD:-}
+      FOUNDRY_RELEASE_URL: ${FOUNDRY_RELEASE_URL:-}
+      FOUNDRY_LICENSE_KEY: ${FOUNDRY_VTT_KEY:-}
+      FOUNDRY_ADMIN_KEY: ${FOUNDRY_ADMIN_KEY:-foundrydev}
+      FOUNDRY_TELEMETRY: "false"
+      CONTAINER_CACHE: /data/container_cache
+      TZ: UTC
+    ports:
+      - "127.0.0.1:${FOUNDRY_PORT:-30000}:30000"
+    volumes:
+      - foundry-data:/data
+      - ./foundry-module/discord-dnd-bridge:/data/Data/modules/discord-dnd-bridge:ro
+    restart: unless-stopped
+
 volumes:
   postgres-data:
   redis-data:
   s3-data:
   stt-models:
+  foundry-data:

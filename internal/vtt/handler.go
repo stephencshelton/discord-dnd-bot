@@ -27,24 +27,89 @@ func bridgeTokenFromContext(ctx context.Context) (*BridgeToken, bool) {
 	return tok, ok && tok != nil
 }
 
+// corsPreflightMaxAgeSeconds caches browser CORS preflight responses for 10
+// minutes (600s), matching Chromium's upper cap while avoiding an extra OPTIONS
+// round-trip on every periodic VTT bridge poll.
+const corsPreflightMaxAgeSeconds = 600
+
+// HandlerOption configures optional behavior on the VTT bridge HTTP handler.
+type HandlerOption func(*handler)
+
+// WithAllowedOrigins enables exact-origin CORS handling for browser-based VTT
+// clients. Empty values and the wildcard "*" are ignored so Bearer-authenticated
+// endpoints never emit a wildcard Access-Control-Allow-Origin header.
+func WithAllowedOrigins(origins []string) HandlerOption {
+	return func(h *handler) {
+		if len(origins) == 0 {
+			return
+		}
+		if h.allowedOrigins == nil {
+			h.allowedOrigins = make(map[string]struct{}, len(origins))
+		}
+		for _, raw := range origins {
+			origin := strings.TrimSpace(raw)
+			if origin == "" || origin == "*" {
+				continue
+			}
+			h.allowedOrigins[origin] = struct{}{}
+		}
+	}
+}
+
 type handler struct {
-	store Store
-	log   *slog.Logger
+	store          Store
+	log            *slog.Logger
+	allowedOrigins map[string]struct{}
 }
 
 // NewHandler constructs the versioned HTTP/JSON handler for the external VTT
 // bridge (/api/vtt/v1/*). Every route requires a valid, non-revoked campaign-
 // scoped bearer token.
-func NewHandler(store Store, log *slog.Logger) http.Handler {
+func NewHandler(store Store, log *slog.Logger, opts ...HandlerOption) http.Handler {
 	if log == nil {
 		log = slog.Default()
 	}
 	h := &handler{store: store, log: log}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(h)
+		}
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/vtt/v1/snapshots", h.handleSyncSnapshots)
 	mux.HandleFunc("GET /api/vtt/v1/outbox/pending", h.handleClaimPending)
 	mux.HandleFunc("POST /api/vtt/v1/outbox/{id}/ack", h.handleAckMutation)
-	return h.authMiddleware(mux)
+	return h.corsMiddleware(h.authMiddleware(mux))
+}
+
+func (h *handler) corsMiddleware(next http.Handler) http.Handler {
+	if len(h.allowedOrigins) == 0 {
+		return next
+	}
+	maxAge := strconv.Itoa(corsPreflightMaxAgeSeconds)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Vary", "Origin")
+
+		origin := r.Header.Get("Origin")
+		_, allowed := h.allowedOrigins[origin]
+		if allowed {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Correlation-ID")
+			w.Header().Set("Access-Control-Max-Age", maxAge)
+		}
+
+		if r.Method == http.MethodOptions {
+			if allowed {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			writeJSONError(w, http.StatusForbidden, "origin not allowed")
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (h *handler) authMiddleware(next http.Handler) http.Handler {

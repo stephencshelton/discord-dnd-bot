@@ -28,6 +28,16 @@ Authorization: Bearer <64-hex-char-token>
 - Unknown JSON fields are rejected (`400 Bad Request`).
 - Error responses use `{"error": "<message>"}`.
 
+## Browser CORS Support
+
+Browser-based VTT clients (such as a Foundry VTT module running in the GM's browser) send cross-origin `OPTIONS` preflight and `Authorization: Bearer` requests. CORS is **disabled by default** (zero CORS headers emitted).
+
+To enable it, set `VTT_BRIDGE_ALLOWED_ORIGINS` (or `config.vtt.allowedOrigins` in Helm) to a comma-separated list of exact `scheme://host[:port]` origins (for example, `http://127.0.0.1:30000,https://vtt.example.com`):
+
+- Wildcard `*` is ignored and never emitted because endpoints use Bearer authentication.
+- Responses include `Vary: Origin`. Matching origins receive `Access-Control-Allow-Origin: <origin>`, `Access-Control-Allow-Methods: GET, POST, OPTIONS`, `Access-Control-Allow-Headers: Authorization, Content-Type, X-Correlation-ID`, and `Access-Control-Max-Age: 600`.
+- `OPTIONS` preflight requests from an allowlisted origin return `204 No Content` without requiring `Authorization`; non-allowlisted origins receive `403 Forbidden`.
+
 ---
 
 ## Endpoints

@@ -271,6 +271,15 @@ config:
     # Per-attempt HTTP timeout for outbound broadcast webhook delivery.
     webhookTimeout: "10s"
 
+  # External VTT bridge (/api/vtt/v1/*) settings.
+  vtt:
+    # Comma-separated exact-origin allowlist for browser-based VTT clients
+    # (e.g. "https://vtt.example.com" or "http://127.0.0.1:30000"). Browser
+    # clients such as Foundry VTT send cross-origin OPTIONS preflight and
+    # Bearer-authenticated requests; empty disables CORS headers completely.
+    # Never use "*" — every permitted browser origin must be listed explicitly.
+    allowedOrigins: ""
+
 # -------------------------------------------------------------------------
 # Object-storage bucket provisioning via AWS Controllers for Kubernetes (ACK).
 #
