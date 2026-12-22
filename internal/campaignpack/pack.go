@@ -108,6 +108,10 @@ const (
 	// MaxFrontHookSummaryLen bounds a trigger rule's hook summary.
 	MaxFrontHookSummaryLen = 500
 
+	// MaxBroadcastTemplates caps optional background/ambient templates declared
+	// on a campaign's broadcast spec so prompt context stays bounded.
+	MaxBroadcastTemplates = 16
+
 	// MaxKeyLen bounds map keys (module names, persona keys, formula names,
 	// approval policy kinds) so Discord summaries stay readable.
 	MaxKeyLen = 64
@@ -369,6 +373,17 @@ func (f FrontSpec) EffectiveMaxProgress() int {
 	return DefaultFrontMaxProgress
 }
 
+// BroadcastSpec declares optional in-world broadcast generator settings in a
+// campaign pack (#51). Zero hardcoded setting flavor lives in the engine;
+// campaigns supply their own persona, title, cadence, and ambient templates.
+type BroadcastSpec struct {
+	PersonaKey            string   `json:"persona_key,omitempty"`
+	Title                 string   `json:"title,omitempty"`
+	ScheduleIntervalHours int      `json:"schedule_interval_hours,omitempty"`
+	BackgroundTemplates   []string `json:"background_templates,omitempty"`
+	IncludeFronts         bool     `json:"include_fronts,omitempty"`
+}
+
 // Pack is the root declarative configuration stored in campaigns.config.
 type Pack struct {
 	Version          int                      `json:"version,omitempty"`
@@ -380,6 +395,7 @@ type Pack struct {
 	Events           map[string]EventTypeSpec `json:"events,omitempty"`
 	Catalog          *CatalogSpec             `json:"catalog,omitempty"`
 	Fronts           map[string]FrontSpec     `json:"fronts,omitempty"`
+	Broadcast        *BroadcastSpec           `json:"broadcast,omitempty"`
 }
 
 // Default returns a valid empty v1 campaign pack.
@@ -521,6 +537,12 @@ func Validate(p *Pack) error {
 			return err
 		}
 		if err := validateFront(p, k, p.Fronts[k]); err != nil {
+			return err
+		}
+	}
+
+	if p.Broadcast != nil {
+		if err := validateBroadcast(p, p.Broadcast); err != nil {
 			return err
 		}
 	}
@@ -943,6 +965,35 @@ func validateFront(p *Pack, key string, f FrontSpec) error {
 		}
 		if n := utf8.RuneCountInString(r.HookSummary); n > MaxFrontHookSummaryLen {
 			return fmt.Errorf("front %q: trigger_rules[%d]: hook_summary exceeds max length (%d > %d)", key, idx, n, MaxFrontHookSummaryLen)
+		}
+	}
+	return nil
+}
+
+func validateBroadcast(p *Pack, b *BroadcastSpec) error {
+	if b.PersonaKey != "" {
+		if err := validateKey("broadcast persona", b.PersonaKey); err != nil {
+			return fmt.Errorf("broadcast: %w", err)
+		}
+		if _, ok := p.Personas[b.PersonaKey]; !ok {
+			return fmt.Errorf("broadcast: persona_key %q is not defined in personas", b.PersonaKey)
+		}
+	}
+	if n := utf8.RuneCountInString(b.Title); n > MaxPersonaNameLen {
+		return fmt.Errorf("broadcast: title exceeds max length (%d > %d)", n, MaxPersonaNameLen)
+	}
+	if b.ScheduleIntervalHours < 0 {
+		return fmt.Errorf("broadcast: schedule_interval_hours must be >= 0 (got %d)", b.ScheduleIntervalHours)
+	}
+	if len(b.BackgroundTemplates) > MaxBroadcastTemplates {
+		return fmt.Errorf("broadcast: too many background_templates (%d > %d)", len(b.BackgroundTemplates), MaxBroadcastTemplates)
+	}
+	for idx, tmpl := range b.BackgroundTemplates {
+		if strings.TrimSpace(tmpl) == "" {
+			return fmt.Errorf("broadcast: background_templates[%d] must not be empty", idx)
+		}
+		if n := utf8.RuneCountInString(tmpl); n > MaxEventDescriptionLen {
+			return fmt.Errorf("broadcast: background_templates[%d] exceeds max length (%d > %d)", idx, n, MaxEventDescriptionLen)
 		}
 	}
 	return nil

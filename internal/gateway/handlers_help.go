@@ -85,51 +85,110 @@ func optionChoiceNames(o discord.ApplicationCommandOption) []string {
 	return nil
 }
 
-// commandListEmbed builds the overview: one field per command, each listing its
-// subcommands (if any) or a one-line option summary.
+// helpCategory groups slash commands into compact overview sections so /help
+// stays well below Discord's 25-field embed limit even as commands grow.
+type helpCategory struct {
+	name     string
+	commands []string
+}
+
+var helpCategories = []helpCategory{
+	{
+		name:     "Campaign & Setup",
+		commands: []string{"campaign", "campaign-config", "notes-channel", "remind", "dm-server"},
+	},
+	{
+		name:     "Session & Recording",
+		commands: []string{"session", "review-session", "reindex"},
+	},
+	{
+		name:     "Characters & World",
+		commands: []string{"character", "world", "clock", "meter"},
+	},
+	{
+		name:     "Lore, Recap & AI",
+		commands: []string{"recap", "prep", "ask", "search", "lore", "art"},
+	},
+	{
+		name:     "Between-Session Async",
+		commands: []string{"event", "shop", "drops", "drop", "broadcast"},
+	},
+	{
+		name:     "Utilities",
+		commands: []string{"roll", "feedback", "help"},
+	},
+}
+
+// commandListEmbed builds the categorized overview: one field per category,
+// listing every registered command with a compact one-line summary so /help
+// never exceeds Discord's 25-field embed limit or silently drops commands.
 func commandListEmbed() discord.Embed {
 	e := discord.Embed{
 		Title:       "📖 DnD Bot — Commands",
 		Color:       helpColor,
 		Description: "Type `/help command:<name>` for a command's full options. Discord's slash-command picker also shows each option as you type.\n**Chat:** **@mention** me in a channel or **DM** me to chat about your campaign (use `/dm-server` if you share multiple servers).",
 	}
-	for _, c := range allCommandDefs() {
+
+	defs := allCommandDefs()
+	byName := make(map[string]discord.SlashCommandCreate, len(defs))
+	for _, c := range defs {
+		byName[c.Name] = c
+	}
+
+	seen := make(map[string]bool, len(defs))
+	for _, cat := range helpCategories {
+		var lines []string
+		for _, name := range cat.commands {
+			c, ok := byName[name]
+			if !ok {
+				continue
+			}
+			seen[name] = true
+			lines = append(lines, commandOverviewLine(c))
+		}
+		if len(lines) > 0 {
+			e.Fields = append(e.Fields, discord.EmbedField{
+				Name:   cat.name,
+				Value:  clampField(strings.Join(lines, "\n")),
+				Inline: boolPtr(false),
+			})
+		}
+	}
+
+	// Fallback bucket so a newly-added command is never silently omitted from /help.
+	var uncategorized []string
+	for _, c := range defs {
+		if !seen[c.Name] {
+			uncategorized = append(uncategorized, commandOverviewLine(c))
+		}
+	}
+	if len(uncategorized) > 0 {
 		e.Fields = append(e.Fields, discord.EmbedField{
-			Name:   "/" + c.Name,
-			Value:  clampField(commandSummary(c)),
+			Name:   "Other",
+			Value:  clampField(strings.Join(uncategorized, "\n")),
 			Inline: boolPtr(false),
 		})
 	}
-	// The command set grows over time; budget the fields against the embed's
-	// 6000-char total so adding commands can't silently break /help.
+
+	// Budget fields against the embed's 6000-char total so adding commands
+	// cannot silently break /help.
 	e.Fields = fitEmbedFields(len([]rune(e.Title))+len([]rune(e.Description)), e.Fields)
 	return e
 }
 
-// commandSummary is the one-field body for a command in the overview.
-func commandSummary(c discord.SlashCommandCreate) string {
-	var b strings.Builder
-	if c.Description != "" {
-		b.WriteString(c.Description)
-	}
-	subs := make([]string, 0)
-	opts := make([]string, 0)
+// commandOverviewLine renders one compact bullet line for a command inside a
+// category field on the /help overview.
+func commandOverviewLine(c discord.SlashCommandCreate) string {
+	var subs []string
 	for _, o := range c.Options {
 		if isSubcommand(o) {
-			subs = append(subs, fmt.Sprintf("`%s` — %s", o.OptionName(), o.OptionDescription()))
-		} else {
-			opts = append(opts, formatOptionInline(o))
+			subs = append(subs, "`"+o.OptionName()+"`")
 		}
 	}
 	if len(subs) > 0 {
-		b.WriteString("\n")
-		b.WriteString(strings.Join(subs, "\n"))
+		return fmt.Sprintf("• **/%s** (%s) — %s", c.Name, strings.Join(subs, ", "), c.Description)
 	}
-	if len(opts) > 0 {
-		b.WriteString("\nOptions: ")
-		b.WriteString(strings.Join(opts, ", "))
-	}
-	return b.String()
+	return fmt.Sprintf("• **/%s** — %s", c.Name, c.Description)
 }
 
 // commandDetailEmbed builds the full breakdown for a single command.
@@ -212,14 +271,6 @@ func optionsDetail(opts []discord.ApplicationCommandOption) string {
 		lines = append(lines, line)
 	}
 	return strings.Join(lines, "\n")
-}
-
-// formatOptionInline is a compact "name(required?)" for the overview.
-func formatOptionInline(o discord.ApplicationCommandOption) string {
-	if optionRequired(o) {
-		return fmt.Sprintf("`%s`*", o.OptionName())
-	}
-	return fmt.Sprintf("`%s`", o.OptionName())
 }
 
 // optionTypeName maps a Discord option type to a friendly label.

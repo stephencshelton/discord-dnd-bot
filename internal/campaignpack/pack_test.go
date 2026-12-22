@@ -441,3 +441,103 @@ func TestParseFrontsRejectsInvalidSpecs(t *testing.T) {
 		})
 	}
 }
+
+// TestParseBroadcastValid verifies optional broadcast pack configuration parses
+// cleanly and preserves backward compatibility with empty {} packs.
+func TestParseBroadcastValid(t *testing.T) {
+	empty, err := Parse([]byte(`{}`))
+	if err != nil {
+		t.Fatalf("Parse({}) unexpected error: %v", err)
+	}
+	if empty.Broadcast != nil {
+		t.Fatalf("expected nil Broadcast on {}, got %+v", empty.Broadcast)
+	}
+
+	raw := `{
+		"version": 1,
+		"modules": {"broadcast": true, "fronts": true},
+		"personas": {
+			"announcer": {
+				"name": "Town Crier",
+				"instructions": "Deliver concise dispatches grounded only in verified reports.",
+				"style": "crisp"
+			}
+		},
+		"broadcast": {
+			"persona_key": "announcer",
+			"title": "Harbor Dispatch",
+			"schedule_interval_hours": 168,
+			"background_templates": [
+				"Merchant barges await tide clearance at the south pier.",
+				"Lantern crews check the seawall beacons before dusk."
+			],
+			"include_fronts": true
+		}
+	}`
+	pack, err := Parse([]byte(raw))
+	if err != nil {
+		t.Fatalf("Parse(valid broadcast) unexpected error: %v", err)
+	}
+	if pack.Broadcast == nil {
+		t.Fatal("expected non-nil Broadcast")
+	}
+	if pack.Broadcast.PersonaKey != "announcer" || pack.Broadcast.Title != "Harbor Dispatch" {
+		t.Errorf("unexpected broadcast metadata: %+v", pack.Broadcast)
+	}
+	if pack.Broadcast.ScheduleIntervalHours != 168 || !pack.Broadcast.IncludeFronts {
+		t.Errorf("unexpected broadcast schedule/fronts: %+v", pack.Broadcast)
+	}
+	if len(pack.Broadcast.BackgroundTemplates) != 2 {
+		t.Errorf("len(BackgroundTemplates) = %d, want 2", len(pack.Broadcast.BackgroundTemplates))
+	}
+}
+
+// TestParseBroadcastRejectsInvalid verifies broadcast validation rejects
+// undefined persona references, negative schedules, oversized fields, and
+// unknown JSON fields.
+func TestParseBroadcastRejectsInvalid(t *testing.T) {
+	tooMany := make([]string, MaxBroadcastTemplates+1)
+	for i := range tooMany {
+		tooMany[i] = `"ambient item"`
+	}
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "undefined_persona",
+			raw:  `{"broadcast":{"persona_key":"missing"}}`,
+		},
+		{
+			name: "negative_schedule",
+			raw:  `{"broadcast":{"schedule_interval_hours":-1}}`,
+		},
+		{
+			name: "title_too_long",
+			raw:  `{"broadcast":{"title":"` + strings.Repeat("a", MaxPersonaNameLen+1) + `"}}`,
+		},
+		{
+			name: "empty_background_template",
+			raw:  `{"broadcast":{"background_templates":["   "]}}`,
+		},
+		{
+			name: "background_template_too_long",
+			raw:  `{"broadcast":{"background_templates":["` + strings.Repeat("x", MaxEventDescriptionLen+1) + `"]}}`,
+		},
+		{
+			name: "too_many_background_templates",
+			raw:  `{"broadcast":{"background_templates":[` + strings.Join(tooMany, ",") + `]}}`,
+		},
+		{
+			name: "unknown_field",
+			raw:  `{"broadcast":{"unknown_knob":true}}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Parse([]byte(tc.raw)); err == nil {
+				t.Errorf("Parse(%s) succeeded, want error", tc.name)
+			}
+		})
+	}
+}

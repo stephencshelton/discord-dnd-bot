@@ -130,6 +130,9 @@ func (w *Worker) registerDefaultHandlers() {
 	w.mustRegister(queue.JobWorldTick, func(ctx context.Context, job *queue.Job) error {
 		return w.handleWorldTick(ctx, job.Payload)
 	})
+	w.mustRegister(queue.JobGenerateBroadcast, func(ctx context.Context, job *queue.Job) error {
+		return w.handleGenerateBroadcast(ctx, job.Payload)
+	})
 }
 
 // dispatch looks up the registered handler for job.Type and invokes it.

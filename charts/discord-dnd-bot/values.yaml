@@ -261,6 +261,16 @@ config:
     # events. Fails open (a critic error keeps the confidence-filtered set).
     critic: true
 
+  # Optional outbound webhook seam for published in-world broadcasts (#51).
+  # Only non-secret URL/timeout live in the ConfigMap; BROADCAST_WEBHOOK_SECRET
+  # must arrive via Secret / ExternalSecret env and is never placed in ConfigMap.
+  broadcast:
+    # Optional HTTP(S) endpoint receiving versioned JSON broadcast payloads on
+    # publish. Empty disables outbound webhooks.
+    webhookURL: ""
+    # Per-attempt HTTP timeout for outbound broadcast webhook delivery.
+    webhookTimeout: "10s"
+
 # -------------------------------------------------------------------------
 # Object-storage bucket provisioning via AWS Controllers for Kubernetes (ACK).
 #

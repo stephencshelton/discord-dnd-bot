@@ -3,6 +3,7 @@ package config
 import (
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/kelseyhightower/envconfig"
 )
@@ -253,5 +254,30 @@ func TestTokenBudgetTagsMatchDefaults(t *testing.T) {
 		if tc.tag != tc.def {
 			t.Errorf("%s: envconfig default %d != resolver default %d", name, tc.tag, tc.def)
 		}
+	}
+}
+
+// TestBroadcastWebhookTimeoutResolver guards that BROADCAST_WEBHOOK_TIMEOUT
+// falls back to defaultBroadcastWebhookTimeout when unset or non-positive and
+// honours positive overrides.
+func TestBroadcastWebhookTimeoutResolver(t *testing.T) {
+	var zero BroadcastConfig
+	if got := zero.WebhookTimeout(); got != defaultBroadcastWebhookTimeout {
+		t.Errorf("unset WebhookTimeout() = %v, want %v", got, defaultBroadcastWebhookTimeout)
+	}
+	neg := BroadcastConfig{WebhookTimeoutDuration: -5 * time.Second}
+	if got := neg.WebhookTimeout(); got != defaultBroadcastWebhookTimeout {
+		t.Errorf("negative WebhookTimeout() = %v, want %v", got, defaultBroadcastWebhookTimeout)
+	}
+	custom := BroadcastConfig{WebhookTimeoutDuration: 25 * time.Second}
+	if got := custom.WebhookTimeout(); got != 25*time.Second {
+		t.Errorf("custom WebhookTimeout() = %v, want 25s", got)
+	}
+	var fromEnv BroadcastConfig
+	if err := envconfig.Process("", &fromEnv); err != nil {
+		t.Fatalf("envconfig.Process: %v", err)
+	}
+	if fromEnv.WebhookTimeoutDuration != defaultBroadcastWebhookTimeout {
+		t.Errorf("envconfig default = %v, want %v", fromEnv.WebhookTimeoutDuration, defaultBroadcastWebhookTimeout)
 	}
 }

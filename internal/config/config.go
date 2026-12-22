@@ -34,6 +34,7 @@ type Config struct {
 	Audio      AudioConfig
 	Worker     WorkerConfig
 	Extraction ExtractionConfig
+	Broadcast  BroadcastConfig
 }
 
 // DiscordConfig holds Discord bot credentials and behavior toggles.
@@ -384,6 +385,41 @@ type ExtractionConfig struct {
 	// genuine campaign significance and drops the trivial ones, so a human isn't
 	// bugged with noise. It uses the recap model (cheap, capable). Default true.
 	Critic bool `envconfig:"EXTRACT_CRITIC" default:"true"`
+}
+
+// defaultBroadcastWebhookTimeout is the fallback HTTP timeout for outbound
+// broadcast webhook delivery when BROADCAST_WEBHOOK_TIMEOUT is unset or
+// non-positive. Bounded so a stalled external webhook receiver cannot wedge a
+// worker goroutine.
+const defaultBroadcastWebhookTimeout = 10 * time.Second
+
+// BroadcastConfig controls the optional outbound webhook seam for published
+// in-world broadcasts (#51). All fields are optional: leaving WebhookURL empty
+// disables outbound webhooks while Discord posting continues normally.
+type BroadcastConfig struct {
+	// WebhookURL is an optional HTTP(S) endpoint that receives a versioned JSON
+	// payload whenever a broadcast is published. Empty disables outbound
+	// webhooks. Never log this value raw because operators may include query
+	// parameters or tokens in a webhook URL.
+	WebhookURL string `envconfig:"BROADCAST_WEBHOOK_URL"`
+	// WebhookSecret is an optional shared secret sent as both an
+	// Authorization: Bearer header and an HMAC-SHA256 X-Broadcast-Signature
+	// header. Arrives via Secret/ExternalSecret env; NEVER place in a ConfigMap
+	// and NEVER log.
+	WebhookSecret string `envconfig:"BROADCAST_WEBHOOK_SECRET"`
+	// WebhookTimeoutDuration bounds each outbound webhook HTTP attempt. Too
+	// small causes premature timeouts on slow receivers (e.g. cold serverless
+	// TTS bridges); too large stalls worker slots.
+	WebhookTimeoutDuration time.Duration `envconfig:"BROADCAST_WEBHOOK_TIMEOUT" default:"10s"`
+}
+
+// WebhookTimeout returns the configured outbound webhook timeout, falling back
+// to defaultBroadcastWebhookTimeout (10s) when unset or non-positive.
+func (c BroadcastConfig) WebhookTimeout() time.Duration {
+	if c.WebhookTimeoutDuration > 0 {
+		return c.WebhookTimeoutDuration
+	}
+	return defaultBroadcastWebhookTimeout
 }
 
 // TranscribeURL returns TranscribeBaseURL when explicitly set, otherwise falls

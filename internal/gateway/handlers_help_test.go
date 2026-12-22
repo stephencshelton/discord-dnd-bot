@@ -7,16 +7,21 @@ import (
 	"github.com/disgoorg/disgo/discord"
 )
 
-// TestCommandListEmbedCoversEveryCommand ensures the auto-generated overview has
-// a field for every registered command, so /help can never silently drift.
+// TestCommandListEmbedCoversEveryCommand ensures the auto-generated categorized
+// overview mentions every registered command, so /help can never silently drift.
 func TestCommandListEmbedCoversEveryCommand(t *testing.T) {
 	e := commandListEmbed()
-	got := map[string]bool{}
+	var body strings.Builder
 	for _, f := range e.Fields {
-		got[f.Name] = true
+		body.WriteString(f.Name)
+		body.WriteString("\n")
+		body.WriteString(f.Value)
+		body.WriteString("\n")
 	}
+	joined := body.String()
 	for _, c := range allCommandDefs() {
-		if !got["/"+c.Name] {
+		want := "**/" + c.Name + "**"
+		if !strings.Contains(joined, want) {
 			t.Errorf("/help overview missing command %q", c.Name)
 		}
 	}

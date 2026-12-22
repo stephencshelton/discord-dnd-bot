@@ -96,6 +96,9 @@ func main() {
 	// --- world front simulator scheduler (claim-safe conditional UPDATE -> Redis queue) ---
 	go gateway.RunWorldTickLoop(ctx, log, store, q, 60*time.Second)
 
+	// --- in-world broadcast scheduler (claim-safe conditional UPDATE -> Redis queue) ---
+	go gateway.RunBroadcastLoop(ctx, log, store, q, 60*time.Second)
+
 	// --- session reaper: finalize recordings orphaned by a crashed/rolled pod ---
 	// staleAfter (2m) comfortably exceeds the 30s checkpoint interval so a pod
 	// that restarts and resumes isn't reaped out from under itself.

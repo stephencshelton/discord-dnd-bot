@@ -47,6 +47,10 @@ const (
 	// deterministically first and summarizes via LLM in the worker so the
 	// gateway scheduler and /world tick never block on AI calls.
 	JobWorldTick JobType = "world_tick"
+	// JobGenerateBroadcast: synthesize a scheduled or manual in-world campaign
+	// broadcast from modular grounded inputs (#51), routing to DM review or
+	// publishing to Discord + optional outbound webhook idempotently per window.
+	JobGenerateBroadcast JobType = "generate_broadcast"
 )
 
 // Job is a unit of asynchronous work. Payload is type-specific JSON.
@@ -130,6 +134,18 @@ type WorldTickPayload struct {
 	ChannelID  string `json:"channel_id,omitempty"`
 	FrontID    string `json:"front_id"`
 	TickEpoch  int64  `json:"tick_epoch"`
+}
+
+// GenerateBroadcastPayload requests worker generation of one in-world campaign
+// broadcast (#51). (CampaignID, WindowKey) uniquely identifies the broadcast
+// window so at-least-once Redis retries never double-post or double-fire
+// outbound webhooks.
+type GenerateBroadcastPayload struct {
+	CampaignID string `json:"campaign_id"`
+	GuildID    string `json:"guild_id"`
+	ChannelID  string `json:"channel_id,omitempty"`
+	WindowKey  string `json:"window_key"`
+	Force      bool   `json:"force,omitempty"`
 }
 
 const (
