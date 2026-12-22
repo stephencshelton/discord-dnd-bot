@@ -598,6 +598,22 @@ func allCommandSpecs() []commandSpec {
 				discord.ApplicationCommandOptionString{Name: "server", Description: "The server to use for DM chat/recaps (leave empty to see your current choice)", Autocomplete: true},
 			},
 		}},
+		{dm: false, def: discord.SlashCommandCreate{
+			Name:        "broadcast",
+			Description: "Generate an in-world campaign broadcast (DM / Manage Server)",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "run",
+					Description: "Queue an in-world broadcast now from recent highlights, ledger, and fronts",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionBool{
+							Name:        "force",
+							Description: "Generate even if no new highlights, ledger entries, or front updates exist",
+						},
+					},
+				},
+			},
+		}},
 	}
 }
 

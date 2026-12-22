@@ -509,6 +509,8 @@ func (g *Gateway) routeCommand(ic *ictx) {
 		err = g.handleDrops(ctx, ic)
 	case "drop":
 		err = g.handleDrop(ctx, ic)
+	case "broadcast":
+		err = g.handleBroadcast(ctx, ic)
 	case "character":
 		err = g.handleCharacter(ctx, ic)
 	case "world":

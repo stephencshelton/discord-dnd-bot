@@ -136,6 +136,9 @@ Configuration is loaded from environment variables. The same configuration is us
 | `WORKER_TRANSCRIBE_JOB_TIMEOUT` | No | `4h` | Max time for a single transcribe+summarize job (CPU Whisper runs below realtime) |
 | `WORKER_JOB_TIMEOUT` | No | `15m` | Max time for non-transcribe jobs (art, reindex) |
 | `WORKER_MAX_RETRIES` | No | `3` | Times a job is requeued after a transient failure before it is abandoned (`0` = no retries; permanent failures are never retried) |
+| `BROADCAST_WEBHOOK_URL` | No | empty | Optional HTTP(S) endpoint that receives a versioned (`v1`) JSON payload when an in-world broadcast is published; empty disables outbound webhooks |
+| `BROADCAST_WEBHOOK_SECRET` | No | empty | Optional shared secret sent via `Authorization: Bearer` and `X-Broadcast-Signature` (HMAC-SHA256) on outbound broadcast webhooks — supply via Secret / ExternalSecret, never in a ConfigMap |
+| `BROADCAST_WEBHOOK_TIMEOUT` | No | `10s` | Per-attempt HTTP timeout for outbound broadcast webhook delivery (falls back to `10s` when unset or non-positive) |
 
 Each chat endpoint (notes, recap, lore, ask) can point at a different LiteLLM
 route, so operators can pick the cheapest capable model per task purely through

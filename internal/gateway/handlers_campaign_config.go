@@ -131,6 +131,10 @@ func (g *Gateway) campaignConfigImport(ctx context.Context, ic *ictx, guildID st
 				"campaign", c.ID, "err", serr)
 		}
 	}
+	if serr := g.store.SyncBroadcastSchedule(ctx, c.ID, pack, time.Now().UTC()); serr != nil {
+		logging.FromContext(ctx, g.log).Warn("campaign config import: sync broadcast schedule failed",
+			"campaign", c.ID, "err", serr)
+	}
 
 	logging.FromContext(ctx, g.log).Info("campaign config imported",
 		"campaign", c.ID, "filename", att.Filename, "bytes", len(canonical), "user", ic.userID())
@@ -397,6 +401,24 @@ func formatCampaignConfigSummary(campaignName string, pack *campaignpack.Pack) s
 	} else {
 		for _, k := range sortedMapKeys(pack.ApprovalPolicies) {
 			fmt.Fprintf(&b, "• `%s`: `%s`\n", k, pack.ApprovalPolicies[k])
+		}
+	}
+
+	if pack.Broadcast != nil {
+		b.WriteString("\n**Broadcast**\n")
+		cadence := "manual only"
+		if pack.Broadcast.ScheduleIntervalHours > 0 {
+			cadence = fmt.Sprintf("every %dh", pack.Broadcast.ScheduleIntervalHours)
+		}
+		fmt.Fprintf(&b, "• Schedule: **%s**\n", cadence)
+		if pack.Broadcast.Title != "" {
+			fmt.Fprintf(&b, "• Title: **%s**\n", pack.Broadcast.Title)
+		}
+		if pack.Broadcast.PersonaKey != "" {
+			fmt.Fprintf(&b, "• Persona: `%s`\n", pack.Broadcast.PersonaKey)
+		}
+		if pack.Broadcast.IncludeFronts {
+			b.WriteString("• Includes fronts: **yes**\n")
 		}
 	}
 

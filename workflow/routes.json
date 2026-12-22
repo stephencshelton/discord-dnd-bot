@@ -246,8 +246,8 @@
     },
     {
       "id": "async-systems",
-      "description": "Generic between-session async foundation packages: campaign packs, pluggable proposals/ledger, external VTT bridge, campaign clocks/trackers, async events, catalog storefront, sealed drops, and world fronts simulator.",
-      "areas": ["campaignpack", "proposals", "vtt", "trackers", "async", "drops", "fronts"],
+      "description": "Generic between-session async foundation packages: campaign packs, pluggable proposals/ledger, external VTT bridge, campaign clocks/trackers, async events, catalog storefront, sealed drops, world fronts simulator, and in-world broadcasts.",
+      "areas": ["campaignpack", "proposals", "vtt", "trackers", "async", "drops", "fronts", "broadcast"],
       "pathGlobs": [
         "internal/campaignpack/**",
         "internal/proposals/**",
@@ -256,7 +256,8 @@
         "internal/asyncevents/**",
         "internal/catalog/**",
         "internal/drops/**",
-        "internal/fronts/**"
+        "internal/fronts/**",
+        "internal/broadcast/**"
       ],
       "domains": [],
       "anchors": [
