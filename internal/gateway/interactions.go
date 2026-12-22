@@ -264,6 +264,16 @@ func (ic *ictx) replyEmbedEphemeral(embed discord.Embed) error {
 	})
 }
 
+// replyEmbedComponents sends an immediate embed response with interactive
+// action-row components (buttons / select menus).
+func (ic *ictx) replyEmbedComponents(embed discord.Embed, components []discord.LayoutComponent, ephemeral bool) error {
+	return ic.e.CreateMessage(discord.MessageCreate{
+		Embeds:     []discord.Embed{embed},
+		Components: components,
+		Flags:      ephemeralFlags(ephemeral),
+	})
+}
+
 // replyEmbedLong sends an embed plus any content that didn't fit inside it,
 // continued as follow-up messages.
 //
@@ -485,6 +495,8 @@ func (g *Gateway) routeCommand(ic *ictx) {
 		err = g.handleMeter(ctx, ic)
 	case "event":
 		err = g.handleEvent(ctx, ic)
+	case "shop":
+		err = g.handleShop(ctx, ic)
 	case "character":
 		err = g.handleCharacter(ctx, ic)
 	case "world":

@@ -264,3 +264,58 @@ func TestParsePackEvents(t *testing.T) {
 		}
 	}
 }
+
+// TestParsePackCatalog verifies valid storefront items and crafting recipes
+// parse cleanly while invalid prices, missing VTT item refs, or invalid recipe
+// inputs are rejected.
+func TestParsePackCatalog(t *testing.T) {
+	validJSON := `{
+		"version": 1,
+		"modules": {"catalog": true},
+		"formulas": {"craft_dc": "12 + tier"},
+		"catalog": {
+			"items": {
+				"torch": {
+					"name": "Torch",
+					"category": "Gear",
+					"price": 1,
+					"currency_key": "copper",
+					"stock_limit": 20,
+					"per_player_limit": 5,
+					"vtt_item_ref": "item.torch"
+				}
+			},
+			"recipes": {
+				"iron_dagger": {
+					"name": "Iron Dagger",
+					"category": "Weapons",
+					"inputs": [{"name": "Iron Ingot", "quantity": 2}],
+					"clock_key": "downtime",
+					"clock_cost": 4,
+					"formula_key": "craft_dc",
+					"output_item_ref": "item.iron_dagger"
+				}
+			}
+		}
+	}`
+	pack, err := Parse([]byte(validJSON))
+	if err != nil {
+		t.Fatalf("Parse valid catalog pack failed: %v", err)
+	}
+	if pack.Catalog == nil || pack.Catalog.Items["torch"].EffectiveQuantity() != 1 || pack.Catalog.Recipes["iron_dagger"].EffectiveOutputQuantity() != 1 {
+		t.Fatalf("unexpected parsed catalog: %+v", pack.Catalog)
+	}
+
+	invalidCases := map[string]string{
+		"missing_vtt_ref":  `{"catalog":{"items":{"x":{"name":"X","price":5,"currency_key":"gold"}}}}`,
+		"negative_price":   `{"catalog":{"items":{"x":{"name":"X","price":-1,"currency_key":"gold","vtt_item_ref":"r"}}}}`,
+		"price_no_curr":    `{"catalog":{"items":{"x":{"name":"X","price":5,"vtt_item_ref":"r"}}}}`,
+		"recipe_bad_input": `{"catalog":{"recipes":{"r":{"name":"R","inputs":[{"name":"Ore","quantity":0}],"output_item_ref":"o"}}}}`,
+		"recipe_bad_form":  `{"catalog":{"recipes":{"r":{"name":"R","formula_key":"missing","output_item_ref":"o"}}}}`,
+	}
+	for name, raw := range invalidCases {
+		if _, err := Parse([]byte(raw)); err == nil {
+			t.Errorf("case %s: expected Parse error, got nil", name)
+		}
+	}
+}
