@@ -150,6 +150,14 @@ func (ic *ictx) optChannel(name string) string {
 	return ""
 }
 
+// optUser returns a selected user option's ID as a string, or "".
+func (ic *ictx) optUser(name string) string {
+	if u, ok := ic.data.OptUser(name); ok {
+		return u.ID.String()
+	}
+	return ""
+}
+
 // attachmentInfo is the disgo-agnostic view of a slash-command file attachment.
 type attachmentInfo struct {
 	URL      string
@@ -497,6 +505,10 @@ func (g *Gateway) routeCommand(ic *ictx) {
 		err = g.handleEvent(ctx, ic)
 	case "shop":
 		err = g.handleShop(ctx, ic)
+	case "drops":
+		err = g.handleDrops(ctx, ic)
+	case "drop":
+		err = g.handleDrop(ctx, ic)
 	case "character":
 		err = g.handleCharacter(ctx, ic)
 	case "world":

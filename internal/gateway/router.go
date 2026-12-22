@@ -285,6 +285,10 @@ func (g *Gateway) registerDefaultRoutes() {
 		PrefixCustomID(shopComponentPrefix),
 		g.handleShopSelectMenu,
 	)
+	g.router.RegisterButton(
+		PrefixCustomID(dropComponentPrefix),
+		g.handleDropButton,
+	)
 	g.router.RegisterThreadMessage(g.handleEventThreadMessage)
 }
 
