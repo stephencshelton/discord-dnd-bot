@@ -47,6 +47,68 @@ func TestRollDetailFormat(t *testing.T) {
 	}
 }
 
+// TestRollDetailSubtractedDice covers the sign of each term in Detail: a
+// subtracted dice group must render one minus sign, not two.
+func TestRollDetailSubtractedDice(t *testing.T) {
+	for _, tc := range []struct {
+		expr   string
+		prefix string   // Detail must start with this
+		want   []string // and contain each of these
+		texts  []string // Term.Text of each term, sign stripped
+	}{
+		{"1d20-1d4", "1d20 (", []string{" - 1d4 ("}, []string{"1d20", "1d4"}},
+		{"1d20-1d4+2", "1d20 (", []string{" - 1d4 (", " + 2 = "}, []string{"1d20", "1d4", "2"}},
+		{"-1d4", "- 1d4 (", nil, []string{"1d4"}},
+		{"+2d6", "2d6 (", nil, []string{"2d6"}},
+		{"2d6+1d4", "2d6 (", []string{" + 1d4 ("}, []string{"2d6", "1d4"}},
+		{"1d20-2", "1d20 (", []string{" - 2 = "}, []string{"1d20", "2"}},
+		{"4d6kh3-1d6kl1", "4d6kh3 (", []string{" - 1d6kl1 ("}, []string{"4d6kh3", "1d6kl1"}},
+	} {
+		r, err := Roll(tc.expr)
+		if err != nil {
+			t.Fatalf("Roll(%q) error: %v", tc.expr, err)
+		}
+		if strings.Contains(r.Detail, "- -") || strings.Contains(r.Detail, "+ +") ||
+			strings.Contains(r.Detail, "+ -") || strings.Contains(r.Detail, "- +") {
+			t.Errorf("Roll(%q) detail has a doubled sign: %s", tc.expr, r.Detail)
+		}
+		if !strings.HasPrefix(r.Detail, tc.prefix) {
+			t.Errorf("Roll(%q) detail = %q, want prefix %q", tc.expr, r.Detail, tc.prefix)
+		}
+		for _, w := range tc.want {
+			if !strings.Contains(r.Detail, w) {
+				t.Errorf("Roll(%q) detail = %q, want it to contain %q", tc.expr, r.Detail, w)
+			}
+		}
+		if !strings.HasSuffix(r.Detail, "= "+strconv.Itoa(r.Total)) {
+			t.Errorf("Roll(%q) detail should end with total: %s", tc.expr, r.Detail)
+		}
+		if len(r.Terms) != len(tc.texts) {
+			t.Fatalf("Roll(%q) got %d terms, want %d", tc.expr, len(r.Terms), len(tc.texts))
+		}
+		sum := 0
+		for i, term := range r.Terms {
+			if term.Text != tc.texts[i] {
+				t.Errorf("Roll(%q) term %d Text = %q, want %q", tc.expr, i, term.Text, tc.texts[i])
+			}
+			sum += term.Value
+		}
+		if sum != r.Total {
+			t.Errorf("Roll(%q) term values sum to %d, total is %d", tc.expr, sum, r.Total)
+		}
+	}
+	// A subtracted term still subtracts: 1d4-1d20 can never exceed 3.
+	for i := 0; i < 200; i++ {
+		r, err := Roll("1d4-1d20")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Total < -19 || r.Total > 3 {
+			t.Fatalf("Roll(1d4-1d20) = %d, want in [-19,3] (detail: %s)", r.Total, r.Detail)
+		}
+	}
+}
+
 func TestKeepHighestActuallyKeepsHighest(t *testing.T) {
 	// 4d6kh3 must never be less than 3d... minimum and the kept set is 3 dice.
 	r, err := Roll("4d6kh3")
