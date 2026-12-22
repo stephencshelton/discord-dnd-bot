@@ -92,12 +92,11 @@ func (w *Worker) handleGenerateBroadcastWithDeps(
 		return queue.Permanent(errors.New("invalid generate_broadcast payload: window_key is required"))
 	}
 
-	// Early idempotency guard: if (campaign_id, window_key) was already
-	// published or queued for DM review, skip without calling the LLM,
-	// posting to Discord, or firing the outbound webhook.
+	// Early idempotency guard: if any row for (campaign_id, window_key) is
+	// already recorded (published, pending_review, rejected, failed, etc.),
+	// skip without calling the LLM, posting to Discord, or firing the webhook.
 	existing, err := store.GetBroadcastByWindow(ctx, campaignID, windowKey)
-	if err == nil && existing != nil &&
-		(existing.Status == broadcast.StatusPublished || existing.Status == broadcast.StatusPendingReview) {
+	if err == nil && existing != nil {
 		log.Info("generate_broadcast already recorded; skipping duplicate delivery",
 			"campaign", campaignID, "window_key", windowKey, "status", existing.Status)
 		return nil
@@ -128,11 +127,20 @@ func (w *Worker) handleGenerateBroadcastWithDeps(
 		since = *windowSince
 	}
 
-	highlights := loadBroadcastHighlights(ctx, store, campaignID, since)
-	ledgerLines := loadBroadcastLedger(ctx, store, campaignID, since)
+	highlights, err := loadBroadcastHighlights(ctx, store, campaignID, since)
+	if err != nil {
+		return fmt.Errorf("load broadcast highlights for campaign %s: %w", campaignID, err)
+	}
+	ledgerLines, err := loadBroadcastLedger(ctx, store, campaignID, since)
+	if err != nil {
+		return fmt.Errorf("load broadcast ledger for campaign %s: %w", campaignID, err)
+	}
 	var frontLines []string
 	if pack.Broadcast != nil && pack.Broadcast.IncludeFronts && pack.ModuleEnabled("fronts") {
-		frontLines = loadBroadcastFrontUpdates(ctx, store, campaignID, since)
+		frontLines, err = loadBroadcastFrontUpdates(ctx, store, campaignID, since)
+		if err != nil {
+			return fmt.Errorf("load broadcast front updates for campaign %s: %w", campaignID, err)
+		}
 	}
 
 	bundle := broadcast.AssembleInputs(pack, highlights, ledgerLines, frontLines)
@@ -255,10 +263,10 @@ func (w *Worker) handleGenerateBroadcastWithDeps(
 	return nil
 }
 
-func loadBroadcastHighlights(ctx context.Context, store broadcastStore, campaignID uuid.UUID, since time.Time) []string {
+func loadBroadcastHighlights(ctx context.Context, store broadcastStore, campaignID uuid.UUID, since time.Time) ([]string, error) {
 	notes, err := store.RecentCompletedNotesSince(ctx, campaignID, since, maxBroadcastHighlightSessions)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var out []string
 	for _, n := range notes {
@@ -266,10 +274,10 @@ func loadBroadcastHighlights(ctx context.Context, store broadcastStore, campaign
 			out = append(out, broadcast.TruncateRunes(reel, maxHighlightExcerptRunes))
 		}
 	}
-	return out
+	return out, nil
 }
 
-func loadBroadcastLedger(ctx context.Context, store broadcastStore, campaignID uuid.UUID, since time.Time) []string {
+func loadBroadcastLedger(ctx context.Context, store broadcastStore, campaignID uuid.UUID, since time.Time) ([]string, error) {
 	var (
 		entries []db.LedgerEntry
 		err     error
@@ -280,19 +288,19 @@ func loadBroadcastLedger(ctx context.Context, store broadcastStore, campaignID u
 		entries, err = store.ListLedgerEntriesSince(ctx, campaignID, since, maxBroadcastLedgerEntries)
 	}
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	out := make([]string, 0, len(entries))
 	for _, e := range entries {
 		out = append(out, fmt.Sprintf("%s: %s", e.Title, e.Summary))
 	}
-	return out
+	return out, nil
 }
 
-func loadBroadcastFrontUpdates(ctx context.Context, store broadcastStore, campaignID uuid.UUID, since time.Time) []string {
+func loadBroadcastFrontUpdates(ctx context.Context, store broadcastStore, campaignID uuid.UUID, since time.Time) ([]string, error) {
 	ticks, err := store.ListWorldFrontTicksSince(ctx, campaignID, since, maxBroadcastFrontTicks)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	out := make([]string, 0, len(ticks))
 	for _, t := range ticks {
@@ -300,7 +308,7 @@ func loadBroadcastFrontUpdates(ctx context.Context, store broadcastStore, campai
 			out = append(out, s)
 		}
 	}
-	return out
+	return out, nil
 }
 
 func resolveBroadcastChannel(payloadChannel string, pack *campaignpack.Pack) string {

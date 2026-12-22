@@ -3,9 +3,11 @@ package broadcast
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -196,5 +198,76 @@ func TestTruncateRunesPreservesUTF8(t *testing.T) {
 	s := "héllo🌍world"
 	if got := TruncateRunes(s, 6); got != "héllo🌍" {
 		t.Errorf("TruncateRunes(%q, 6) = %q, want %q", s, got, "héllo🌍")
+	}
+}
+
+// TestWebhookMalformedURLRedactsSecrets verifies malformed webhook URLs
+// containing userinfo or query secrets never leak secrets via Deliver or
+// SanitizeError (fallback "<invalid-url>" instead of raw URL).
+func TestWebhookMalformedURLRedactsSecrets(t *testing.T) {
+	malformed := "http://user:topsecret@bad host/hook?api_key=leakme"
+
+	c := NewWebhookClient(malformed, "header-secret", time.Second, WithWebhookRetryDelay(0))
+	err := c.Deliver(context.Background(), WebhookPayload{Title: "T", Text: "B"})
+	if err == nil {
+		t.Fatal("expected error for malformed webhook URL")
+	}
+	sanitized := SanitizeError(err)
+	if strings.Contains(sanitized, "topsecret") || strings.Contains(sanitized, "leakme") || strings.Contains(sanitized, "header-secret") {
+		t.Errorf("Deliver error leaked secret: %q", sanitized)
+	}
+
+	// Directly verify sanitizeURLError's fallback when url.Parse fails on uerr.URL.
+	uerr := &url.Error{Op: "Post", URL: malformed, Err: errors.New("parse failure")}
+	sanitizedURLErr := SanitizeError(uerr)
+	if strings.Contains(sanitizedURLErr, "topsecret") || strings.Contains(sanitizedURLErr, "leakme") {
+		t.Errorf("sanitizeURLError leaked secret from unparseable URL: %q", sanitizedURLErr)
+	}
+	if !strings.Contains(sanitizedURLErr, "<invalid-url>") {
+		t.Errorf("expected <invalid-url> placeholder in %q", sanitizedURLErr)
+	}
+}
+
+// TestWebhookUnsupportedSchemeFailsImmediately verifies non-http(s) URLs such
+// as ftp:// fail on attempt 1 without retrying.
+func TestWebhookUnsupportedSchemeFailsImmediately(t *testing.T) {
+	c := NewWebhookClient("ftp://example.com/hook", "", time.Second, WithWebhookMaxAttempts(3), WithWebhookRetryDelay(time.Second))
+	start := time.Now()
+	err := c.Deliver(context.Background(), WebhookPayload{Title: "T", Text: "B"})
+	if err == nil {
+		t.Fatal("expected error for ftp:// webhook URL")
+	}
+	if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
+		t.Errorf("unsupported scheme retried instead of failing immediately (elapsed %v)", elapsed)
+	}
+}
+
+// TestWebhookRejectsRedirectWithoutFollowing verifies 3xx redirects are never
+// followed to a second target and fail immediately without retrying.
+func TestWebhookRejectsRedirectWithoutFollowing(t *testing.T) {
+	var targetHits atomic.Int32
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+
+	var redirectHits atomic.Int32
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectHits.Add(1)
+		http.Redirect(w, r, targetSrv.URL+"/internal", http.StatusTemporaryRedirect)
+	}))
+	defer redirectSrv.Close()
+
+	c := NewWebhookClient(redirectSrv.URL, "secret-token", 2*time.Second, WithWebhookMaxAttempts(3), WithWebhookRetryDelay(0))
+	err := c.Deliver(context.Background(), WebhookPayload{Title: "T", Text: "B"})
+	if err == nil {
+		t.Fatal("expected error on 307 redirect")
+	}
+	if targetHits.Load() != 0 {
+		t.Errorf("redirect target received %d requests, want 0", targetHits.Load())
+	}
+	if redirectHits.Load() != 1 {
+		t.Errorf("redirect should not retry; primary server hits = %d, want 1", redirectHits.Load())
 	}
 }

@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -29,8 +30,11 @@ type fakeBroadcastStore struct {
 	proposals      []db.StateProposal
 	latestPub      *time.Time
 	notes          []string
+	notesErr       error
 	ledger         []db.LedgerEntry
+	ledgerErr      error
 	frontTicks     []db.WorldFrontTick
+	frontTicksErr  error
 	frontTickCalls int
 	webhookUpdates []struct {
 		id     uuid.UUID
@@ -81,18 +85,27 @@ func (f *fakeBroadcastStore) GetCampaign(_ context.Context, id uuid.UUID) (*db.C
 func (f *fakeBroadcastStore) RecentCompletedNotesSince(_ context.Context, _ uuid.UUID, _ time.Time, _ int) ([]string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.notesErr != nil {
+		return nil, f.notesErr
+	}
 	return append([]string(nil), f.notes...), nil
 }
 
 func (f *fakeBroadcastStore) ListLedgerEntries(_ context.Context, _ uuid.UUID, _ string, _ int) ([]db.LedgerEntry, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.ledgerErr != nil {
+		return nil, f.ledgerErr
+	}
 	return append([]db.LedgerEntry(nil), f.ledger...), nil
 }
 
 func (f *fakeBroadcastStore) ListLedgerEntriesSince(_ context.Context, _ uuid.UUID, _ time.Time, _ int) ([]db.LedgerEntry, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.ledgerErr != nil {
+		return nil, f.ledgerErr
+	}
 	return append([]db.LedgerEntry(nil), f.ledger...), nil
 }
 
@@ -100,6 +113,9 @@ func (f *fakeBroadcastStore) ListWorldFrontTicksSince(_ context.Context, _ uuid.
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.frontTickCalls++
+	if f.frontTicksErr != nil {
+		return nil, f.frontTicksErr
+	}
 	return append([]db.WorldFrontTick(nil), f.frontTicks...), nil
 }
 
@@ -447,5 +463,73 @@ func TestHandleGenerateBroadcastPermanentErrors(t *testing.T) {
 				t.Errorf("%s error %q must satisfy queue.IsPermanent == true", tc.name, err)
 			}
 		})
+	}
+}
+
+// TestHandleGenerateBroadcastTransientDBErrorRetries verifies transient DB
+// read errors during input assembly are returned as retryable errors (not
+// swallowed and not wrapped with queue.Permanent) without invoking the LLM.
+func TestHandleGenerateBroadcastTransientDBErrorRetries(t *testing.T) {
+	var aiCalls atomic.Int32
+	aiSrv := newFakeBroadcastAIServer(t, "Should not be called.", &aiCalls, nil)
+	defer aiSrv.Close()
+
+	store := newFakeBroadcastStore()
+	campID := uuid.New()
+	store.campaigns[campID] = &db.Campaign{
+		ID:      campID,
+		GuildID: "123",
+		Name:    "Camp",
+		Config:  json.RawMessage(`{"version":1,"modules":{"fronts":true},"broadcast":{"include_fronts":true}}`),
+	}
+	store.ledgerErr = errors.New("connection reset by peer")
+
+	w := newBroadcastTestWorker(aiSrv.URL)
+	raw, _ := json.Marshal(queue.GenerateBroadcastPayload{
+		CampaignID: campID.String(),
+		GuildID:    "123",
+		WindowKey:  "epoch-9",
+	})
+	err := w.handleGenerateBroadcastWithDeps(context.Background(), store, nil, nil, raw)
+	if err == nil {
+		t.Fatal("expected retryable error on transient ledger DB failure")
+	}
+	if queue.IsPermanent(err) {
+		t.Errorf("transient DB error must not be marked permanent: %v", err)
+	}
+	if aiCalls.Load() != 0 {
+		t.Errorf("LLM should not be called when input assembly fails; calls = %d", aiCalls.Load())
+	}
+}
+
+// TestHandleGenerateBroadcastSkipsRejectedOrFailedWindow verifies the early
+// idempotency guard skips any already-recorded window (including rejected or
+// failed rows) so stale redeliveries never burn LLM tokens.
+func TestHandleGenerateBroadcastSkipsRejectedOrFailedWindow(t *testing.T) {
+	var aiCalls atomic.Int32
+	aiSrv := newFakeBroadcastAIServer(t, "Should not be called.", &aiCalls, nil)
+	defer aiSrv.Close()
+
+	store := newFakeBroadcastStore()
+	campID := uuid.New()
+	store.campaigns[campID] = &db.Campaign{ID: campID, GuildID: "123", Name: "Camp", Config: json.RawMessage(`{}`)}
+	store.broadcasts[broadcastMapKey(campID, "epoch-10")] = &db.Broadcast{
+		ID:         uuid.New(),
+		CampaignID: campID,
+		WindowKey:  "epoch-10",
+		Status:     broadcast.StatusRejected,
+	}
+
+	w := newBroadcastTestWorker(aiSrv.URL)
+	raw, _ := json.Marshal(queue.GenerateBroadcastPayload{
+		CampaignID: campID.String(),
+		GuildID:    "123",
+		WindowKey:  "epoch-10",
+	})
+	if err := w.handleGenerateBroadcastWithDeps(context.Background(), store, nil, nil, raw); err != nil {
+		t.Fatalf("expected nil on already-rejected window, got %v", err)
+	}
+	if aiCalls.Load() != 0 {
+		t.Errorf("expected 0 LLM calls for already-recorded rejected window, got %d", aiCalls.Load())
 	}
 }

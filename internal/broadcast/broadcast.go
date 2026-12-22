@@ -245,9 +245,17 @@ func NewWebhookClient(rawURL, secret string, timeout time.Duration, opts ...Webh
 		timeout = defaultWebhookTimeoutFallback
 	}
 	c := &WebhookClient{
-		endpoint:    strings.TrimSpace(rawURL),
-		secret:      strings.TrimSpace(secret),
-		httpClient:  &http.Client{Timeout: timeout},
+		endpoint: strings.TrimSpace(rawURL),
+		secret:   strings.TrimSpace(secret),
+		httpClient: &http.Client{
+			Timeout: timeout,
+			// Never follow HTTP redirects: prevents a compromised or misconfigured
+			// receiver from redirecting the worker (and its Authorization header)
+			// to an internal or unintended host.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 		maxAttempts: defaultWebhookMaxAttempts,
 		retryDelay:  defaultWebhookRetryDelay,
 	}
@@ -268,12 +276,16 @@ func SignPayload(body []byte, secret string) string {
 }
 
 // Deliver posts payload to the configured webhook endpoint. Returns nil on HTTP
-// 2xx. Retries up to maxAttempts on transport errors, HTTP 429, or HTTP 5xx;
-// other 4xx responses fail immediately without retrying. Returned errors never
-// expose the webhook secret or secret-bearing query/userinfo URL components.
+// 2xx. Rejects invalid URLs (non-http/https scheme or empty host) and 3xx/4xx
+// responses immediately without retrying. Retries up to maxAttempts on
+// transport errors, HTTP 429, or HTTP 5xx. Returned errors never expose the
+// webhook secret or secret-bearing query/userinfo URL components.
 func (c *WebhookClient) Deliver(ctx context.Context, payload WebhookPayload) error {
 	if c == nil || c.endpoint == "" {
 		return nil
+	}
+	if err := validateWebhookURL(c.endpoint); err != nil {
+		return err
 	}
 	if payload.Version == "" {
 		payload.Version = WebhookVersion
@@ -351,12 +363,27 @@ func TruncateRunes(s string, maxRunes int) string {
 	return string(runes[:maxRunes])
 }
 
+func validateWebhookURL(rawURL string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return errors.New("invalid broadcast webhook URL: malformed URL")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("invalid broadcast webhook URL: unsupported scheme %q (want http or https)", u.Scheme)
+	}
+	if strings.TrimSpace(u.Hostname()) == "" {
+		return errors.New("invalid broadcast webhook URL: host is required")
+	}
+	return nil
+}
+
 func sanitizeURLError(err error) error {
 	var uerr *url.Error
 	if !errors.As(err, &uerr) {
 		return err
 	}
-	clean := uerr.URL
+	clean := "<invalid-url>"
 	if parsed, perr := url.Parse(uerr.URL); perr == nil {
 		parsed.RawQuery = ""
 		parsed.Fragment = ""
