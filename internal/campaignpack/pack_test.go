@@ -319,3 +319,125 @@ func TestParsePackCatalog(t *testing.T) {
 		}
 	}
 }
+
+// TestParseFrontsValidAndDefaults verifies that campaign packs with optional
+// fronts parse cleanly, apply DefaultFrontMaxProgress when max_progress is
+// omitted, and preserve strict unknown-field rejection and empty-pack compat.
+func TestParseFrontsValidAndDefaults(t *testing.T) {
+	raw := `{
+		"version": 1,
+		"formulas": {
+			"faction_dc": "10 + tier * 2"
+		},
+		"fronts": {
+			"trade_guild": {
+				"name": "River Trade Guild",
+				"goal": "Secure the northern toll road",
+				"difficulty_formula": "faction_dc",
+				"modifier": 2,
+				"schedule_interval_hours": 168,
+				"trigger_rules": [
+					{
+						"kind": "stalled_for",
+						"threshold": 2,
+						"hook_title": "Caravan Supply Shortage",
+						"hook_summary": "Merchants seek escorts after repeated delays."
+					},
+					{
+						"kind": "progress_at",
+						"threshold": 4,
+						"hook_title": "Toll Gate Erected",
+						"hook_summary": "The guild levies tariffs on river traffic."
+					},
+					{
+						"kind": "status_is",
+						"status": "completed",
+						"hook_title": "Northern Monopoly",
+						"hook_summary": "The guild controls every crossing."
+					}
+				]
+			}
+		}
+	}`
+	p, err := Parse([]byte(raw))
+	if err != nil {
+		t.Fatalf("Parse valid fronts pack failed: %v", err)
+	}
+	f, ok := p.Fronts["trade_guild"]
+	if !ok {
+		t.Fatalf("front trade_guild missing after parse")
+	}
+	if got := f.EffectiveMaxProgress(); got != DefaultFrontMaxProgress {
+		t.Errorf("EffectiveMaxProgress() = %d, want %d", got, DefaultFrontMaxProgress)
+	}
+	if len(f.TriggerRules) != 3 {
+		t.Errorf("len(TriggerRules) = %d, want 3", len(f.TriggerRules))
+	}
+
+	// Empty pack remains 100% backward compatible.
+	empty, err := Parse([]byte(`{}`))
+	if err != nil {
+		t.Fatalf("Parse empty pack failed: %v", err)
+	}
+	if len(empty.Fronts) != 0 {
+		t.Errorf("empty pack should have 0 fronts, got %d", len(empty.Fronts))
+	}
+}
+
+// TestParseFrontsRejectsInvalidSpecs ensures unknown fields, missing formula
+// references, invalid trigger rules, and negative schedule intervals are
+// rejected at parse time.
+func TestParseFrontsRejectsInvalidSpecs(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "unknown_field",
+			raw:  `{"fronts":{"a":{"name":"A","bogus":1}}}`,
+		},
+		{
+			name: "missing_name",
+			raw:  `{"fronts":{"a":{"goal":"do something"}}}`,
+		},
+		{
+			name: "undefined_formula",
+			raw:  `{"fronts":{"a":{"name":"A","difficulty_formula":"missing"}}}`,
+		},
+		{
+			name: "negative_interval",
+			raw:  `{"fronts":{"a":{"name":"A","schedule_interval_hours":-1}}}`,
+		},
+		{
+			name: "max_progress_too_large",
+			raw:  `{"fronts":{"a":{"name":"A","max_progress":101}}}`,
+		},
+		{
+			name: "invalid_trigger_kind",
+			raw:  `{"fronts":{"a":{"name":"A","trigger_rules":[{"kind":"nope","hook_title":"H"}]}}}`,
+		},
+		{
+			name: "stalled_for_zero_threshold",
+			raw:  `{"fronts":{"a":{"name":"A","trigger_rules":[{"kind":"stalled_for","threshold":0,"hook_title":"H"}]}}}`,
+		},
+		{
+			name: "progress_at_above_max",
+			raw:  `{"fronts":{"a":{"name":"A","max_progress":4,"trigger_rules":[{"kind":"progress_at","threshold":5,"hook_title":"H"}]}}}`,
+		},
+		{
+			name: "status_is_invalid_status",
+			raw:  `{"fronts":{"a":{"name":"A","trigger_rules":[{"kind":"status_is","status":"unknown","hook_title":"H"}]}}}`,
+		},
+		{
+			name: "missing_hook_title",
+			raw:  `{"fronts":{"a":{"name":"A","trigger_rules":[{"kind":"status_is","status":"crisis"}]}}}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Parse([]byte(tc.raw)); err == nil {
+				t.Errorf("Parse(%s) succeeded, want error", tc.name)
+			}
+		})
+	}
+}

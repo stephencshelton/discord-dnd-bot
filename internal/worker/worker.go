@@ -127,6 +127,9 @@ func (w *Worker) registerDefaultHandlers() {
 	w.mustRegister(queue.JobAsyncEventTurn, func(ctx context.Context, job *queue.Job) error {
 		return w.handleAsyncEventTurn(ctx, job.Payload)
 	})
+	w.mustRegister(queue.JobWorldTick, func(ctx context.Context, job *queue.Job) error {
+		return w.handleWorldTick(ctx, job.Payload)
+	})
 }
 
 // dispatch looks up the registered handler for job.Type and invokes it.

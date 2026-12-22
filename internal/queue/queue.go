@@ -43,6 +43,10 @@ const (
 	// one turn of a turn-bounded persona_thread (#47). Always runs in the worker
 	// so the gateway never blocks on slow LLM calls.
 	JobAsyncEventTurn JobType = "async_event_turn"
+	// JobWorldTick: advance one off-screen campaign front/group (#50). Runs
+	// deterministically first and summarizes via LLM in the worker so the
+	// gateway scheduler and /world tick never block on AI calls.
+	JobWorldTick JobType = "world_tick"
 )
 
 // Job is a unit of asynchronous work. Payload is type-specific JSON.
@@ -115,6 +119,17 @@ type AsyncEventTurnPayload struct {
 	ChannelID  string `json:"channel_id"`
 	TurnNumber int    `json:"turn_number"`
 	Resolve    bool   `json:"resolve,omitempty"`
+}
+
+// WorldTickPayload requests worker execution for one allocated tick of an
+// off-screen campaign front (#50). (FrontID, TickEpoch) uniquely identifies
+// the tick so at-least-once Redis retries are strictly idempotent.
+type WorldTickPayload struct {
+	CampaignID string `json:"campaign_id"`
+	GuildID    string `json:"guild_id"`
+	ChannelID  string `json:"channel_id,omitempty"`
+	FrontID    string `json:"front_id"`
+	TickEpoch  int64  `json:"tick_epoch"`
 }
 
 const (
