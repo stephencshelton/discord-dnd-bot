@@ -523,6 +523,49 @@ func allCommandSpecs() []commandSpec {
 		}},
 
 		{dm: true, def: discord.SlashCommandCreate{
+			Name:        "drops",
+			Description: "View your sealed drops and manage opt-in reveal preferences",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "list",
+					Description: "List your unclaimed sealed drops with claim buttons (works even if DMs are closed)",
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "opt-in",
+					Description: "Enable or disable an opt-in drop tag for your account",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{Name: "tag", Description: "Opt-in tag name (e.g. whispers)", Required: true},
+						discord.ApplicationCommandOptionBool{Name: "enabled", Description: "True to opt in, false to opt out", Required: true},
+					},
+				},
+			},
+		}},
+
+		{dm: false, def: discord.SlashCommandCreate{
+			Name:        "drop",
+			Description: "Send a sealed container, offer, or private reveal to a player (DM)",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "send",
+					Description: "Create and DM a sealed drop to a recipient",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionUser{Name: "recipient", Description: "Player receiving the sealed drop", Required: true},
+						discord.ApplicationCommandOptionString{Name: "kind", Description: "Drop lifecycle kind", Required: true, Choices: dropKindChoices()},
+						discord.ApplicationCommandOptionString{Name: "title", Description: "Short sealed drop title", Required: true},
+						discord.ApplicationCommandOptionString{Name: "summary", Description: "Teaser shown before opening or accepting", Required: true},
+						discord.ApplicationCommandOptionString{Name: "reveal", Description: "Private reveal text shown after claiming", Required: true},
+						discord.ApplicationCommandOptionString{Name: "persona", Description: "Optional campaign pack persona key for embed styling"},
+						discord.ApplicationCommandOptionString{Name: "item_name", Description: "Optional item name to grant on claim"},
+						discord.ApplicationCommandOptionString{Name: "item_ref", Description: "Optional VTT item reference to grant on claim"},
+						discord.ApplicationCommandOptionString{Name: "currency_key", Description: "Optional currency key to adjust on claim"},
+						discord.ApplicationCommandOptionInt{Name: "currency_delta", Description: "Optional currency delta (positive or negative) on claim"},
+						discord.ApplicationCommandOptionString{Name: "opt_in_tag", Description: "Optional consent tag (requires both campaign module and player opt-in)"},
+					},
+				},
+			},
+		}},
+
+		{dm: true, def: discord.SlashCommandCreate{
 			Name:        "feedback",
 			Description: "Send feedback to the bot team",
 			Options: []discord.ApplicationCommandOption{
@@ -545,6 +588,15 @@ func allCommandSpecs() []commandSpec {
 				discord.ApplicationCommandOptionString{Name: "server", Description: "The server to use for DM chat/recaps (leave empty to see your current choice)", Autocomplete: true},
 			},
 		}},
+	}
+}
+
+// dropKindChoices are the valid sealed-drop kinds for /drop send.
+func dropKindChoices() []discord.ApplicationCommandOptionChoiceString {
+	return []discord.ApplicationCommandOptionChoiceString{
+		{Name: "Container (single Open action)", Value: "container"},
+		{Name: "Offer (Accept or Decline)", Value: "offer"},
+		{Name: "Message (private Open note)", Value: "message"},
 	}
 }
 

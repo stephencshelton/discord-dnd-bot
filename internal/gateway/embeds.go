@@ -47,12 +47,16 @@ func fitEmbedFields(baseLen int, fields []discord.EmbedField) []discord.EmbedFie
 	out := make([]discord.EmbedField, 0, len(fields))
 	used := 0
 	dropped := 0
-	for _, f := range fields {
+	for i, f := range fields {
 		f.Name = discordfmt.Truncate(f.Name, discordfmt.EmbedFieldNameLimit)
 		f.Value = truncateForField(f.Value)
 		cost := len([]rune(f.Name)) + len([]rune(f.Value))
 
-		if len(out) >= discordfmt.MaxEmbedFields-1 || used+cost > budget {
+		// Reserve the 25th slot for the "…and more" note whenever any field has
+		// already been dropped or more fields remain after this one.
+		exceedsFieldCap := len(out) >= discordfmt.MaxEmbedFields ||
+			(len(out) == discordfmt.MaxEmbedFields-1 && (dropped > 0 || i < len(fields)-1))
+		if exceedsFieldCap || used+cost > budget {
 			dropped++
 			continue
 		}

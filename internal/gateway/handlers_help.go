@@ -91,7 +91,7 @@ func commandListEmbed() discord.Embed {
 	e := discord.Embed{
 		Title:       "📖 DnD Bot — Commands",
 		Color:       helpColor,
-		Description: "Type `/help command:<name>` for a command's full options. Discord's slash-command picker also shows each option as you type.",
+		Description: "Type `/help command:<name>` for a command's full options. Discord's slash-command picker also shows each option as you type.\n**Chat:** **@mention** me in a channel or **DM** me to chat about your campaign (use `/dm-server` if you share multiple servers).",
 	}
 	for _, c := range allCommandDefs() {
 		e.Fields = append(e.Fields, discord.EmbedField{
@@ -100,10 +100,6 @@ func commandListEmbed() discord.Embed {
 			Inline: boolPtr(false),
 		})
 	}
-	e.Fields = append(e.Fields, discord.EmbedField{
-		Name:  "Chat",
-		Value: "**@mention** me in a channel or **DM** me to chat about your campaign. If you're in more than one of my servers, use `/dm-server` to pick which one your DMs use.",
-	})
 	// The command set grows over time; budget the fields against the embed's
 	// 6000-char total so adding commands can't silently break /help.
 	e.Fields = fitEmbedFields(len([]rune(e.Title))+len([]rune(e.Description)), e.Fields)
