@@ -55,6 +55,46 @@ func TestSessionNotesUserDefaults(t *testing.T) {
 	}
 }
 
+// TestSessionNotesKeepMethod pins the two halves of the fix for notes that kept
+// what happened but dropped how: the method rule in the system prompt, and the
+// Highlight Reel section in the notes format. The heading is matched exactly
+// because later features read the reel by it.
+func TestSessionNotesKeepMethod(t *testing.T) {
+	for _, want := range []string{
+		"Keep how things happened, not only that they happened.",
+		`"beat a goblin to death with its own arm"`,
+		`never "defeated a goblin"`,
+	} {
+		if !strings.Contains(SessionNotesSystem, want) {
+			t.Errorf("SessionNotesSystem missing method rule text %q", want)
+		}
+	}
+	// The faithfulness rule still governs every section, the reel included.
+	if !strings.Contains(SessionNotesSystem, "never invent major events") {
+		t.Error("SessionNotesSystem lost its no-invention rule")
+	}
+
+	got := SessionNotesUser("C", "S", "", "", nil, nil, nil, "Ludo: I rip off its arm")
+	reel := strings.Index(got, "\n## Highlight Reel (")
+	if reel < 0 {
+		t.Fatalf("notes format missing the \"## Highlight Reel\" heading:\n%s", got)
+	}
+	line := got[reel+1:]
+	line = line[:strings.Index(line, "\n")]
+	for _, want := range []string{"3-5", "word-for-word quote", "what made the table react", "only moments in the transcript", "omit if none"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("Highlight Reel line missing %q: %q", want, line)
+		}
+	}
+	// It is one of the listed sections, so it sits before the transcript fence.
+	if fence := strings.Index(got, "<<<TRANSCRIPT"); fence < reel {
+		t.Errorf("Highlight Reel should be listed before the transcript:\n%s", got)
+	}
+	if strings.Count(got, "## Highlight Reel") != 1 {
+		t.Errorf("Highlight Reel heading should appear once:\n%s", got)
+	}
+}
+
 // TestSessionNotesSystemCorrectsNames pins the rule that makes the roster
 // useful: without it the model treats the list as background and keeps the
 // transcript's misheard spellings ("Brock" for Throk).
