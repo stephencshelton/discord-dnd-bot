@@ -26,6 +26,11 @@ import (
 	"github.com/stephencshelton/discord-dnd-bot/internal/storage"
 )
 
+// JobHandler processes a single dequeued job. Handlers must be idempotent
+// because Redis delivery is at-least-once, and should wrap unretryable
+// failures with queue.Permanent.
+type JobHandler func(ctx context.Context, job *queue.Job) error
+
 // Worker holds the dependencies needed to process jobs.
 type Worker struct {
 	cfg   *config.Config
@@ -39,6 +44,9 @@ type Worker struct {
 	transcribeAI *litellm.Client
 	storage      *storage.Store
 	discord      rest.Rest // REST-only client for posting results (never a gateway)
+
+	mu       sync.RWMutex
+	handlers map[queue.JobType]JobHandler
 }
 
 // New builds a worker. The discord client is used only for REST calls
@@ -47,7 +55,7 @@ func New(cfg *config.Config, log *slog.Logger, q *queue.Queue, store *db.Store, 
 	// A separate client for transcription: its HTTP timeout must cover a whole
 	// (possibly multi-hour) recording, so it tracks the transcribe job timeout.
 	transcribeAI := litellm.New(cfg.LiteLLM.BaseURL, cfg.LiteLLM.APIKey, cfg.Worker.TranscribeJobTimeout, litellm.WithLogger(log))
-	return &Worker{
+	w := &Worker{
 		cfg:          cfg,
 		log:          log,
 		queue:        q,
@@ -56,7 +64,71 @@ func New(cfg *config.Config, log *slog.Logger, q *queue.Queue, store *db.Store, 
 		transcribeAI: transcribeAI,
 		storage:      st,
 		discord:      rest.New(rest.NewClient(cfg.Discord.Token)),
-	}, nil
+		handlers:     make(map[queue.JobType]JobHandler),
+	}
+	w.registerDefaultHandlers()
+	return w, nil
+}
+
+// Register binds a JobHandler to a queue.JobType. Duplicate registrations,
+// empty job types, and nil handlers are rejected so miswired startup code
+// fails immediately rather than silently overriding an existing job handler.
+func (w *Worker) Register(jobType queue.JobType, handler JobHandler) error {
+	if jobType == "" {
+		return fmt.Errorf("register job handler: job type must not be empty")
+	}
+	if handler == nil {
+		return fmt.Errorf("register job handler %q: handler must not be nil", jobType)
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.handlers == nil {
+		w.handlers = make(map[queue.JobType]JobHandler)
+	}
+	if _, exists := w.handlers[jobType]; exists {
+		return fmt.Errorf("register job handler %q: already registered", jobType)
+	}
+	w.handlers[jobType] = handler
+	return nil
+}
+
+func (w *Worker) mustRegister(jobType queue.JobType, handler JobHandler) {
+	if err := w.Register(jobType, handler); err != nil {
+		panic(err)
+	}
+}
+
+// registerDefaultHandlers wires every built-in queue.JobType into the worker's
+// handler registry. Adding a new job type is a single registration here.
+func (w *Worker) registerDefaultHandlers() {
+	w.mustRegister(queue.JobTranscribeSession, func(ctx context.Context, job *queue.Job) error {
+		return w.handleTranscribeSession(ctx, job.Payload, w.isLastAttempt(job))
+	})
+	w.mustRegister(queue.JobGenerateArt, func(ctx context.Context, job *queue.Job) error {
+		return w.handleGenerateArt(ctx, job.Payload)
+	})
+	w.mustRegister(queue.JobReindexCampaign, func(ctx context.Context, job *queue.Job) error {
+		return w.handleReindexCampaign(ctx, job.Payload)
+	})
+	w.mustRegister(queue.JobExtractState, func(ctx context.Context, job *queue.Job) error {
+		return w.handleExtractState(ctx, job.Payload, w.isLastAttempt(job))
+	})
+	w.mustRegister(queue.JobEmbedCanon, func(ctx context.Context, job *queue.Job) error {
+		return w.handleEmbedCanon(ctx, job.Payload)
+	})
+}
+
+// dispatch looks up the registered handler for job.Type and invokes it.
+// Unknown job types are wrapped with queue.Permanent because retrying a type
+// this worker binary does not implement can never succeed.
+func (w *Worker) dispatch(ctx context.Context, job *queue.Job) error {
+	w.mu.RLock()
+	h := w.handlers[job.Type]
+	w.mu.RUnlock()
+	if h == nil {
+		return queue.Permanent(fmt.Errorf("unknown job type %q", job.Type))
+	}
+	return h(ctx, job)
 }
 
 // sendMessage posts a message (optionally with files) to a channel, converting
@@ -160,11 +232,7 @@ func (w *Worker) process(ctx context.Context, job *queue.Job) {
 
 	// Transcription of a long recording can take much longer than other jobs
 	// (CPU Whisper runs below realtime), so give it its own generous timeout.
-	timeout := w.cfg.Worker.JobTimeout
-	if job.Type == queue.JobTranscribeSession {
-		timeout = w.cfg.Worker.TranscribeJobTimeout
-	}
-	jobCtx, cancel := context.WithTimeout(ctx, timeout)
+	jobCtx, cancel := context.WithTimeout(ctx, w.jobTimeout(job.Type))
 	defer cancel()
 
 	status := "ok"
@@ -184,21 +252,7 @@ func (w *Worker) process(ctx context.Context, job *queue.Job) {
 
 	log.Info("job started")
 
-	var err error
-	switch job.Type {
-	case queue.JobTranscribeSession:
-		err = w.handleTranscribeSession(jobCtx, job.Payload, w.isLastAttempt(job))
-	case queue.JobGenerateArt:
-		err = w.handleGenerateArt(jobCtx, job.Payload)
-	case queue.JobReindexCampaign:
-		err = w.handleReindexCampaign(jobCtx, job.Payload)
-	case queue.JobExtractState:
-		err = w.handleExtractState(jobCtx, job.Payload, w.isLastAttempt(job))
-	case queue.JobEmbedCanon:
-		err = w.handleEmbedCanon(jobCtx, job.Payload)
-	default:
-		err = fmt.Errorf("unknown job type %q", job.Type)
-	}
+	err := w.dispatch(jobCtx, job)
 
 	if err != nil {
 		status = "error"
@@ -215,6 +269,15 @@ func (w *Worker) process(ctx context.Context, job *queue.Job) {
 	if aerr := w.queue.Ack(actx, job); aerr != nil {
 		log.Error("failed to ack completed job; reaper may re-run it", "err", aerr)
 	}
+}
+
+// jobTimeout returns the per-job execution deadline. Transcription gets its
+// own longer budget because CPU Whisper runs slower than realtime.
+func (w *Worker) jobTimeout(jobType queue.JobType) time.Duration {
+	if jobType == queue.JobTranscribeSession {
+		return w.cfg.Worker.TranscribeJobTimeout
+	}
+	return w.cfg.Worker.JobTimeout
 }
 
 // isLastAttempt reports whether a retryable failure on this job would be its

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"runtime/debug"
 	"strings"
 
 	"github.com/disgoorg/disgo/discord"
@@ -196,35 +195,17 @@ func entityKindLabel(k db.WorldEntityKind) string {
 	}
 }
 
-// onComponentInteraction dispatches button clicks. Runs on its own goroutine for
-// the same reason as onInteraction (disgo's synchronous, mutex-held dispatch).
-func (g *Gateway) onComponentInteraction(e *events.ComponentInteractionCreate) {
-	go g.routeComponent(e)
-}
-
-func (g *Gateway) routeComponent(e *events.ComponentInteractionCreate) {
-	defer func() {
-		if r := recover(); r != nil {
-			metrics.PanicsRecovered.WithLabelValues("interaction").Inc()
-			g.log.Error("component handler panicked; recovered",
-				"panic", fmt.Sprintf("%v", r), "stack", string(debug.Stack()))
-		}
-	}()
-
-	data, ok := e.Data.(discord.ButtonInteractionData)
-	if !ok {
-		return // only buttons are used by this feature
-	}
+// handleReviewButtonInteraction is the router-registered entrypoint for
+// review-session button clicks. It parses the custom ID, enriches the request
+// logger with review metadata, and updates the ephemeral message on error so
+// the user isn't left with a failed interaction.
+func (g *Gateway) handleReviewButtonInteraction(ctx context.Context, e *events.ComponentInteractionCreate, data discord.ButtonInteractionData) {
 	verb, proposalID, ok := parseReviewCustomID(data.CustomID())
 	if !ok {
-		return // not one of ours
+		return
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), interactionTimeout)
-	defer cancel()
-	corrID := logging.NewCorrelationID()
-	log := g.log.With(logging.CorrelationIDField, corrID, "component", "review-session", "verb", verb, "proposal", proposalID.String())
-	ctx = logging.WithLogger(logging.WithCorrelationID(ctx, g.log, corrID), log)
+	log := logging.FromContext(ctx, g.log).With("component", "review-session", "verb", verb, "proposal", proposalID.String())
+	ctx = logging.WithLogger(ctx, log)
 
 	if err := g.handleReviewButton(ctx, e, verb, proposalID); err != nil {
 		log.Error("review button failed", "err", err)
@@ -396,63 +377,6 @@ func editModal(p db.StateProposal) discord.ModalCreate {
 	return discord.NewModalCreate(reviewCustomID(reviewModal, p.ID), "Edit proposal").
 		AddLabel("Name", name).
 		AddLabel("Description", desc)
-}
-
-// onModalSubmit handles modal submissions (review-proposal edits, and the
-// structured /world add and /character add forms).
-func (g *Gateway) onModalSubmit(e *events.ModalSubmitInteractionCreate) {
-	go g.routeModal(e)
-}
-
-func (g *Gateway) routeModal(e *events.ModalSubmitInteractionCreate) {
-	defer func() {
-		if r := recover(); r != nil {
-			metrics.PanicsRecovered.WithLabelValues("interaction").Inc()
-			g.log.Error("modal handler panicked; recovered",
-				"panic", fmt.Sprintf("%v", r), "stack", string(debug.Stack()))
-		}
-	}()
-
-	ctx, cancel := context.WithTimeout(context.Background(), interactionTimeout)
-	defer cancel()
-
-	// Dispatch by custom-ID prefix using the modal registry. Each modal family
-	// registers a prefix + handler in modalRoutes(), so adding a new modal is a
-	// single entry there — no edits to this dispatcher.
-	customID := e.Data.CustomID
-	for _, r := range g.modalRoutes() {
-		if r.match(customID) {
-			r.handle(ctx, e)
-			return
-		}
-	}
-	// Fallback: the review-proposal edit modal (custom ID carries a UUID, so it
-	// isn't a fixed prefix like the others).
-	g.handleReviewModalSubmit(ctx, e)
-}
-
-// modalRoute binds a custom-ID matcher to a submit handler.
-type modalRoute struct {
-	match  func(customID string) bool
-	handle func(ctx context.Context, e *events.ModalSubmitInteractionCreate)
-}
-
-// modalRoutes is the registry of modal-submit handlers. To add a new modal
-// family, add one entry here; the dispatcher needs no changes. Order matters
-// only if prefixes overlap (they don't).
-func (g *Gateway) modalRoutes() []modalRoute {
-	hasPrefix := func(p string) func(string) bool {
-		return func(id string) bool { return strings.HasPrefix(id, p+":") }
-	}
-	return []modalRoute{
-		{match: hasPrefix(worldAddModalPrefix), handle: func(ctx context.Context, e *events.ModalSubmitInteractionCreate) {
-			g.handleWorldEntityModalSubmit(ctx, e, false)
-		}},
-		{match: hasPrefix(worldEditModalPrefix), handle: func(ctx context.Context, e *events.ModalSubmitInteractionCreate) {
-			g.handleWorldEntityModalSubmit(ctx, e, true)
-		}},
-		{match: func(id string) bool { return id == characterAddModalID }, handle: g.handleCharacterAddModalSubmit},
-	}
 }
 
 // handleReviewModalSubmit handles the edit-proposal modal submission.

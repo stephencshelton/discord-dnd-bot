@@ -43,6 +43,7 @@ type Gateway struct {
 	ai            *litellm.Client
 	storage       *storage.Store
 	voice         *voiceManager
+	router        *eventRouter
 	appID         snowflake.ID
 	allowedGuilds map[string]struct{}
 	isGuildMember func(guildID, userID string) bool
@@ -65,6 +66,8 @@ func New(cfg *config.Config, log *slog.Logger, store *db.Store, q *queue.Queue, 
 		allowedGuilds: allowedGuilds,
 	}
 	g.voice = newVoiceManager(g)
+	g.router = newEventRouter()
+	g.registerDefaultRoutes()
 
 	client, err := disgo.New(cfg.Discord.Token,
 		// Surface disgo's internal logs (incl. voice gateway / UDP / DAVE
