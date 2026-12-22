@@ -365,6 +365,45 @@ The HTTP server exposes:
 - `GET /readyz` for dependency readiness
 - `GET /metrics` for Prometheus scraping
 
+### End-to-end local stack with Docker Compose
+
+To test slash commands, voice capture, S3 audio checkpointing, prompts, and worker jobs against a **test Discord server** before deploying to a live table, use the root [`compose.yaml`](compose.yaml) stack (`postgres` with `pgvector`, `redis`, `s3` via [RustFS](https://rustfs.com/) + automatic bucket creation, `gateway`, and `worker`):
+
+1. **Create a separate Dev Discord Application** in the [Discord Developer Portal](https://discord.com/developers/applications) — **never reuse the production bot token or application ID** (a second live gateway connection duplicates commands, overwrites global DM commands, and can hijack a live voice session):
+   - Copy **Application ID** (`DISCORD_APP_ID`) and generate a **Bot Token** (`DISCORD_TOKEN`).
+   - Under **Bot → Privileged Gateway Intents**, enable **Message Content Intent** and disable **Public Bot**.
+   - Under **OAuth2 → URL Generator**, select scopes `bot` + `applications.commands` and permissions `View Channels`, `Send Messages`, `Send Messages in Threads`, `Create Public Threads`, `Create Private Threads`, `Embed Links`, `Attach Files`, `Read Message History`, `Connect`, and `Speak`, then invite the dev bot to your test server.
+2. **Create your local `.env`** (gitignored):
+
+   ```bash
+   cp .env.example .env
+   ```
+
+   Fill in your dev `DISCORD_TOKEN`, `DISCORD_APP_ID`, `DISCORD_GUILD_IDS` (your test server ID), and your dev LiteLLM proxy (`LITELLM_BASE_URL`, `LITELLM_API_KEY`, model route names, and `LITELLM_EMBED_DIM` matching your embedding model, e.g. `1024` for Bedrock Titan Embed v2 or `1536` for OpenAI `text-embedding-3-small`).
+   - If your LiteLLM dev proxy runs on the host machine, containers can reach it at `http://host.docker.internal:<port>`.
+3. **Start the full stack in Docker:**
+
+   ```bash
+   docker compose up --build
+   ```
+
+   - Gateway health/metrics: `http://127.0.0.1:8080/readyz`
+   - Worker health/metrics: `http://127.0.0.1:8081/readyz`
+   - RustFS S3 web console (inspect uploaded `.pcm` audio chunks & generated art): `http://127.0.0.1:9001` (credentials from `.env`, default `rustfsadmin` / `rustfsadmin`)
+4. **Or run only backing services in Docker** for faster native `go run` iteration (the same `.env` works for both modes):
+
+   ```bash
+   docker compose up -d postgres redis s3 s3-init
+   set -a && source .env && set +a
+   CGO_ENABLED=1 go run ./cmd/gateway
+   CGO_ENABLED=1 go run ./cmd/worker
+   ```
+5. **Tear down and reset local state** (for example, if you change `LITELLM_EMBED_DIM`):
+
+   ```bash
+   docker compose down -v
+   ```
+
 ## Docker
 
 The multi-stage Dockerfile builds one service binary per image. The gateway and worker use separate tags so they can be deployed and scaled independently:

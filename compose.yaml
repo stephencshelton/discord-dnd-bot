@@ -1,0 +1,190 @@
+# Local development stack for discord-dnd-bot.
+#
+# Provides PostgreSQL (with pgvector), Redis, and RustFS (local S3-compatible
+# object storage with a web console and auto-created bucket), plus the gateway
+# and worker containers built from ./Dockerfile.
+#
+# Usage:
+#   cp .env.example .env           # fill in your DEV Discord bot token & LiteLLM dev URL
+#   docker compose up --build      # full stack in Docker
+#
+# Or run only the backing services in Docker and run Go binaries natively:
+#   docker compose up -d postgres redis s3 s3-init
+#   set -a && source .env && set +a
+#   CGO_ENABLED=1 go run ./cmd/gateway
+#   CGO_ENABLED=1 go run ./cmd/worker
+#
+# NEVER put the production bot token in .env — a second live gateway connection
+# duplicates command handling and can hijack a live voice session (AGENTS.md §3).
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: ${DATABASE_USER:-discord_dnd_bot}
+      POSTGRES_PASSWORD: ${DATABASE_PASSWORD:-discord_dnd_bot}
+      POSTGRES_DB: ${DATABASE_NAME:-discord_dnd_bot}
+    ports:
+      # Bind to loopback only so local dev services are never exposed on LAN.
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${DATABASE_USER:-discord_dnd_bot} -d ${DATABASE_NAME:-discord_dnd_bot}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # RustFS runs as non-root UID 10001; ensure the named data volume is writable
+  # before RustFS starts so first boot never fails with permission denied.
+  s3-perms:
+    image: alpine:3.21
+    command: ["sh", "-c", "chown -R 10001:10001 /data"]
+    volumes:
+      - s3-data:/data
+    restart: "no"
+
+  s3:
+    image: rustfs/rustfs:latest
+    depends_on:
+      s3-perms:
+        condition: service_completed_successfully
+    environment:
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: 0.0.0.0:9000
+      RUSTFS_CONSOLE_ADDRESS: 0.0.0.0:9001
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_ACCESS_KEY: ${STORAGE_ACCESS_KEY_ID:-rustfsadmin}
+      RUSTFS_SECRET_KEY: ${STORAGE_SECRET_ACCESS_KEY:-rustfsadmin}
+      RUSTFS_REGION: ${STORAGE_REGION:-us-east-1}
+    ports:
+      # S3 API on :9000, web console on :9001 (inspect uploaded PCM audio chunks).
+      - "127.0.0.1:${S3_API_PORT:-9000}:9000"
+      - "127.0.0.1:${S3_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - s3-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  # One-shot init container that ensures the configured S3 bucket exists before
+  # gateway or worker starts checkpointing audio or uploading art.
+  s3-init:
+    image: amazon/aws-cli:latest
+    depends_on:
+      s3:
+        condition: service_healthy
+    environment:
+      AWS_ACCESS_KEY_ID: ${STORAGE_ACCESS_KEY_ID:-rustfsadmin}
+      AWS_SECRET_ACCESS_KEY: ${STORAGE_SECRET_ACCESS_KEY:-rustfsadmin}
+      AWS_DEFAULT_REGION: ${STORAGE_REGION:-us-east-1}
+      STORAGE_BUCKET: ${STORAGE_BUCKET:-discord-dnd-bot}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >
+        aws --endpoint-url http://s3:9000 s3api head-bucket --bucket "$$STORAGE_BUCKET" 2>/dev/null
+        || aws --endpoint-url http://s3:9000 s3 mb "s3://$$STORAGE_BUCKET"
+    restart: "no"
+
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        SERVICE: gateway
+        VERSION: dev
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Override hostnames for the Compose network so the same .env works both
+      # inside Docker and for native `go run` against loopback ports.
+      SERVICE: gateway
+      DATABASE_HOST: postgres
+      DATABASE_PORT: 5432
+      DATABASE_USER: ${DATABASE_USER:-discord_dnd_bot}
+      DATABASE_PASSWORD: ${DATABASE_PASSWORD:-discord_dnd_bot}
+      DATABASE_NAME: ${DATABASE_NAME:-discord_dnd_bot}
+      DATABASE_SSLMODE: disable
+      REDIS_ADDR: redis:6379
+      STORAGE_ENDPOINT: http://s3:9000
+      STORAGE_REGION: ${STORAGE_REGION:-us-east-1}
+      STORAGE_BUCKET: ${STORAGE_BUCKET:-discord-dnd-bot}
+      STORAGE_ACCESS_KEY_ID: ${STORAGE_ACCESS_KEY_ID:-rustfsadmin}
+      STORAGE_SECRET_ACCESS_KEY: ${STORAGE_SECRET_ACCESS_KEY:-rustfsadmin}
+      STORAGE_USE_PATH_STYLE: "true"
+    extra_hosts:
+      # Lets containers reach a LiteLLM dev proxy running on the host via
+      # LITELLM_BASE_URL=http://host.docker.internal:<port>.
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:${GATEWAY_HTTP_PORT:-8080}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      s3-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        SERVICE: worker
+        VERSION: dev
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      SERVICE: worker
+      DATABASE_HOST: postgres
+      DATABASE_PORT: 5432
+      DATABASE_USER: ${DATABASE_USER:-discord_dnd_bot}
+      DATABASE_PASSWORD: ${DATABASE_PASSWORD:-discord_dnd_bot}
+      DATABASE_NAME: ${DATABASE_NAME:-discord_dnd_bot}
+      DATABASE_SSLMODE: disable
+      REDIS_ADDR: redis:6379
+      STORAGE_ENDPOINT: http://s3:9000
+      STORAGE_REGION: ${STORAGE_REGION:-us-east-1}
+      STORAGE_BUCKET: ${STORAGE_BUCKET:-discord-dnd-bot}
+      STORAGE_ACCESS_KEY_ID: ${STORAGE_ACCESS_KEY_ID:-rustfsadmin}
+      STORAGE_SECRET_ACCESS_KEY: ${STORAGE_SECRET_ACCESS_KEY:-rustfsadmin}
+      STORAGE_USE_PATH_STYLE: "true"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:${WORKER_HTTP_PORT:-8081}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      s3-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  redis-data:
+  s3-data:
