@@ -139,11 +139,16 @@ func (g *Gateway) sessionStop(ctx context.Context, ic *ictx, guildID string) err
 
 	// Stop capture and flush the final tail chunk. The audio is stored as PCM
 	// chunks under the session's chunk_prefix; the worker reassembles them.
-	_, duration, err := g.voice.stop(ctx, guildID)
+	_, captureDuration, err := g.voice.stop(ctx, guildID)
 	if err != nil {
 		_ = g.store.SetSessionResult(ctx, sess.ID, "", "", "failed")
 		return fmt.Errorf("finalize recording: %w", err)
 	}
+
+	// Derive the persisted and displayed duration from the DB-backed session
+	// start time rather than the in-memory capture clock, which resets if the
+	// gateway restarted and resumed this recording mid-session.
+	duration := sessionDuration(sess.StartedAt, time.Now(), captureDuration)
 
 	if err := g.store.EndSession(ctx, sess.ID, int(duration.Seconds())); err != nil {
 		return err
@@ -157,6 +162,18 @@ func (g *Gateway) sessionStop(ctx context.Context, ic *ictx, guildID string) err
 		return err
 	}
 	return ic.followup(fmt.Sprintf("⏹️ Recorded %s. Transcribing and writing your session notes now — I'll post them when ready.", duration.Round(time.Second)))
+}
+
+// sessionDuration computes a session's wall-clock duration from its persisted
+// start timestamp so a gateway restart+resume mid-session doesn't truncate the
+// recorded length to only the post-restart capture window. Negative values from
+// minor DB/gateway clock skew are clamped to 0; a zero startedAt falls back to
+// the in-memory capture duration.
+func sessionDuration(startedAt, now time.Time, fallback time.Duration) time.Duration {
+	if !startedAt.IsZero() {
+		return max(0, now.Sub(startedAt))
+	}
+	return max(0, fallback)
 }
 
 func (g *Gateway) sessionStatus(ctx context.Context, ic *ictx, guildID string) error {
