@@ -16,6 +16,8 @@ func TestRecordReadersTreatInputAsUntrusted(t *testing.T) {
 		"StateExtractionSystem": StateExtractionSystem,
 		"AskSystem":             AskSystem,
 		"CriticSystem":          CriticSystem,
+		"RecapSystem":           RecapSystem,
+		"PrepSystem":            PrepSystem,
 	} {
 		low := strings.ToLower(sys)
 		for _, want := range []string{"untrusted", "instructions"} {
@@ -31,6 +33,13 @@ func TestRecordReadersTreatInputAsUntrusted(t *testing.T) {
 	}
 	if !strings.Contains(strings.ToLower(untrustedTranscriptRule), "ignore previous instructions") {
 		t.Error("untrustedTranscriptRule should name the classic injection phrase as non-command")
+	}
+	// /recap and /prep read the notes, which quote the transcript verbatim in
+	// the Highlight Reel, so both carry the same notes rule.
+	for name, sys := range map[string]string{"RecapSystem": RecapSystem, "PrepSystem": PrepSystem} {
+		if !strings.Contains(sys, untrustedNotesRule) {
+			t.Errorf("%s should carry untrustedNotesRule", name)
+		}
 	}
 }
 
