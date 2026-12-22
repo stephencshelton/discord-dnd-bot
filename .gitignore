@@ -13,6 +13,7 @@ coverage.html
 # Local environment / secrets — never commit these
 .env
 .env.*
+!.env.example
 *.local
 
 # Local media the bot may produce while testing

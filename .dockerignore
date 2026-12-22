@@ -7,7 +7,10 @@ charts
 *.md
 LICENSE
 
-# local artifacts
+# local artifacts & dev secrets (never send .env into the Docker build context)
+.env
+.env.*
+compose.yaml
 bin/
 out/
 dist/
