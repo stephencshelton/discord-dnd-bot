@@ -69,6 +69,20 @@ const (
 	// MaxEventSummaryLen bounds outcome summary templates written to ledger/proposals.
 	MaxEventSummaryLen = 300
 
+	// MaxCatalogItems caps storefront item entries in one campaign pack so
+	// Discord pagination and JSONB size remain predictable.
+	MaxCatalogItems = 128
+
+	// MaxCatalogRecipes caps crafting recipes in one campaign pack.
+	MaxCatalogRecipes = 64
+
+	// MaxRecipeInputs caps required inventory ingredients per crafting recipe.
+	MaxRecipeInputs = 10
+
+	// MaxCatalogCategoryLen bounds item/recipe category labels used in Discord
+	// filters and embed headings.
+	MaxCatalogCategoryLen = 64
+
 	// MaxKeyLen bounds map keys (module names, persona keys, formula names,
 	// approval policy kinds) so Discord summaries stay readable.
 	MaxKeyLen = 64
@@ -201,6 +215,71 @@ func (e EventTypeSpec) EffectiveApprovalKind() string {
 	return "async_event"
 }
 
+// CatalogItemSpec declares a purchasable item in a campaign's between-session
+// storefront (#48). Zero hardcoded item lists live in the bot; campaigns author
+// their own items in the pack.
+type CatalogItemSpec struct {
+	Name           string `json:"name"`
+	Category       string `json:"category,omitempty"`
+	Description    string `json:"description,omitempty"`
+	CurrencyKey    string `json:"currency_key,omitempty"`
+	Price          int64  `json:"price,omitempty"`
+	ClockKey       string `json:"clock_key,omitempty"`
+	ClockCost      int64  `json:"clock_cost,omitempty"`
+	StockLimit     int    `json:"stock_limit,omitempty"`
+	PerPlayerLimit int    `json:"per_player_limit,omitempty"`
+	VTTItemRef     string `json:"vtt_item_ref"`
+	Quantity       int    `json:"quantity,omitempty"`
+}
+
+// EffectiveQuantity returns the item stack size granted per purchase (default 1).
+func (i CatalogItemSpec) EffectiveQuantity() int {
+	if i.Quantity > 0 {
+		return i.Quantity
+	}
+	return 1
+}
+
+// RecipeInputSpec declares one required VTT inventory item for a crafting recipe.
+type RecipeInputSpec struct {
+	Name     string `json:"name"`
+	Quantity int64  `json:"quantity"`
+}
+
+// CatalogRecipeSpec declares a deterministic crafting exchange in a campaign
+// pack (#48).
+type CatalogRecipeSpec struct {
+	Name           string            `json:"name"`
+	Category       string            `json:"category,omitempty"`
+	Description    string            `json:"description,omitempty"`
+	Inputs         []RecipeInputSpec `json:"inputs,omitempty"`
+	CurrencyKey    string            `json:"currency_key,omitempty"`
+	CurrencyCost   int64             `json:"currency_cost,omitempty"`
+	ClockKey       string            `json:"clock_key,omitempty"`
+	ClockCost      int64             `json:"clock_cost,omitempty"`
+	FormulaKey     string            `json:"formula_key,omitempty"`
+	StatKey        string            `json:"stat_key,omitempty"`
+	StockLimit     int               `json:"stock_limit,omitempty"`
+	PerPlayerLimit int               `json:"per_player_limit,omitempty"`
+	OutputItemRef  string            `json:"output_item_ref"`
+	OutputQuantity int               `json:"output_quantity,omitempty"`
+}
+
+// EffectiveOutputQuantity returns the item stack size granted per craft (default 1).
+func (r CatalogRecipeSpec) EffectiveOutputQuantity() int {
+	if r.OutputQuantity > 0 {
+		return r.OutputQuantity
+	}
+	return 1
+}
+
+// CatalogSpec groups optional storefront items and crafting recipes for a
+// campaign pack.
+type CatalogSpec struct {
+	Items   map[string]CatalogItemSpec   `json:"items,omitempty"`
+	Recipes map[string]CatalogRecipeSpec `json:"recipes,omitempty"`
+}
+
 // Pack is the root declarative configuration stored in campaigns.config.
 type Pack struct {
 	Version          int                      `json:"version,omitempty"`
@@ -210,6 +289,7 @@ type Pack struct {
 	Formulas         map[string]string        `json:"formulas,omitempty"`
 	ApprovalPolicies map[string]ApprovalMode  `json:"approval_policies,omitempty"`
 	Events           map[string]EventTypeSpec `json:"events,omitempty"`
+	Catalog          *CatalogSpec             `json:"catalog,omitempty"`
 }
 
 // Default returns a valid empty v1 campaign pack.
@@ -333,6 +413,12 @@ func Validate(p *Pack) error {
 			return err
 		}
 		if err := validateEventType(p, k, p.Events[k]); err != nil {
+			return err
+		}
+	}
+
+	if p.Catalog != nil {
+		if err := validateCatalog(p, p.Catalog); err != nil {
 			return err
 		}
 	}
@@ -558,6 +644,145 @@ func validateEventOutcome(eventKey, field string, o *EventOutcomeSpec) error {
 	}
 	if len(o.GrantItemRef) > MaxKeyLen {
 		return fmt.Errorf("event %q: %s.grant_item_ref exceeds max length (%d > %d)", eventKey, field, len(o.GrantItemRef), MaxKeyLen)
+	}
+	return nil
+}
+
+func validateCatalog(p *Pack, c *CatalogSpec) error {
+	if len(c.Items) > MaxCatalogItems {
+		return fmt.Errorf("too many catalog items (%d > %d)", len(c.Items), MaxCatalogItems)
+	}
+	for _, k := range sortedKeys(c.Items) {
+		if err := validateKey("catalog item", k); err != nil {
+			return err
+		}
+		it := c.Items[k]
+		if strings.TrimSpace(it.Name) == "" {
+			return fmt.Errorf("catalog item %q: name must not be empty", k)
+		}
+		if n := utf8.RuneCountInString(it.Name); n > MaxPersonaNameLen {
+			return fmt.Errorf("catalog item %q: name exceeds max length (%d > %d)", k, n, MaxPersonaNameLen)
+		}
+		if n := utf8.RuneCountInString(it.Category); n > MaxCatalogCategoryLen {
+			return fmt.Errorf("catalog item %q: category exceeds max length (%d > %d)", k, n, MaxCatalogCategoryLen)
+		}
+		if n := utf8.RuneCountInString(it.Description); n > MaxEventDescriptionLen {
+			return fmt.Errorf("catalog item %q: description exceeds max length (%d > %d)", k, n, MaxEventDescriptionLen)
+		}
+		if it.Price < 0 {
+			return fmt.Errorf("catalog item %q: price must be >= 0 (got %d)", k, it.Price)
+		}
+		if it.Price > 0 && strings.TrimSpace(it.CurrencyKey) == "" {
+			return fmt.Errorf("catalog item %q: currency_key is required when price > 0", k)
+		}
+		if it.CurrencyKey != "" {
+			if err := validateKey("catalog item currency", it.CurrencyKey); err != nil {
+				return fmt.Errorf("catalog item %q: %w", k, err)
+			}
+		}
+		if it.ClockCost < 0 {
+			return fmt.Errorf("catalog item %q: clock_cost must be >= 0 (got %d)", k, it.ClockCost)
+		}
+		if it.ClockCost > 0 && strings.TrimSpace(it.ClockKey) == "" {
+			return fmt.Errorf("catalog item %q: clock_key is required when clock_cost > 0", k)
+		}
+		if it.ClockKey != "" {
+			if err := validateKey("catalog item clock", it.ClockKey); err != nil {
+				return fmt.Errorf("catalog item %q: %w", k, err)
+			}
+		}
+		if it.StockLimit < 0 || it.PerPlayerLimit < 0 {
+			return fmt.Errorf("catalog item %q: stock_limit and per_player_limit must be >= 0", k)
+		}
+		if it.Quantity < 0 {
+			return fmt.Errorf("catalog item %q: quantity must be >= 0 (got %d)", k, it.Quantity)
+		}
+		if strings.TrimSpace(it.VTTItemRef) == "" {
+			return fmt.Errorf("catalog item %q: vtt_item_ref must not be empty", k)
+		}
+		if len(it.VTTItemRef) > MaxKeyLen {
+			return fmt.Errorf("catalog item %q: vtt_item_ref exceeds max length (%d > %d)", k, len(it.VTTItemRef), MaxKeyLen)
+		}
+	}
+
+	if len(c.Recipes) > MaxCatalogRecipes {
+		return fmt.Errorf("too many catalog recipes (%d > %d)", len(c.Recipes), MaxCatalogRecipes)
+	}
+	for _, k := range sortedKeys(c.Recipes) {
+		if err := validateKey("catalog recipe", k); err != nil {
+			return err
+		}
+		r := c.Recipes[k]
+		if strings.TrimSpace(r.Name) == "" {
+			return fmt.Errorf("catalog recipe %q: name must not be empty", k)
+		}
+		if n := utf8.RuneCountInString(r.Name); n > MaxPersonaNameLen {
+			return fmt.Errorf("catalog recipe %q: name exceeds max length (%d > %d)", k, n, MaxPersonaNameLen)
+		}
+		if n := utf8.RuneCountInString(r.Category); n > MaxCatalogCategoryLen {
+			return fmt.Errorf("catalog recipe %q: category exceeds max length (%d > %d)", k, n, MaxCatalogCategoryLen)
+		}
+		if n := utf8.RuneCountInString(r.Description); n > MaxEventDescriptionLen {
+			return fmt.Errorf("catalog recipe %q: description exceeds max length (%d > %d)", k, n, MaxEventDescriptionLen)
+		}
+		if len(r.Inputs) > MaxRecipeInputs {
+			return fmt.Errorf("catalog recipe %q: too many inputs (%d > %d)", k, len(r.Inputs), MaxRecipeInputs)
+		}
+		for idx, in := range r.Inputs {
+			if strings.TrimSpace(in.Name) == "" {
+				return fmt.Errorf("catalog recipe %q: inputs[%d].name must not be empty", k, idx)
+			}
+			if in.Quantity <= 0 {
+				return fmt.Errorf("catalog recipe %q: inputs[%d].quantity must be > 0 (got %d)", k, idx, in.Quantity)
+			}
+		}
+		if r.CurrencyCost < 0 {
+			return fmt.Errorf("catalog recipe %q: currency_cost must be >= 0 (got %d)", k, r.CurrencyCost)
+		}
+		if r.CurrencyCost > 0 && strings.TrimSpace(r.CurrencyKey) == "" {
+			return fmt.Errorf("catalog recipe %q: currency_key is required when currency_cost > 0", k)
+		}
+		if r.CurrencyKey != "" {
+			if err := validateKey("catalog recipe currency", r.CurrencyKey); err != nil {
+				return fmt.Errorf("catalog recipe %q: %w", k, err)
+			}
+		}
+		if r.ClockCost < 0 {
+			return fmt.Errorf("catalog recipe %q: clock_cost must be >= 0 (got %d)", k, r.ClockCost)
+		}
+		if r.ClockCost > 0 && strings.TrimSpace(r.ClockKey) == "" {
+			return fmt.Errorf("catalog recipe %q: clock_key is required when clock_cost > 0", k)
+		}
+		if r.ClockKey != "" {
+			if err := validateKey("catalog recipe clock", r.ClockKey); err != nil {
+				return fmt.Errorf("catalog recipe %q: %w", k, err)
+			}
+		}
+		if r.FormulaKey != "" {
+			if err := validateKey("catalog recipe formula", r.FormulaKey); err != nil {
+				return fmt.Errorf("catalog recipe %q: %w", k, err)
+			}
+			if _, ok := p.Formulas[r.FormulaKey]; !ok {
+				return fmt.Errorf("catalog recipe %q: formula_key %q is not defined in formulas", k, r.FormulaKey)
+			}
+		}
+		if r.StatKey != "" {
+			if err := validateKey("catalog recipe stat", r.StatKey); err != nil {
+				return fmt.Errorf("catalog recipe %q: %w", k, err)
+			}
+		}
+		if r.StockLimit < 0 || r.PerPlayerLimit < 0 {
+			return fmt.Errorf("catalog recipe %q: stock_limit and per_player_limit must be >= 0", k)
+		}
+		if r.OutputQuantity < 0 {
+			return fmt.Errorf("catalog recipe %q: output_quantity must be >= 0 (got %d)", k, r.OutputQuantity)
+		}
+		if strings.TrimSpace(r.OutputItemRef) == "" {
+			return fmt.Errorf("catalog recipe %q: output_item_ref must not be empty", k)
+		}
+		if len(r.OutputItemRef) > MaxKeyLen {
+			return fmt.Errorf("catalog recipe %q: output_item_ref exceeds max length (%d > %d)", k, len(r.OutputItemRef), MaxKeyLen)
+		}
 	}
 	return nil
 }

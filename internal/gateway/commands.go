@@ -482,6 +482,46 @@ func allCommandSpecs() []commandSpec {
 			},
 		}},
 
+		{dm: false, def: discord.SlashCommandCreate{
+			Name:        "shop",
+			Description: "Browse the campaign catalog storefront and crafting exchange",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "browse",
+					Description: "Browse available storefront items or crafting recipes",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{
+							Name:        "tab",
+							Description: "Items or recipes (default: items)",
+							Choices: []discord.ApplicationCommandOptionChoiceString{
+								{Name: "Items", Value: "items"},
+								{Name: "Recipes", Value: "recipes"},
+							},
+						},
+						discord.ApplicationCommandOptionString{Name: "category", Description: "Optional category filter"},
+					},
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "buy",
+					Description: "Purchase an item from the campaign catalog",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{Name: "item", Description: "Catalog item key", Required: true},
+					},
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "craft",
+					Description: "Craft an item using a campaign recipe",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{Name: "recipe", Description: "Catalog recipe key", Required: true},
+					},
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "history",
+					Description: "Show your recent purchases and crafts",
+				},
+			},
+		}},
+
 		{dm: true, def: discord.SlashCommandCreate{
 			Name:        "feedback",
 			Description: "Send feedback to the bot team",

@@ -253,7 +253,8 @@
         "internal/proposals/**",
         "internal/vtt/**",
         "internal/trackers/**",
-        "internal/asyncevents/**"
+        "internal/asyncevents/**",
+        "internal/catalog/**"
       ],
       "domains": [],
       "anchors": [
