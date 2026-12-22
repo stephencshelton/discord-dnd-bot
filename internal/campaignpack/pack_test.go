@@ -119,6 +119,9 @@ func TestParseRejectsUnknownFieldsAndTrailingData(t *testing.T) {
 		{"unknown channel field", `{"channels": {"other_channel_id": "123"}}`},
 		{"trailing JSON object", `{"version": 1}{"version": 1}`},
 		{"malformed JSON", `{"version": 1`},
+		{"json null root", `null`},
+		{"json array root", `[]`},
+		{"json primitive root", `123`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -10,12 +10,32 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
 	"github.com/stephencshelton/discord-dnd-bot/internal/logging"
 )
 
-const errManageGuildRequired = "You need **Manage Server** permission to modify campaign configuration."
+const (
+	errManageGuildRequired = "You need **Manage Server** permission to modify campaign configuration."
+
+	// maxAttachmentRedirects caps HTTP redirect hops when fetching a Discord
+	// CDN attachment. Every hop is re-validated against Discord CDN hosts.
+	maxAttachmentRedirects = 3
+)
+
+var (
+	errAttachmentTooLarge = errors.New("attachment exceeds max size")
+	errAttachmentEmpty    = errors.New("attachment is empty")
+)
+
+type attachmentHTTPStatusError struct {
+	code int
+}
+
+func (e attachmentHTTPStatusError) Error() string {
+	return fmt.Sprintf("HTTP %d", e.code)
+}
 
 // handleCampaignConfig routes /campaign-config subcommands (show, import,
 // toggle-module, set-approval). Guild-only; mutating subcommands require
@@ -86,12 +106,12 @@ func (g *Gateway) campaignConfigImport(ctx context.Context, ic *ictx, guildID st
 	}
 	defer cancel()
 
-	client := &http.Client{Timeout: deferredImportTimeout}
+	client := newAttachmentHTTPClient(deferredImportTimeout)
 	raw, err := fetchAttachment(ctx, client, att.URL, campaignpack.MaxPackBytes)
 	if err != nil {
 		logging.FromContext(ctx, g.log).Warn("campaign-config import: download failed",
-			"campaign", c.ID, "filename", att.Filename, "err", err)
-		return ic.followup(fmt.Sprintf("Could not download `%s`: %v", att.Filename, err))
+			"campaign", c.ID, "filename", att.Filename, "err", sanitizeURLError(err))
+		return ic.followup(attachmentFetchUserMessage(att.Filename, err))
 	}
 
 	pack, err := campaignpack.Parse(raw)
@@ -193,8 +213,28 @@ func applySetApproval(currentJSON json.RawMessage, kind string, mode campaignpac
 	return pack.Marshal()
 }
 
+// newAttachmentHTTPClient builds a bounded HTTP client for Discord attachment
+// downloads. Every redirect hop is re-validated against Discord's CDN over
+// HTTPS so a 3xx response cannot pivot the gateway to an internal or non-CDN
+// host (SSRF).
+func newAttachmentHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= maxAttachmentRedirects {
+				return fmt.Errorf("too many redirects (%d)", len(via))
+			}
+			if err := validateDiscordAttachmentURL(req.URL.String()); err != nil {
+				return fmt.Errorf("redirect blocked: %w", err)
+			}
+			return nil
+		},
+	}
+}
+
 // validateDiscordAttachmentURL ensures an uploaded attachment URL points to
-// Discord's CDN over HTTPS before the gateway makes an outbound request.
+// Discord's CDN over HTTPS (default port or 443, no userinfo) before the
+// gateway makes an outbound request.
 func validateDiscordAttachmentURL(rawURL string) error {
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -203,11 +243,52 @@ func validateDiscordAttachmentURL(rawURL string) error {
 	if u.Scheme != "https" {
 		return fmt.Errorf("scheme %q must be https", u.Scheme)
 	}
+	if u.User != nil {
+		return errors.New("URL must not contain userinfo")
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return fmt.Errorf("port %q is not allowed", port)
+	}
 	host := strings.ToLower(u.Hostname())
 	if host != "cdn.discordapp.com" && host != "media.discordapp.net" {
 		return fmt.Errorf("host %q is not an allowed Discord CDN host", host)
 	}
 	return nil
+}
+
+// sanitizeURLError strips query parameters, fragments, and userinfo from any
+// wrapped *url.Error so signed Discord CDN tokens are never logged.
+func sanitizeURLError(err error) error {
+	var uerr *url.Error
+	if !errors.As(err, &uerr) {
+		return err
+	}
+	clean := uerr.URL
+	if parsed, perr := url.Parse(uerr.URL); perr == nil {
+		parsed.RawQuery = ""
+		parsed.Fragment = ""
+		parsed.User = nil
+		clean = parsed.String()
+	}
+	return fmt.Errorf("%s %s: %w", uerr.Op, clean, uerr.Err)
+}
+
+// attachmentFetchUserMessage maps an attachment download error to a short,
+// actionable Discord reply without leaking internal URLs or signed query
+// parameters.
+func attachmentFetchUserMessage(filename string, err error) string {
+	switch {
+	case errors.Is(err, errAttachmentTooLarge):
+		return fmt.Sprintf("File `%s` exceeds the maximum size (%d bytes).", filename, campaignpack.MaxPackBytes)
+	case errors.Is(err, errAttachmentEmpty):
+		return fmt.Sprintf("File `%s` is empty.", filename)
+	default:
+		var statusErr attachmentHTTPStatusError
+		if errors.As(err, &statusErr) {
+			return fmt.Sprintf("Could not download `%s` (HTTP %d). Please try again.", filename, statusErr.code)
+		}
+		return fmt.Sprintf("Could not download `%s`. Please verify the attachment and try again.", filename)
+	}
 }
 
 // fetchAttachment downloads rawURL with a hard byte ceiling (maxBytes) so a
@@ -224,17 +305,17 @@ func fetchAttachment(ctx context.Context, client *http.Client, rawURL string, ma
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+		return nil, attachmentHTTPStatusError{code: resp.StatusCode}
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxBytes)+1))
 	if err != nil {
 		return nil, fmt.Errorf("read attachment: %w", err)
 	}
 	if len(data) > maxBytes {
-		return nil, fmt.Errorf("file exceeds max size (%d bytes)", maxBytes)
+		return nil, fmt.Errorf("%w (%d bytes)", errAttachmentTooLarge, maxBytes)
 	}
 	if len(data) == 0 {
-		return nil, errors.New("attachment is empty")
+		return nil, errAttachmentEmpty
 	}
 	return data, nil
 }

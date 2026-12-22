@@ -130,6 +130,9 @@ func Parse(data []byte) (*Pack, error) {
 	if len(trimmed) == 0 {
 		return Default(), nil
 	}
+	if trimmed[0] != '{' {
+		return nil, errors.New("decode campaign pack: root value must be a JSON object")
+	}
 
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.DisallowUnknownFields()

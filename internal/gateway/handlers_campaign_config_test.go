@@ -3,10 +3,15 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/disgoorg/disgo/discord"
 
@@ -124,6 +129,7 @@ func TestFormatCampaignConfigSummary(t *testing.T) {
 func TestValidateDiscordAttachmentURL(t *testing.T) {
 	valid := []string{
 		"https://cdn.discordapp.com/attachments/1/2/pack.json",
+		"https://cdn.discordapp.com:443/attachments/1/2/pack.json",
 		"https://media.discordapp.net/attachments/1/2/pack.json",
 	}
 	for _, u := range valid {
@@ -134,6 +140,8 @@ func TestValidateDiscordAttachmentURL(t *testing.T) {
 
 	invalid := []string{
 		"http://cdn.discordapp.com/attachments/1/2/pack.json",
+		"https://user:pass@cdn.discordapp.com/attachments/1/2/pack.json",
+		"https://cdn.discordapp.com:8443/attachments/1/2/pack.json",
 		"https://example.com/pack.json",
 		"http://169.254.169.254/latest/meta-data/",
 		"file:///etc/passwd",
@@ -181,5 +189,64 @@ func TestFetchAttachmentBounds(t *testing.T) {
 	}
 	if _, err := fetchAttachment(ctx, client, srv.URL+"/forbidden", 64); err == nil {
 		t.Error("expected error for HTTP 403")
+	}
+}
+
+// TestFetchAttachmentBlocksDisallowedRedirect guards against SSRF via HTTP 3xx
+// redirects: newAttachmentHTTPClient must reject any redirect to a non-CDN or
+// non-HTTPS target before the target server is contacted.
+func TestFetchAttachmentBlocksDisallowedRedirect(t *testing.T) {
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		_, _ = w.Write([]byte(`{"version":1}`))
+	}))
+	defer target.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/secret", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	client := newAttachmentHTTPClient(5 * time.Second)
+	_, err := fetchAttachment(context.Background(), client, redirector.URL+"/pack.json", 64)
+	if err == nil {
+		t.Fatal("expected redirect to disallowed target to fail")
+	}
+	if targetHits.Load() != 0 {
+		t.Fatalf("disallowed redirect target was contacted %d time(s), want 0", targetHits.Load())
+	}
+}
+
+// TestSanitizeURLErrorAndUserMessage ensures signed Discord CDN query
+// parameters are stripped from logged *url.Error values and never echoed in
+// user-facing Discord replies.
+func TestSanitizeURLErrorAndUserMessage(t *testing.T) {
+	rawErr := fmt.Errorf("fetch attachment: %w", &url.Error{
+		Op:  "Get",
+		URL: "https://cdn.discordapp.com/attachments/1/2/pack.json?ex=abc&is=def&hm=secret-hmac",
+		Err: errors.New("connection reset"),
+	})
+
+	sanitized := sanitizeURLError(rawErr).Error()
+	if strings.Contains(sanitized, "secret-hmac") || strings.Contains(sanitized, "ex=abc") {
+		t.Errorf("sanitizeURLError leaked query params: %s", sanitized)
+	}
+	if !strings.Contains(sanitized, "https://cdn.discordapp.com/attachments/1/2/pack.json") {
+		t.Errorf("sanitizeURLError dropped base URL: %s", sanitized)
+	}
+
+	userMsg := attachmentFetchUserMessage("pack.json", rawErr)
+	if strings.Contains(userMsg, "secret-hmac") || strings.Contains(userMsg, "https://") {
+		t.Errorf("attachmentFetchUserMessage leaked URL/token: %s", userMsg)
+	}
+	if got := attachmentFetchUserMessage("pack.json", errAttachmentTooLarge); !strings.Contains(got, "maximum size") {
+		t.Errorf("expected size message, got: %s", got)
+	}
+	if got := attachmentFetchUserMessage("pack.json", errAttachmentEmpty); !strings.Contains(got, "empty") {
+		t.Errorf("expected empty message, got: %s", got)
+	}
+	if got := attachmentFetchUserMessage("pack.json", attachmentHTTPStatusError{code: 404}); !strings.Contains(got, "HTTP 404") {
+		t.Errorf("expected HTTP status message, got: %s", got)
 	}
 }
