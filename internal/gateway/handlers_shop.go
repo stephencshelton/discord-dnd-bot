@@ -372,7 +372,9 @@ func (g *Gateway) buildShopPageView(
 		for _, entry := range page.Entries {
 			fmt.Fprintf(&b, "**%s** (`%s`)", entry.Name, entry.Key)
 			if entry.Category != "" {
-				fmt.Fprintf(&b, " _[%s]_", entry.Category)
+				// Use '*' rather than '_' for italics so underscored category
+				// keys (e.g. magic_items) don't break Discord's Markdown parser.
+				fmt.Fprintf(&b, " *[%s]*", entry.Category)
 			}
 			costs := formatEntryCosts(entry)
 			if costs != "" {

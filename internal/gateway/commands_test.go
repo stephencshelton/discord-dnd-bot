@@ -123,3 +123,103 @@ func TestRegisterGuildCommands_GlobalClearFailureAborts(t *testing.T) {
 		t.Fatalf("no guild registration should occur after a global failure, got %v", r.calls)
 	}
 }
+
+// TestCommandOptionsNeverCombineChoicesAndAutocomplete guards the Discord API
+// invariant that no command option may declare both static Choices and
+// Autocomplete: true (Discord rejects command registration with HTTP 400).
+func TestCommandOptionsNeverCombineChoicesAndAutocomplete(t *testing.T) {
+	var check func(path string, opts []discord.ApplicationCommandOption)
+	check = func(path string, opts []discord.ApplicationCommandOption) {
+		for _, opt := range opts {
+			switch o := opt.(type) {
+			case discord.ApplicationCommandOptionSubCommand:
+				check(path+" "+o.Name, o.Options)
+			case discord.ApplicationCommandOptionSubCommandGroup:
+				subOpts := make([]discord.ApplicationCommandOption, len(o.Options))
+				for i, sc := range o.Options {
+					subOpts[i] = sc
+				}
+				check(path+" "+o.Name, subOpts)
+			case discord.ApplicationCommandOptionString:
+				if o.Autocomplete && len(o.Choices) > 0 {
+					t.Errorf("%s option %q sets both Autocomplete and %d static Choices", path, o.Name, len(o.Choices))
+				}
+			case discord.ApplicationCommandOptionInt:
+				if o.Autocomplete && len(o.Choices) > 0 {
+					t.Errorf("%s option %q sets both Autocomplete and %d static Choices", path, o.Name, len(o.Choices))
+				}
+			case discord.ApplicationCommandOptionFloat:
+				if o.Autocomplete && len(o.Choices) > 0 {
+					t.Errorf("%s option %q sets both Autocomplete and %d static Choices", path, o.Name, len(o.Choices))
+				}
+			}
+		}
+	}
+	for _, sp := range allCommandSpecs() {
+		check("/"+sp.def.Name, sp.def.Options)
+	}
+}
+
+// TestExpectedAutocompleteOptionsAreEnabled verifies every dynamic-key option
+// covered by autocomplete exposes Autocomplete: true without static Choices.
+func TestExpectedAutocompleteOptionsAreEnabled(t *testing.T) {
+	findStrOpt := func(cmd, sub, optName string) discord.ApplicationCommandOptionString {
+		t.Helper()
+		for _, sp := range allCommandSpecs() {
+			if sp.def.Name != cmd {
+				continue
+			}
+			opts := sp.def.Options
+			if sub != "" {
+				var foundSub bool
+				for _, o := range opts {
+					if sc, ok := o.(discord.ApplicationCommandOptionSubCommand); ok && sc.Name == sub {
+						opts = sc.Options
+						foundSub = true
+						break
+					}
+				}
+				if !foundSub {
+					t.Fatalf("/%s %s not found", cmd, sub)
+				}
+			}
+			for _, o := range opts {
+				if s, ok := o.(discord.ApplicationCommandOptionString); ok && s.Name == optName {
+					return s
+				}
+			}
+		}
+		t.Fatalf("string option %q not found on /%s %s", optName, cmd, sub)
+		return discord.ApplicationCommandOptionString{}
+	}
+
+	wantAutocomplete := []struct {
+		cmd, sub, opt string
+	}{
+		{"clock", "tick", "key"},
+		{"clock", "reset", "key"},
+		{"meter", "show", "character"},
+		{"meter", "adjust", "character"},
+		{"meter", "adjust", "key"},
+		{"shop", "buy", "item"},
+		{"shop", "craft", "recipe"},
+		{"shop", "browse", "category"},
+		{"event", "start", "type"},
+		{"event", "cancel", "event_id"},
+		{"drop", "send", "persona"},
+		{"session", "requeue", "session_id"},
+		{"campaign-config", "toggle-module", "module"},
+		{"campaign-config", "set-approval", "kind"},
+		{"review-session", "", "kind"},
+		{"review-session", "", "session_id"},
+	}
+	for _, tc := range wantAutocomplete {
+		opt := findStrOpt(tc.cmd, tc.sub, tc.opt)
+		if !opt.Autocomplete {
+			t.Errorf("/%s %s %s: Autocomplete = false, want true", tc.cmd, tc.sub, tc.opt)
+		}
+		if len(opt.Choices) > 0 {
+			t.Errorf("/%s %s %s: Choices should be empty when Autocomplete is true", tc.cmd, tc.sub, tc.opt)
+		}
+	}
+}

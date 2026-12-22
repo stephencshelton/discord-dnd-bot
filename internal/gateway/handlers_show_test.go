@@ -284,3 +284,50 @@ func TestWorldKindColorsAreDistinct(t *testing.T) {
 		seen[c] = k
 	}
 }
+
+// TestShowEmbedFootersNeverEmitTimestampMarkup guards against Discord's plain-text
+// footer rendering: <t:UNIX:...> inside EmbedFooter.Text displays literally
+// instead of formatting as a localized date.
+func TestShowEmbedFootersNeverEmitTimestampMarkup(t *testing.T) {
+	created := time.Date(2026, 1, 15, 18, 30, 0, 0, time.UTC)
+	updated := time.Date(2026, 2, 20, 21, 0, 0, 0, time.UTC)
+
+	entityEmbed, _ := worldEntityEmbed(db.WorldEntity{
+		Kind:        db.KindNPC,
+		Name:        "Sera",
+		Description: "Archivist of the silver vault.",
+		CreatedAt:   created,
+		UpdatedAt:   updated,
+	})
+	if entityEmbed.Footer == nil || entityEmbed.Footer.Text == "" {
+		t.Fatal("worldEntityEmbed should set plain-text footer when CreatedAt is non-zero")
+	}
+	if strings.Contains(entityEmbed.Footer.Text, "<t:") {
+		t.Errorf("worldEntityEmbed Footer.Text must not contain <t: markup, got %q", entityEmbed.Footer.Text)
+	}
+	if !strings.Contains(entityEmbed.Footer.Text, "2026-01-15") {
+		t.Errorf("worldEntityEmbed Footer.Text = %q, want creation date 2026-01-15", entityEmbed.Footer.Text)
+	}
+	if entityEmbed.Timestamp == nil || !entityEmbed.Timestamp.Equal(updated) {
+		t.Errorf("worldEntityEmbed Timestamp = %v, want %v", entityEmbed.Timestamp, updated)
+	}
+
+	charEmbed, _ := characterEmbed(db.PlayerCharacter{
+		Name:      "Throck",
+		Notes:     "Swung the greataxe.",
+		CreatedAt: created,
+		UpdatedAt: updated,
+	})
+	if charEmbed.Footer == nil || charEmbed.Footer.Text == "" {
+		t.Fatal("characterEmbed should set plain-text footer when CreatedAt is non-zero")
+	}
+	if strings.Contains(charEmbed.Footer.Text, "<t:") {
+		t.Errorf("characterEmbed Footer.Text must not contain <t: markup, got %q", charEmbed.Footer.Text)
+	}
+	if !strings.Contains(charEmbed.Footer.Text, "2026-01-15") {
+		t.Errorf("characterEmbed Footer.Text = %q, want creation date 2026-01-15", charEmbed.Footer.Text)
+	}
+	if charEmbed.Timestamp == nil || !charEmbed.Timestamp.Equal(updated) {
+		t.Errorf("characterEmbed Timestamp = %v, want %v", charEmbed.Timestamp, updated)
+	}
+}

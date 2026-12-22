@@ -4,9 +4,12 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/discord"
 
+	"github.com/stephencshelton/discord-dnd-bot/internal/db"
 	"github.com/stephencshelton/discord-dnd-bot/internal/discordfmt"
 )
 
@@ -130,5 +133,55 @@ func TestPlural(t *testing.T) {
 	}
 	if got := plural(0, "y", "ies"); got != "ies" {
 		t.Errorf("plural(0) = %q, want %q", got, "ies")
+	}
+}
+
+// TestSearchResultsEmbedTimestampsInValueNotFieldName guards against Discord
+// rendering <t:UNIX:...> literally in EmbedField.Name while preserving
+// localized timestamps at the top of EmbedField.Value.
+func TestSearchResultsEmbedTimestampsInValueNotFieldName(t *testing.T) {
+	started := time.Date(2026, 3, 14, 19, 0, 0, 0, time.UTC)
+	embed := searchResultsEmbed([]db.SessionSearchResult{
+		{StartedAt: started, Snippet: "The party entered the sunken vault."},
+	})
+	if len(embed.Fields) != 1 {
+		t.Fatalf("got %d fields, want 1", len(embed.Fields))
+	}
+	f := embed.Fields[0]
+	if strings.Contains(f.Name, "<t:") {
+		t.Errorf("Field.Name must not contain <t: markup, got %q", f.Name)
+	}
+	if f.Name != "Session · 2026-03-14" {
+		t.Errorf("Field.Name = %q, want %q", f.Name, "Session · 2026-03-14")
+	}
+	wantPrefix := fmt.Sprintf("<t:%d:d> (<t:%d:R>)\n", started.Unix(), started.Unix())
+	if !strings.HasPrefix(f.Value, wantPrefix) {
+		t.Errorf("Field.Value = %q, want prefix %q", f.Value, wantPrefix)
+	}
+	if !strings.Contains(f.Value, "sunken vault") {
+		t.Errorf("Field.Value missing snippet: %q", f.Value)
+	}
+}
+
+// TestBoundChunksStaysWithinLimitAndIsGeneric verifies that boundChunks caps
+// the message count, reserves exact rune budget for the trim notice (even with
+// multibyte UTF-8), and uses a generic notice not tied to /world's kind option.
+func TestBoundChunksStaysWithinLimitAndIsGeneric(t *testing.T) {
+	full := strings.Repeat("é", discordfmt.ChunkLimit)
+	in := []string{full, full, full, full, full, full}
+	got := boundChunks(in)
+
+	if len(got) != maxFollowupMessages {
+		t.Fatalf("len(got) = %d, want %d", len(got), maxFollowupMessages)
+	}
+	last := got[len(got)-1]
+	if n := utf8.RuneCountInString(last); n > discordfmt.ChunkLimit {
+		t.Errorf("last chunk = %d runes, exceeds ChunkLimit %d", n, discordfmt.ChunkLimit)
+	}
+	if !strings.HasSuffix(last, chunkTrimNotice) {
+		t.Errorf("last chunk missing trim notice suffix: %q", last[max(0, len(last)-80):])
+	}
+	if strings.Contains(last, "`kind`") {
+		t.Errorf("trim notice must be generic and not hardcode `kind`: %q", last)
 	}
 }

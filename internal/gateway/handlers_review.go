@@ -131,11 +131,7 @@ func (g *Gateway) handleReviewSession(ctx context.Context, ic *ictx) error {
 	// Show the first proposal, ephemerally, with action buttons. Remaining count
 	// drives the "N more" hint so the DM knows how far they are.
 	embed, components := reviewViewWithRegistry(g.proposalRegistry(), pending[0], 0, len(pending), kind)
-	return ic.e.CreateMessage(discord.MessageCreate{
-		Embeds:     []discord.Embed{embed},
-		Components: components,
-		Flags:      discord.MessageFlagEphemeral,
-	})
+	return ic.replyEmbedComponents(embed, components, true)
 }
 
 // defaultFormatRegistry is a store-less registry used solely to format review

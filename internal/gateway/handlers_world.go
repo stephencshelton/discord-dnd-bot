@@ -84,7 +84,7 @@ func (g *Gateway) handleCampaign(ctx context.Context, ic *ictx) error {
 			}
 			line := fmt.Sprintf("%s **%s**", marker, c.Name)
 			if c.System != "" {
-				line += " _(" + c.System + ")_"
+				line += " *(" + c.System + ")*"
 			}
 			if c.Archived {
 				line += " — archived"
@@ -210,7 +210,7 @@ func (g *Gateway) handleCharacter(ctx context.Context, ic *ictx) error {
 		// character so /character add doubles as an edit. The modal's submit
 		// (handleCharacterAddModalSubmit) persists the result.
 		existing, _ := g.userCharacter(ctx, camp.ID, userID)
-		return ic.e.Modal(characterAddModal(existing))
+		return ic.modal(characterAddModal(existing))
 
 	case "edit":
 		// Explicit edit: open the pre-filled form for the user's character. If
@@ -219,7 +219,7 @@ func (g *Gateway) handleCharacter(ctx context.Context, ic *ictx) error {
 		if cerr != nil || existing == nil {
 			return ic.reply("You don't have a character in this campaign yet — add one with `/character add`.", true)
 		}
-		return ic.e.Modal(characterAddModal(existing))
+		return ic.modal(characterAddModal(existing))
 
 	case "list":
 		pcs, err := g.store.ListPCs(ctx, camp.ID)
@@ -278,7 +278,7 @@ func (g *Gateway) handleWorld(ctx context.Context, ic *ictx) error {
 		if !db.ValidWorldKind(kind) {
 			return ic.reply("Pick a valid kind (NPC, Location, Faction, Quest, or Story hook).", true)
 		}
-		return ic.e.Modal(worldAddModal(kind))
+		return ic.modal(worldAddModal(kind))
 
 	case "edit":
 		// Open a PRE-FILLED form for an existing entry; submit REPLACES its
@@ -295,7 +295,7 @@ func (g *Gateway) handleWorld(ctx context.Context, ic *ictx) error {
 		if gerr != nil {
 			return gerr
 		}
-		return ic.e.Modal(worldEntityModal(kind, entity, true))
+		return ic.modal(worldEntityModal(kind, entity, true))
 
 	case "list":
 		kind := db.WorldEntityKind(ic.optString("kind"))
@@ -309,12 +309,12 @@ func (g *Gateway) handleWorld(ctx context.Context, ic *ictx) error {
 		var b strings.Builder
 		fmt.Fprintf(&b, "**World of %s** — %d entr%s:\n", camp.Name, len(entries), plural(len(entries), "y", "ies"))
 		for _, e := range entries {
-			line := fmt.Sprintf("• _[%s]_ **%s**", e.Kind, e.Name)
+			line := fmt.Sprintf("• *[%s]* **%s**", e.Kind, e.Name)
 			if e.Description != "" {
 				line += " — " + e.Description
 			}
 			if summary := worldMetaSummary(e); summary != "" {
-				line += " _(" + summary + ")_"
+				line += " *(" + summary + ")*"
 			}
 			// A listing is an INDEX, so each entry gets a bounded one-liner. Entity
 			// descriptions grow every time a /review-session proposal is approved

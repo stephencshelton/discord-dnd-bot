@@ -4,15 +4,26 @@ import (
 	"context"
 	"fmt"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/snowflake/v2"
+	"github.com/google/uuid"
 
+	"github.com/stephencshelton/discord-dnd-bot/internal/asyncevents"
+	"github.com/stephencshelton/discord-dnd-bot/internal/broadcast"
+	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
+	"github.com/stephencshelton/discord-dnd-bot/internal/catalog"
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
+	"github.com/stephencshelton/discord-dnd-bot/internal/discordfmt"
+	"github.com/stephencshelton/discord-dnd-bot/internal/drops"
+	"github.com/stephencshelton/discord-dnd-bot/internal/fronts"
 	"github.com/stephencshelton/discord-dnd-bot/internal/metrics"
+	"github.com/stephencshelton/discord-dnd-bot/internal/proposals"
+	"github.com/stephencshelton/discord-dnd-bot/internal/trackers"
 )
 
 // handleRemind manages the per-campaign weekly reminder.
@@ -208,8 +219,69 @@ func (g *Gateway) guildName(guildID string) string {
 	return guildID
 }
 
-// onAutocomplete provides suggestions for campaign/character/help/dm-server
-// name options. disgo invokes this for every autocomplete interaction.
+const (
+	// Discord autocomplete protocol hard caps (fixed by Discord's API, not
+	// operational tuning knobs): at most 25 choices, each name and string value
+	// <= 100 runes, and the interaction must respond within 3 seconds.
+	maxAutocompleteChoices    = 25
+	maxAutocompleteNameRunes  = 100
+	maxAutocompleteValueRunes = 100
+	autocompleteTimeout       = 3 * time.Second
+
+	// autocompleteSessionStatusLimit bounds per-status session fetches when
+	// merging recent sessions for /session requeue autocomplete.
+	autocompleteSessionStatusLimit = 10
+)
+
+// autocompleteCandidate is a pre-filter suggestion pair before Discord's
+// 25-choice and 100-rune limits are enforced.
+type autocompleteCandidate struct {
+	Name  string
+	Value string
+}
+
+// filterAutocompleteChoices filters candidates against partial (case-insensitive,
+// matching Name or Value), placing prefix matches ahead of substring matches,
+// truncating names and values to Discord's 100-rune hard cap, and capping the
+// result at 25 choices.
+func filterAutocompleteChoices(candidates []autocompleteCandidate, partial string) []discord.AutocompleteChoice {
+	query := strings.ToLower(strings.TrimSpace(partial))
+	var prefixMatches, subMatches []autocompleteCandidate
+	for _, c := range candidates {
+		name := strings.TrimSpace(c.Name)
+		val := strings.TrimSpace(c.Value)
+		if name == "" || val == "" {
+			continue
+		}
+		if query == "" {
+			prefixMatches = append(prefixMatches, autocompleteCandidate{Name: name, Value: val})
+			continue
+		}
+		ln := strings.ToLower(name)
+		lv := strings.ToLower(val)
+		if strings.HasPrefix(ln, query) || strings.HasPrefix(lv, query) {
+			prefixMatches = append(prefixMatches, autocompleteCandidate{Name: name, Value: val})
+		} else if strings.Contains(ln, query) || strings.Contains(lv, query) {
+			subMatches = append(subMatches, autocompleteCandidate{Name: name, Value: val})
+		}
+	}
+
+	ordered := append(prefixMatches, subMatches...)
+	limit := min(len(ordered), maxAutocompleteChoices)
+	choices := make([]discord.AutocompleteChoice, 0, limit)
+	for _, c := range ordered[:limit] {
+		name := strings.TrimSpace(discordfmt.Truncate(c.Name, maxAutocompleteNameRunes))
+		val := strings.TrimSpace(truncateRunesUTF8(c.Value, maxAutocompleteValueRunes))
+		if name == "" || val == "" {
+			continue
+		}
+		choices = append(choices, discord.AutocompleteChoiceString{Name: name, Value: val})
+	}
+	return choices
+}
+
+// onAutocomplete provides suggestions for slash-command options that declare
+// Autocomplete: true. disgo invokes this for every autocomplete interaction.
 //
 // Runs on its own goroutine so it never blocks disgo's synchronous, mutex-held
 // event dispatch (which would stall other gateway events, including voice).
@@ -225,69 +297,66 @@ func (g *Gateway) handleAutocomplete(e *events.AutocompleteInteractionCreate) {
 				"panic", fmt.Sprintf("%v", r), "stack", string(debug.Stack()))
 		}
 	}()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), autocompleteTimeout)
 	defer cancel()
 	data := e.Data
+	focused := data.Focused()
+	partial := focused.String()
 
 	guildID := ""
 	if gid := e.GuildID(); gid != nil {
 		guildID = gid.String()
 	}
 	userID := e.User().ID.String()
-
-	var choices []discord.AutocompleteChoice
-	add := func(name, value string) bool {
-		choices = append(choices, discord.AutocompleteChoiceString{Name: name, Value: value})
-		return len(choices) < 25
+	canManage := false
+	if m := e.Member(); m != nil {
+		canManage = m.Permissions.Has(discord.PermissionManageGuild) ||
+			m.Permissions.Has(discord.PermissionAdministrator)
 	}
+
+	var candidates []autocompleteCandidate
 
 	switch data.CommandName {
 	case "campaign":
 		gid, _ := g.resolveGuild(ctx, guildID, userID) // "" -> no suggestions
 		camps, _ := g.store.ListCampaigns(ctx, gid, true)
-		partial := strings.ToLower(data.String("name"))
 		for _, c := range camps {
-			if partial != "" && !strings.Contains(strings.ToLower(c.Name), partial) {
-				continue
-			}
-			if !add(c.Name, c.Name) {
-				break
-			}
+			candidates = append(candidates, autocompleteCandidate{Name: c.Name, Value: c.Name})
 		}
+
 	case "character":
 		// Character names, for /character delete and /character show.
 		gid, _ := g.resolveGuild(ctx, guildID, userID)
 		if camp, err := g.store.GetActiveCampaign(ctx, gid); err == nil {
 			pcs, _ := g.store.ListPCs(ctx, camp.ID)
-			partial := strings.ToLower(data.String("name"))
 			for _, pc := range pcs {
-				if partial != "" && !strings.Contains(strings.ToLower(pc.Name), partial) {
-					continue
-				}
-				if !add(pc.Name, pc.Name) {
-					break
-				}
+				candidates = append(candidates, autocompleteCandidate{Name: pc.Name, Value: pc.Name})
 			}
 		}
+
 	case "help":
-		partial := strings.ToLower(data.String("command"))
 		for _, name := range helpCommandNames() {
-			if partial == "" || strings.Contains(name, partial) {
-				if !add(name, name) {
-					break
-				}
-			}
+			candidates = append(candidates, autocompleteCandidate{Name: name, Value: name})
 		}
+
 	case "dm-server":
 		// Suggest servers the invoking user shares with the bot. The choice
 		// value is the guild ID; the label is the guild's name.
 		for _, gid := range g.sharedGuildIDs(userID) {
-			if !add(g.guildName(gid), gid) {
-				break
-			}
+			candidates = append(candidates, autocompleteCandidate{Name: g.guildName(gid), Value: gid})
 		}
+
 	case "review-session":
-		g.reviewSessionAutocomplete(ctx, guildID, userID, add)
+		switch focused.Name {
+		case "kind":
+			candidates = proposalKindAutocompleteCandidates(g.proposalRegistry())
+		default:
+			g.reviewSessionAutocomplete(ctx, guildID, userID, func(name, value string) bool {
+				candidates = append(candidates, autocompleteCandidate{Name: name, Value: value})
+				return true
+			})
+		}
+
 	case "world":
 		// Suggest existing entry names (used by /world edit, /world delete and
 		// /world show). kind is REQUIRED by edit/delete but OPTIONAL for show, and an
@@ -305,23 +374,361 @@ func (g *Gateway) handleAutocomplete(e *events.AutocompleteInteractionCreate) {
 				entries, _ = g.store.ListAllWorldEntities(ctx, camp.ID)
 				labelKind = true
 			}
-			partial := strings.ToLower(data.String("name"))
 			for _, ent := range entries {
-				if partial != "" && !strings.Contains(strings.ToLower(ent.Name), partial) {
-					continue
-				}
 				label := ent.Name
 				if labelKind {
 					label = fmt.Sprintf("%s — %s", ent.Name, entityKindLabel(ent.Kind))
 				}
 				// The VALUE stays the bare name: it's what the handlers look up.
-				if !add(label, ent.Name) {
-					break
+				candidates = append(candidates, autocompleteCandidate{Name: label, Value: ent.Name})
+			}
+		}
+
+	case "clock":
+		if camp := g.autocompleteActiveCampaign(ctx, guildID, userID); camp != nil {
+			if clocks, err := g.store.ListClocks(ctx, camp.ID, canManage); err == nil {
+				candidates = clockAutocompleteCandidates(clocks)
+			}
+		}
+
+	case "meter":
+		if camp := g.autocompleteActiveCampaign(ctx, guildID, userID); camp != nil {
+			switch focused.Name {
+			case "character":
+				if pcs, err := g.store.ListPCs(ctx, camp.ID); err == nil {
+					for _, pc := range pcs {
+						candidates = append(candidates, autocompleteCandidate{Name: pc.Name, Value: pc.Name})
+					}
+				}
+			case "key":
+				var charID *uuid.UUID
+				if charName := strings.TrimSpace(data.String("character")); charName != "" {
+					if pc, err := g.store.GetPCByName(ctx, camp.ID, charName); err == nil && pc != nil {
+						id := pc.ID
+						charID = &id
+					}
+				}
+				if items, err := g.store.ListCharacterTrackers(ctx, camp.ID, charID); err == nil {
+					candidates = meterKeyAutocompleteCandidates(items)
 				}
 			}
 		}
+
+	case "shop":
+		if pack := g.autocompleteActivePack(ctx, guildID, userID); pack != nil {
+			candidates = shopAutocompleteCandidates(pack, focused.Name, data.String("tab"))
+		}
+
+	case "event":
+		if camp := g.autocompleteActiveCampaign(ctx, guildID, userID); camp != nil {
+			switch focused.Name {
+			case "type":
+				if pack, err := campaignpack.Parse(camp.Config); err == nil {
+					candidates = eventTypeAutocompleteCandidates(pack)
+				}
+			case "event_id":
+				if evs, err := g.store.ListAsyncEvents(ctx, camp.ID, userID, maxAutocompleteChoices); err == nil {
+					candidates = activeEventAutocompleteCandidates(evs)
+				}
+			}
+		}
+
+	case "drop":
+		if focused.Name == "persona" {
+			if pack := g.autocompleteActivePack(ctx, guildID, userID); pack != nil {
+				candidates = personaAutocompleteCandidates(pack)
+			}
+		}
+
+	case "session":
+		if focused.Name == "session_id" {
+			if camp := g.autocompleteActiveCampaign(ctx, guildID, userID); camp != nil {
+				var recent []db.Session
+				for _, status := range []string{"failed", "processing", "complete"} {
+					if ss, err := g.store.ListSessionsByStatusForCampaign(ctx, camp.ID, status, autocompleteSessionStatusLimit); err == nil {
+						recent = append(recent, ss...)
+					}
+				}
+				candidates = sessionAutocompleteCandidates(recent)
+			}
+		}
+
+	case "campaign-config":
+		if pack := g.autocompleteActivePack(ctx, guildID, userID); pack != nil {
+			switch focused.Name {
+			case "module":
+				candidates = moduleAutocompleteCandidates(pack)
+			case "kind":
+				candidates = approvalKindAutocompleteCandidates(pack, g.proposalRegistry())
+			}
+		}
 	}
+
+	choices := filterAutocompleteChoices(candidates, partial)
 	if err := e.AutocompleteResult(choices); err != nil {
 		g.log.Debug("autocomplete result failed", "err", err, "command", data.CommandName)
 	}
+}
+
+func (g *Gateway) autocompleteActiveCampaign(ctx context.Context, guildID, userID string) *db.Campaign {
+	gid, ok := g.resolveGuild(ctx, guildID, userID)
+	if !ok {
+		return nil
+	}
+	camp, err := g.store.GetActiveCampaign(ctx, gid)
+	if err != nil {
+		return nil
+	}
+	return camp
+}
+
+func (g *Gateway) autocompleteActivePack(ctx context.Context, guildID, userID string) *campaignpack.Pack {
+	camp := g.autocompleteActiveCampaign(ctx, guildID, userID)
+	if camp == nil {
+		return nil
+	}
+	pack, err := campaignpack.Parse(camp.Config)
+	if err != nil {
+		return nil
+	}
+	return pack
+}
+
+func clockAutocompleteCandidates(clocks []trackers.Clock) []autocompleteCandidate {
+	out := make([]autocompleteCandidate, 0, len(clocks))
+	for _, c := range clocks {
+		name := c.Key
+		if c.Label != "" && c.Label != c.Key {
+			name = fmt.Sprintf("%s (%s)", c.Label, c.Key)
+		}
+		out = append(out, autocompleteCandidate{Name: name, Value: c.Key})
+	}
+	return out
+}
+
+func meterKeyAutocompleteCandidates(items []trackers.CharacterTracker) []autocompleteCandidate {
+	byKey := make(map[string]string, len(items))
+	for _, it := range items {
+		if _, seen := byKey[it.Key]; !seen {
+			byKey[it.Key] = it.Label
+		}
+	}
+	keys := sortedMapKeys(byKey)
+	out := make([]autocompleteCandidate, 0, len(keys))
+	for _, k := range keys {
+		label := byKey[k]
+		name := k
+		if label != "" && label != k {
+			name = fmt.Sprintf("%s (%s)", label, k)
+		}
+		out = append(out, autocompleteCandidate{Name: name, Value: k})
+	}
+	return out
+}
+
+func shopAutocompleteCandidates(pack *campaignpack.Pack, focusedName, tab string) []autocompleteCandidate {
+	if pack == nil || pack.Catalog == nil {
+		return nil
+	}
+	switch focusedName {
+	case "item":
+		keys := sortedMapKeys(pack.Catalog.Items)
+		out := make([]autocompleteCandidate, 0, len(keys))
+		for _, k := range keys {
+			spec := pack.Catalog.Items[k]
+			name := k
+			if spec.Name != "" && spec.Name != k {
+				name = fmt.Sprintf("%s (%s)", spec.Name, k)
+			}
+			out = append(out, autocompleteCandidate{Name: name, Value: k})
+		}
+		return out
+	case "recipe":
+		keys := sortedMapKeys(pack.Catalog.Recipes)
+		out := make([]autocompleteCandidate, 0, len(keys))
+		for _, k := range keys {
+			spec := pack.Catalog.Recipes[k]
+			name := k
+			if spec.Name != "" && spec.Name != k {
+				name = fmt.Sprintf("%s (%s)", spec.Name, k)
+			}
+			out = append(out, autocompleteCandidate{Name: name, Value: k})
+		}
+		return out
+	case "category":
+		cats := make(map[string]struct{})
+		t := strings.ToLower(strings.TrimSpace(tab))
+		if t == "" || t == "items" {
+			for _, spec := range pack.Catalog.Items {
+				if cat := strings.TrimSpace(spec.Category); cat != "" {
+					cats[cat] = struct{}{}
+				}
+			}
+		}
+		if t == "" || t == "recipes" {
+			for _, spec := range pack.Catalog.Recipes {
+				if cat := strings.TrimSpace(spec.Category); cat != "" {
+					cats[cat] = struct{}{}
+				}
+			}
+		}
+		keys := sortedMapKeys(cats)
+		out := make([]autocompleteCandidate, 0, len(keys))
+		for _, c := range keys {
+			out = append(out, autocompleteCandidate{Name: c, Value: c})
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func eventTypeAutocompleteCandidates(pack *campaignpack.Pack) []autocompleteCandidate {
+	if pack == nil || len(pack.Events) == 0 {
+		return nil
+	}
+	keys := sortedMapKeys(pack.Events)
+	out := make([]autocompleteCandidate, 0, len(keys))
+	for _, k := range keys {
+		spec := pack.Events[k]
+		name := k
+		if spec.Label != "" && spec.Label != k {
+			name = fmt.Sprintf("%s (%s)", spec.Label, k)
+		}
+		out = append(out, autocompleteCandidate{Name: name, Value: k})
+	}
+	return out
+}
+
+func activeEventAutocompleteCandidates(events []db.AsyncEvent) []autocompleteCandidate {
+	out := make([]autocompleteCandidate, 0, len(events))
+	for _, ev := range events {
+		if asyncevents.Status(ev.Status).IsTerminal() {
+			continue
+		}
+		label := fmt.Sprintf("%s — %s (%s)", ev.EventTypeKey, shortID(ev.ID), ev.Status)
+		out = append(out, autocompleteCandidate{Name: label, Value: ev.ID.String()})
+	}
+	return out
+}
+
+func personaAutocompleteCandidates(pack *campaignpack.Pack) []autocompleteCandidate {
+	if pack == nil || len(pack.Personas) == 0 {
+		return nil
+	}
+	keys := sortedMapKeys(pack.Personas)
+	out := make([]autocompleteCandidate, 0, len(keys))
+	for _, k := range keys {
+		p := pack.Personas[k]
+		name := k
+		if p.Name != "" && p.Name != k {
+			name = fmt.Sprintf("%s (%s)", p.Name, k)
+		}
+		out = append(out, autocompleteCandidate{Name: name, Value: k})
+	}
+	return out
+}
+
+func sessionAutocompleteCandidates(sessions []db.Session) []autocompleteCandidate {
+	sorted := slices.Clone(sessions)
+	slices.SortFunc(sorted, func(a, b db.Session) int {
+		if a.StartedAt.After(b.StartedAt) {
+			return -1
+		}
+		if a.StartedAt.Before(b.StartedAt) {
+			return 1
+		}
+		return strings.Compare(a.ID.String(), b.ID.String())
+	})
+	seen := make(map[uuid.UUID]struct{}, len(sorted))
+	out := make([]autocompleteCandidate, 0, len(sorted))
+	for _, s := range sorted {
+		if _, dup := seen[s.ID]; dup {
+			continue
+		}
+		seen[s.ID] = struct{}{}
+		label := fmt.Sprintf("%s — %s (%s)", s.StartedAt.UTC().Format("2006-01-02 15:04"), shortID(s.ID), s.Status)
+		out = append(out, autocompleteCandidate{Name: label, Value: s.ID.String()})
+	}
+	return out
+}
+
+func moduleAutocompleteCandidates(pack *campaignpack.Pack) []autocompleteCandidate {
+	keys := map[string]struct{}{
+		"catalog":              {},
+		drops.ModuleDropsOptIn: {},
+		"events":               {},
+		"fronts":               {},
+	}
+	if pack != nil {
+		for k := range pack.Modules {
+			keys[k] = struct{}{}
+		}
+	}
+	sorted := sortedMapKeys(keys)
+	out := make([]autocompleteCandidate, 0, len(sorted))
+	for _, k := range sorted {
+		state := "off"
+		if pack != nil && pack.ModuleEnabled(k) {
+			state = "on"
+		}
+		out = append(out, autocompleteCandidate{
+			Name:  fmt.Sprintf("%s (%s)", k, state),
+			Value: k,
+		})
+	}
+	return out
+}
+
+func approvalKindAutocompleteCandidates(pack *campaignpack.Pack, reg *proposals.Registry) []autocompleteCandidate {
+	keys := map[string]struct{}{
+		proposals.KindWorldState:        {},
+		proposals.KindLedger:            {},
+		catalog.ApprovalKindCatalog:     {},
+		"async_event":                   {},
+		fronts.ApprovalKindWorldTick:    {},
+		broadcast.ApprovalKindBroadcast: {},
+	}
+	if reg != nil {
+		for _, spec := range reg.List() {
+			if spec.Kind != "" {
+				keys[spec.Kind] = struct{}{}
+			}
+		}
+	}
+	if pack != nil {
+		for k := range pack.ApprovalPolicies {
+			keys[k] = struct{}{}
+		}
+		for _, ev := range pack.Events {
+			keys[ev.EffectiveApprovalKind()] = struct{}{}
+		}
+	}
+	sorted := sortedMapKeys(keys)
+	out := make([]autocompleteCandidate, 0, len(sorted))
+	for _, k := range sorted {
+		name := k
+		if pack != nil {
+			if mode, ok := pack.ApprovalPolicies[k]; ok {
+				name = fmt.Sprintf("%s (%s)", k, mode)
+			}
+		}
+		out = append(out, autocompleteCandidate{Name: name, Value: k})
+	}
+	return out
+}
+
+func proposalKindAutocompleteCandidates(reg *proposals.Registry) []autocompleteCandidate {
+	if reg == nil {
+		return nil
+	}
+	specs := reg.List()
+	out := make([]autocompleteCandidate, 0, len(specs))
+	for _, s := range specs {
+		if s.Kind == "" {
+			continue
+		}
+		out = append(out, autocompleteCandidate{Name: s.Kind, Value: s.Kind})
+	}
+	return out
 }

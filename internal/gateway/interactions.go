@@ -6,6 +6,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
@@ -246,6 +247,11 @@ func (ic *ictx) sendFollowups(chunks []string, ephemeral bool) error {
 	return nil
 }
 
+// chunkTrimNotice is appended to the final chunk when boundChunks caps a reply
+// at maxFollowupMessages. Generic across every command that uses replyLong /
+// followupLong (not tied to /world's `kind` option).
+const chunkTrimNotice = "\n\n*…output truncated — narrow your query or filter to see more.*"
+
 // boundChunks caps how many messages one reply may occupy and marks the last one
 // so a truncated listing is obviously incomplete rather than silently short.
 func boundChunks(chunks []string) []string {
@@ -254,9 +260,14 @@ func boundChunks(chunks []string) []string {
 	}
 	chunks = chunks[:maxFollowupMessages]
 	last := len(chunks) - 1
-	chunks[last] = discordfmt.Truncate(chunks[last], discordfmt.ChunkLimit-40) +
-		"\n\n_…trimmed — narrow it down with the `kind` option or `/search`._"
+	budget := discordfmt.ChunkLimit - utf8.RuneCountInString(chunkTrimNotice)
+	chunks[last] = discordfmt.Truncate(chunks[last], budget) + chunkTrimNotice
 	return chunks
+}
+
+// modal opens an interactive modal form in response to the slash command.
+func (ic *ictx) modal(m discord.ModalCreate) error {
+	return ic.e.Modal(m)
 }
 
 // replyEmbed sends an immediate embed response.

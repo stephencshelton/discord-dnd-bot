@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/disgoorg/disgo/discord"
 
@@ -117,15 +118,27 @@ func worldEntityEmbed(e db.WorldEntity) (discord.Embed, string) {
 	}
 
 	title := fmt.Sprintf("%s · %s", entityKindLabel(e.Kind), e.Name)
-	footer := fmt.Sprintf("Added <t:%d:D> · updated <t:%d:R>", e.CreatedAt.Unix(), e.UpdatedAt.Unix())
+	// Discord renders EmbedFooter.Text as plain text (never expanding <t:...>
+	// markup), so use clean plain text for the creation date and Discord's
+	// native Embed.Timestamp for the localized last-updated time.
+	var footerText string
+	var footer *discord.EmbedFooter
+	if !e.CreatedAt.IsZero() {
+		footerText = fmt.Sprintf("Added %s", e.CreatedAt.UTC().Format("2006-01-02"))
+		footer = &discord.EmbedFooter{Text: footerText}
+	}
+	var ts *time.Time
+	if !e.UpdatedAt.IsZero() {
+		u := e.UpdatedAt.UTC()
+		ts = &u
+	}
 	embed := discord.Embed{
 		Title:       discordfmt.Truncate(title, 250),
 		Description: body,
 		Color:       worldKindColor(e.Kind),
-		Fields:      fitEmbedFields(len([]rune(title))+len([]rune(body))+len([]rune(footer)), fields),
-		// Timestamps use Discord's <t:...> markup so they render in the reader's
-		// own timezone rather than the server's.
-		Footer: &discord.EmbedFooter{Text: footer},
+		Fields:      fitEmbedFields(len([]rune(title))+len([]rune(body))+len([]rune(footerText)), fields),
+		Footer:      footer,
+		Timestamp:   ts,
 	}
 	return embed, overflow
 }
@@ -225,13 +238,24 @@ func characterEmbed(pc db.PlayerCharacter) (discord.Embed, string) {
 	}
 
 	title := "Character · " + pc.Name
-	footer := fmt.Sprintf("Added <t:%d:D> · updated <t:%d:R>", pc.CreatedAt.Unix(), pc.UpdatedAt.Unix())
+	var footerText string
+	var footer *discord.EmbedFooter
+	if !pc.CreatedAt.IsZero() {
+		footerText = fmt.Sprintf("Added %s", pc.CreatedAt.UTC().Format("2006-01-02"))
+		footer = &discord.EmbedFooter{Text: footerText}
+	}
+	var ts *time.Time
+	if !pc.UpdatedAt.IsZero() {
+		u := pc.UpdatedAt.UTC()
+		ts = &u
+	}
 	embed := discord.Embed{
 		Title:       discordfmt.Truncate(title, 250),
 		Description: body,
 		Color:       0x22c55e,
-		Fields:      fitEmbedFields(len([]rune(title))+len([]rune(body))+len([]rune(footer)), fields),
-		Footer:      &discord.EmbedFooter{Text: footer},
+		Fields:      fitEmbedFields(len([]rune(title))+len([]rune(body))+len([]rune(footerText)), fields),
+		Footer:      footer,
+		Timestamp:   ts,
 	}
 	return embed, overflow
 }
