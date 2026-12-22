@@ -245,6 +245,29 @@
       ]
     },
     {
+      "id": "async-systems",
+      "description": "Generic between-session async foundation packages: campaign packs, pluggable proposals/ledger, external VTT bridge, and campaign clocks/trackers.",
+      "areas": ["campaignpack", "proposals", "vtt", "trackers", "async"],
+      "pathGlobs": [
+        "internal/campaignpack/**",
+        "internal/proposals/**",
+        "internal/vtt/**",
+        "internal/trackers/**"
+      ],
+      "domains": [],
+      "anchors": [
+        "agents-non-negotiable",
+        "agents-house-style",
+        "agents-evidence"
+      ],
+      "gates": ["gofmt", "go-build", "go-vet", "go-test-race", "golangci-lint"],
+      "verifierGates": ["go-test-targeted", "go-test-race"],
+      "obligations": [
+        "Keep all async foundation packages 100% generic, RPG-system-agnostic, and free of copyrighted or setting-specific flavor.",
+        "Preserve idempotent mutation/ledger semantics, atomic concurrency guards, and zero secrets in logs or responses."
+      ]
+    },
+    {
       "id": "helm-and-deploy",
       "description": "Helm chart templates, values, dashboards, ArgoCD manifests, and Docker build files.",
       "areas": ["helm", "deploy", "charts"],

@@ -340,3 +340,45 @@ func TestRetriesExhaustedReturnsError(t *testing.T) {
 		t.Errorf("expected 2 attempts (1 retry), got %d", n)
 	}
 }
+
+// TestTranscribeBaseURLOverride verifies that WithTranscribeBaseURL routes
+// audio transcriptions to the dedicated STT endpoint without leaking the
+// LiteLLM API key, while chat calls remain on the primary BaseURL with auth.
+func TestTranscribeBaseURLOverride(t *testing.T) {
+	var mainHits, sttHits int32
+	mainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&mainHits, 1)
+		if got := r.Header.Get("Authorization"); got != "Bearer litellm-secret" {
+			t.Errorf("main auth = %q, want Bearer litellm-secret", got)
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+	}))
+	defer mainSrv.Close()
+
+	sttSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&sttHits, 1)
+		if r.URL.Path != "/v1/audio/transcriptions" {
+			t.Errorf("stt path = %q", r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "" {
+			t.Errorf("stt received LiteLLM auth header %q, want empty", got)
+		}
+		_, _ = w.Write([]byte(`{"text":"hello from local stt"}`))
+	}))
+	defer sttSrv.Close()
+
+	c := New(mainSrv.URL, "litellm-secret", 5*time.Second, WithTranscribeBaseURL(sttSrv.URL+"/"))
+	got, err := c.Transcribe(context.Background(), "Systran/faster-whisper-small", "clip.wav", "", strings.NewReader("RIFF"))
+	if err != nil {
+		t.Fatalf("Transcribe error: %v", err)
+	}
+	if got != "hello from local stt" {
+		t.Errorf("Transcribe = %q, want %q", got, "hello from local stt")
+	}
+	if _, err := c.Chat(context.Background(), "dnd-chat", []Message{{Role: "user", Content: "hi"}}, 10); err != nil {
+		t.Fatalf("Chat error: %v", err)
+	}
+	if atomic.LoadInt32(&sttHits) != 1 || atomic.LoadInt32(&mainHits) != 1 {
+		t.Errorf("hits stt=%d main=%d, want 1 and 1", sttHits, mainHits)
+	}
+}

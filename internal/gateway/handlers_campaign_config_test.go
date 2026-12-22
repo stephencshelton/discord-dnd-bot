@@ -103,7 +103,7 @@ func TestApplyToggleModuleAndSetApproval(t *testing.T) {
 // render cleanly and include every configured section.
 func TestFormatCampaignConfigSummary(t *testing.T) {
 	empty := formatCampaignConfigSummary("Test Campaign", campaignpack.Default())
-	if !strings.Contains(empty, "Test Campaign") || !strings.Contains(empty, "dm_review") {
+	if !strings.Contains(empty, "Test Campaign") || !strings.Contains(empty, "*(default: `dm_review`)*") {
 		t.Errorf("empty summary missing expected content:\n%s", empty)
 	}
 

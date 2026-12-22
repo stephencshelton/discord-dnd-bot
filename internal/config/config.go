@@ -154,7 +154,12 @@ type StorageConfig struct {
 // can pick the cheapest capable model per task without code changes.
 type LiteLLMConfig struct {
 	BaseURL string `envconfig:"LITELLM_BASE_URL" default:"http://litellm:4000"`
-	APIKey  string `envconfig:"LITELLM_API_KEY"`
+	// TranscribeBaseURL optionally routes /v1/audio/transcriptions to a
+	// dedicated OpenAI-compatible STT endpoint (e.g. a local faster-whisper /
+	// speaches container in Docker Compose) while chat, notes, and embeddings
+	// stay on BaseURL. Empty falls back to BaseURL via TranscribeURL().
+	TranscribeBaseURL string `envconfig:"LITELLM_TRANSCRIBE_BASE_URL"`
+	APIKey            string `envconfig:"LITELLM_API_KEY"`
 
 	// ChatModel is the default chat route used when a task-specific model below
 	// is left empty. Retained for backward compatibility.
@@ -379,6 +384,15 @@ type ExtractionConfig struct {
 	// genuine campaign significance and drops the trivial ones, so a human isn't
 	// bugged with noise. It uses the recap model (cheap, capable). Default true.
 	Critic bool `envconfig:"EXTRACT_CRITIC" default:"true"`
+}
+
+// TranscribeURL returns TranscribeBaseURL when explicitly set, otherwise falls
+// back to BaseURL so deployments routing STT through LiteLLM need no extra knob.
+func (c LiteLLMConfig) TranscribeURL() string {
+	if u := strings.TrimSpace(c.TranscribeBaseURL); u != "" {
+		return u
+	}
+	return c.BaseURL
 }
 
 // Load reads configuration from the environment. It returns an error only for
