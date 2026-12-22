@@ -360,7 +360,6 @@ func (g *Gateway) handleReindex(ctx context.Context, ic *ictx) error {
 	}); err != nil {
 		return err
 	}
-	metrics.JobsEnqueued.WithLabelValues(string(queue.JobReindexCampaign)).Inc()
 	return ic.reply("🔎 Rebuilding this campaign's `/ask` memory from completed sessions. I'll post here when it's done.", true)
 }
 
@@ -386,7 +385,6 @@ func (g *Gateway) handleArt(ctx context.Context, ic *ictx) error {
 	if err := g.queue.Enqueue(ctx, queue.JobGenerateArt, payload); err != nil {
 		return err
 	}
-	metrics.JobsEnqueued.WithLabelValues(string(queue.JobGenerateArt)).Inc()
 	return ic.followup("🎨 Painting your scene… I'll post it in this channel shortly.")
 }
 
