@@ -281,3 +281,62 @@ func TestBroadcastWebhookTimeoutResolver(t *testing.T) {
 		t.Errorf("envconfig default = %v, want %v", fromEnv.WebhookTimeoutDuration, defaultBroadcastWebhookTimeout)
 	}
 }
+
+// TestVTTConfigParsedAllowedOrigins guards that VTT_BRIDGE_ALLOWED_ORIGINS
+// defaults to empty (CORS disabled) and parses comma-separated origins by
+// trimming whitespace, dropping empty entries, and deduplicating in order.
+func TestVTTConfigParsedAllowedOrigins(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want []string
+	}{
+		{
+			name: "empty disables CORS",
+			raw:  "",
+			want: []string{},
+		},
+		{
+			name: "whitespace and commas only disables CORS",
+			raw:  " ,  , ",
+			want: []string{},
+		},
+		{
+			name: "single origin trimmed",
+			raw:  " http://127.0.0.1:30000 ",
+			want: []string{"http://127.0.0.1:30000"},
+		},
+		{
+			name: "multiple origins trimmed and deduplicated preserving order",
+			raw:  "http://127.0.0.1:30000, http://localhost:30000 , ,http://127.0.0.1:30000,https://vtt.example.com",
+			want: []string{"http://127.0.0.1:30000", "http://localhost:30000", "https://vtt.example.com"},
+		},
+		{
+			name: "wildcard star is stripped",
+			raw:  "*, http://127.0.0.1:30000, *",
+			want: []string{"http://127.0.0.1:30000"},
+		},
+		{
+			name: "only wildcard star disables CORS",
+			raw:  " * ",
+			want: []string{},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := VTTConfig{AllowedOrigins: tc.raw}
+			if got := cfg.ParsedAllowedOrigins(); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("ParsedAllowedOrigins() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	var fromEnv VTTConfig
+	if err := envconfig.Process("", &fromEnv); err != nil {
+		t.Fatalf("envconfig.Process: %v", err)
+	}
+	if fromEnv.AllowedOrigins != "" {
+		t.Errorf("envconfig default AllowedOrigins = %q, want empty", fromEnv.AllowedOrigins)
+	}
+}

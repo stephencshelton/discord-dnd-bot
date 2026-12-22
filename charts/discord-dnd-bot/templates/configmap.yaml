@@ -104,3 +104,7 @@ data:
   BROADCAST_WEBHOOK_URL: {{ . | quote }}
   {{- end }}
   BROADCAST_WEBHOOK_TIMEOUT: {{ .Values.config.broadcast.webhookTimeout | quote }}
+
+  {{- with .Values.config.vtt.allowedOrigins }}
+  VTT_BRIDGE_ALLOWED_ORIGINS: {{ . | quote }}
+  {{- end }}

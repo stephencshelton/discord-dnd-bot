@@ -1,0 +1,18 @@
+{
+  "id": "discord-dnd-bridge",
+  "title": "Discord D&D Bridge",
+  "description": "Generic, RPG-system-agnostic bridge that syncs character sheet snapshots and applies outbox mutations with discord-dnd-bot (/api/vtt/v1).",
+  "version": "0.1.0",
+  "compatibility": {
+    "minimum": "12",
+    "verified": "14"
+  },
+  "authors": [
+    {
+      "name": "discord-dnd-bot contributors"
+    }
+  ],
+  "esmodules": [
+    "scripts/bridge.js"
+  ]
+}

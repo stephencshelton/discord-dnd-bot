@@ -77,7 +77,7 @@ func main() {
 		}
 		return gw.Ready(hctx)
 	})
-	health.Handle("/api/vtt/v1/", vtt.NewHandler(store, log))
+	health.Handle("/api/vtt/v1/", vtt.NewHandler(store, log, vtt.WithAllowedOrigins(cfg.VTT.ParsedAllowedOrigins())))
 	go func() {
 		if err := health.Start(ctx); err != nil {
 			log.Error("health server", "err", err)

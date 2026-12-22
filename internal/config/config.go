@@ -35,6 +35,7 @@ type Config struct {
 	Worker     WorkerConfig
 	Extraction ExtractionConfig
 	Broadcast  BroadcastConfig
+	VTT        VTTConfig
 }
 
 // DiscordConfig holds Discord bot credentials and behavior toggles.
@@ -420,6 +421,42 @@ func (c BroadcastConfig) WebhookTimeout() time.Duration {
 		return c.WebhookTimeoutDuration
 	}
 	return defaultBroadcastWebhookTimeout
+}
+
+// VTTConfig controls the external VTT bridge HTTP API (/api/vtt/v1/*).
+type VTTConfig struct {
+	// AllowedOrigins is a comma-separated exact-origin allowlist (e.g.
+	// "http://127.0.0.1:30000,https://vtt.example.com") for browser-based VTT
+	// clients such as Foundry VTT that send cross-origin OPTIONS preflight and
+	// Bearer-authenticated fetch requests. Empty (the default) disables CORS
+	// headers completely. Never use "*" here: the bridge uses Bearer auth, so
+	// every permitted browser origin must be listed explicitly.
+	AllowedOrigins string `envconfig:"VTT_BRIDGE_ALLOWED_ORIGINS" default:""`
+}
+
+// ParsedAllowedOrigins splits AllowedOrigins on commas, trims surrounding
+// whitespace, ignores empty entries and the wildcard "*", and removes
+// duplicates while preserving order. Returns an empty slice when CORS is
+// disabled.
+func (c VTTConfig) ParsedAllowedOrigins() []string {
+	if strings.TrimSpace(c.AllowedOrigins) == "" {
+		return []string{}
+	}
+	parts := strings.Split(c.AllowedOrigins, ",")
+	seen := make(map[string]struct{}, len(parts))
+	out := make([]string, 0, len(parts))
+	for _, raw := range parts {
+		origin := strings.TrimSpace(raw)
+		if origin == "" || origin == "*" {
+			continue
+		}
+		if _, exists := seen[origin]; exists {
+			continue
+		}
+		seen[origin] = struct{}{}
+		out = append(out, origin)
+	}
+	return out
 }
 
 // TranscribeURL returns TranscribeBaseURL when explicitly set, otherwise falls
