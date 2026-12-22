@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"mime/multipart"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/logging"
@@ -24,9 +25,14 @@ import (
 // Client talks to a LiteLLM (OpenAI-compatible) endpoint.
 type Client struct {
 	baseURL string
-	apiKey  string
-	http    *http.Client
-	log     *slog.Logger
+	// transcribeBaseURL optionally overrides baseURL for /v1/audio/transcriptions
+	// only (e.g. a local faster-whisper / speaches container). When set and
+	// distinct from baseURL, apiKey is NOT sent so the LiteLLM key is never
+	// leaked to a separate STT host.
+	transcribeBaseURL string
+	apiKey            string
+	http              *http.Client
+	log               *slog.Logger
 	// maxRetries is the number of additional attempts on transient failures
 	// (network errors, HTTP 429/5xx). 0 means a single attempt.
 	maxRetries int
@@ -49,10 +55,18 @@ func WithMaxRetries(n int) Option {
 	}
 }
 
+// WithTranscribeBaseURL routes /v1/audio/transcriptions to a dedicated
+// OpenAI-compatible STT endpoint (empty keeps BaseURL).
+func WithTranscribeBaseURL(baseURL string) Option {
+	return func(c *Client) {
+		c.transcribeBaseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	}
+}
+
 // New constructs a Client. timeout bounds each request attempt.
 func New(baseURL, apiKey string, timeout time.Duration, opts ...Option) *Client {
 	c := &Client{
-		baseURL:    baseURL,
+		baseURL:    strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		apiKey:     apiKey,
 		http:       &http.Client{Timeout: timeout},
 		log:        slog.Default(),
@@ -315,7 +329,7 @@ func (c *Client) do(ctx context.Context, kind, method, path, contentType string,
 		if buf != nil {
 			reader = bytes.NewReader(buf)
 		}
-		status, retryable, err := c.attempt(ctx, method, path, contentType, reader, out)
+		status, retryable, err := c.attempt(ctx, kind, method, path, contentType, reader, out)
 		if err == nil {
 			dur := time.Since(start)
 			metrics.AIRequests.WithLabelValues(kind, "ok").Inc()
@@ -347,13 +361,19 @@ func (c *Client) do(ctx context.Context, kind, method, path, contentType string,
 
 // attempt performs a single HTTP attempt. It returns the HTTP status (0 on a
 // transport error), whether the failure is retryable, and any error.
-func (c *Client) attempt(ctx context.Context, method, path, contentType string, body io.Reader, out any) (int, bool, error) {
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
+func (c *Client) attempt(ctx context.Context, kind, method, path, contentType string, body io.Reader, out any) (int, bool, error) {
+	base := c.baseURL
+	sendAuth := true
+	if kind == "transcribe" && c.transcribeBaseURL != "" && c.transcribeBaseURL != c.baseURL {
+		base = c.transcribeBaseURL
+		sendAuth = false
+	}
+	req, err := http.NewRequestWithContext(ctx, method, base+path, body)
 	if err != nil {
 		return 0, false, err
 	}
 	req.Header.Set("Content-Type", contentType)
-	if c.apiKey != "" {
+	if sendAuth && c.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	}
 	resp, err := c.http.Do(req)

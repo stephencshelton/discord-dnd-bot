@@ -38,6 +38,9 @@ data:
   STORAGE_USE_PATH_STYLE: {{ .Values.config.storage.usePathStyle | quote }}
 
   LITELLM_BASE_URL: {{ .Values.config.litellm.baseURL | quote }}
+  {{- with .Values.config.litellm.transcribeBaseURL }}
+  LITELLM_TRANSCRIBE_BASE_URL: {{ . | quote }}
+  {{- end }}
   LITELLM_CHAT_MODEL: {{ .Values.config.litellm.chatModel | quote }}
   {{- with .Values.config.litellm.notesModel }}
   LITELLM_NOTES_MODEL: {{ . | quote }}

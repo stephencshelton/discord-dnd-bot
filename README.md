@@ -107,6 +107,7 @@ Configuration is loaded from environment variables. The same configuration is us
 | `STORAGE_SECRET_ACCESS_KEY` | No (use IRSA) | empty | S3 secret key; leave empty to use IRSA |
 | `STORAGE_USE_PATH_STYLE` | No | `true` | Required by MinIO and many S3-compatible services |
 | `LITELLM_BASE_URL` | Yes | `http://litellm:4000` | LiteLLM proxy URL |
+| `LITELLM_TRANSCRIBE_BASE_URL` | No | falls back to `LITELLM_BASE_URL` | Optional OpenAI-compatible base URL for `/v1/audio/transcriptions` only (e.g. local `speaches` container; omits `LITELLM_API_KEY` when distinct from `LITELLM_BASE_URL`) |
 | `LITELLM_API_KEY` | Yes when configured | empty | LiteLLM API key |
 | `LITELLM_CHAT_MODEL` | No | `dnd-chat` | Default LiteLLM chat route (fallback for the per-task routes below) |
 | `LITELLM_NOTES_MODEL` | No | falls back to chat | Model for session-note generation |
@@ -385,6 +386,12 @@ To test slash commands, voice capture, S3 audio checkpointing, prompts, and work
 
    ```bash
    docker compose up --build
+   ```
+
+   To also run a local CPU faster-whisper (`speaches`) transcription container instead of routing STT through your dev LiteLLM proxy, set `LITELLM_TRANSCRIBE_BASE_URL=http://stt:8000` and `LITELLM_TRANSCRIBE_MODEL=Systran/faster-whisper-small` in `.env` and start with:
+
+   ```bash
+   docker compose --profile stt up -d --build
    ```
 
    - Gateway health/metrics: `http://127.0.0.1:8080/readyz`

@@ -55,7 +55,13 @@ func main() {
 		os.Exit(1)
 	}
 
-	ai := litellm.New(cfg.LiteLLM.BaseURL, cfg.LiteLLM.APIKey, cfg.LiteLLM.RequestTimeout, litellm.WithLogger(log))
+	ai := litellm.New(
+		cfg.LiteLLM.BaseURL,
+		cfg.LiteLLM.APIKey,
+		cfg.LiteLLM.RequestTimeout,
+		litellm.WithLogger(log),
+		litellm.WithTranscribeBaseURL(cfg.LiteLLM.TranscribeBaseURL),
+	)
 
 	w, err := worker.New(cfg, log, q, store, ai, st)
 	if err != nil {

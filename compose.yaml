@@ -188,7 +188,30 @@ services:
         condition: service_completed_successfully
     restart: unless-stopped
 
+  # Optional local CPU speech-to-text server (speaches / faster-whisper).
+  # Enable with `docker compose --profile stt up -d --build` and set
+  # LITELLM_TRANSCRIBE_BASE_URL=http://stt:8000 and
+  # LITELLM_TRANSCRIBE_MODEL=Systran/faster-whisper-small in .env.
+  stt:
+    image: ghcr.io/speaches-ai/speaches:0.9.0-rc.3-cpu
+    profiles: ["stt"]
+    environment:
+      WHISPER__MODEL: ${STT_MODEL:-Systran/faster-whisper-small}
+      WHISPER__INFERENCE_DEVICE: cpu
+      WHISPER__COMPUTE_TYPE: int8
+    ports:
+      - "127.0.0.1:${STT_PORT:-8000}:8000"
+    volumes:
+      - stt-models:/home/ubuntu/.cache/huggingface
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
 volumes:
   postgres-data:
   redis-data:
   s3-data:
+  stt-models:

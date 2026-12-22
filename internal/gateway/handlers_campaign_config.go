@@ -385,7 +385,9 @@ func formatCampaignConfigSummary(campaignName string, pack *campaignpack.Pack) s
 
 	b.WriteString("\n**Approval Policies**\n")
 	if len(pack.ApprovalPolicies) == 0 {
-		b.WriteString("• _(default: `dm_review`)_\n")
+		// Use '*' rather than '_' for italics so the underscore in `dm_review`
+		// never interferes with Discord's Markdown parser.
+		b.WriteString("• *(default: `dm_review`)*\n")
 	} else {
 		for _, k := range sortedMapKeys(pack.ApprovalPolicies) {
 			fmt.Fprintf(&b, "• `%s`: `%s`\n", k, pack.ApprovalPolicies[k])

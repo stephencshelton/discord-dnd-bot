@@ -110,6 +110,10 @@ config:
 
   litellm:
     baseURL: "http://litellm.litellm:4000"
+    # Optional override for /v1/audio/transcriptions only (e.g. pointing
+    # directly at an OpenAI-compatible STT container such as local speaches
+    # while chat/notes/embed stay on baseURL). Empty falls back to baseURL.
+    transcribeBaseURL: ""
     # These values must match the "Model Name" (public model id) of a route that
     # exists in your LiteLLM deployment. You can either (a) create logical
     # aliases in LiteLLM named dnd-chat/dnd-image/etc., or (b) set these to the
