@@ -43,6 +43,32 @@ const (
 	// MaxApprovalPolicies caps the number of approval-policy overrides.
 	MaxApprovalPolicies = 64
 
+	// MaxEventTypes caps the number of between-session async event definitions
+	// in one pack so Discord command summaries stay readable.
+	MaxEventTypes = 32
+
+	// MaxEventTurns caps persona-thread turns so a misconfigured pack cannot
+	// trigger unbounded LLM token burn.
+	MaxEventTurns = 20
+
+	// DefaultFormulaSceneMaxTurns is the single-resolution turn count for
+	// formula_scene events when max_turns is omitted.
+	DefaultFormulaSceneMaxTurns = 1
+
+	// DefaultPersonaThreadMaxTurns is the default turn cap for persona_thread
+	// events when max_turns is omitted.
+	DefaultPersonaThreadMaxTurns = 5
+
+	// MaxEventDescriptionLen bounds an event type's short Discord description.
+	MaxEventDescriptionLen = 500
+
+	// MaxEventOutcomePromptLen bounds optional rubric/outcome guidance passed
+	// to the worker model.
+	MaxEventOutcomePromptLen = 1000
+
+	// MaxEventSummaryLen bounds outcome summary templates written to ledger/proposals.
+	MaxEventSummaryLen = 300
+
 	// MaxKeyLen bounds map keys (module names, persona keys, formula names,
 	// approval policy kinds) so Discord summaries stay readable.
 	MaxKeyLen = 64
@@ -103,14 +129,87 @@ type ChannelBindings struct {
 	AuditLogChannelID  string `json:"audit_log_channel_id,omitempty"`
 }
 
+// EventMode selects how a between-session async event resolves.
+type EventMode string
+
+const (
+	// EventModeFormulaScene resolves a deterministic check (named pack formula
+	// + character stat + d20) with bounded outcomes and optional persona narration.
+	EventModeFormulaScene EventMode = "formula_scene"
+
+	// EventModePersonaThread runs a turn-bounded Discord thread exchange with
+	// a configured persona before resolving bounded outcomes.
+	EventModePersonaThread EventMode = "persona_thread"
+)
+
+// ValidEventMode reports whether m is a recognized async event mode.
+func ValidEventMode(m EventMode) bool {
+	return m == EventModeFormulaScene || m == EventModePersonaThread
+}
+
+// EventOutcomeSpec defines the bounded mechanical and ledger effects of an
+// event outcome branch (e.g., success vs. failure). All fields are optional so
+// a campaign can emit ledger-only notes, meter deltas, currency deltas, or VTT
+// item grants.
+type EventOutcomeSpec struct {
+	LedgerSummary string `json:"ledger_summary,omitempty"`
+	MeterKey      string `json:"meter_key,omitempty"`
+	MeterDelta    int64  `json:"meter_delta,omitempty"`
+	CurrencyKey   string `json:"currency_key,omitempty"`
+	CurrencyDelta int64  `json:"currency_delta,omitempty"`
+	GrantItemRef  string `json:"grant_item_ref,omitempty"`
+}
+
+// EventTypeSpec declares one reusable between-session async activity in a
+// campaign pack. Zero hardcoded setting flavor lives in the engine; campaigns
+// populate this map with their own activities, costs, formulas, and personas.
+type EventTypeSpec struct {
+	Label          string            `json:"label"`
+	Description    string            `json:"description,omitempty"`
+	Mode           EventMode         `json:"mode"`
+	PersonaKey     string            `json:"persona_key,omitempty"`
+	ClockKey       string            `json:"clock_key,omitempty"`
+	ClockCost      int64             `json:"clock_cost,omitempty"`
+	CurrencyKey    string            `json:"currency_key,omitempty"`
+	CurrencyCost   int64             `json:"currency_cost,omitempty"`
+	FormulaKey     string            `json:"formula_key,omitempty"`
+	StatKey        string            `json:"stat_key,omitempty"`
+	MaxTurns       int               `json:"max_turns,omitempty"`
+	ApprovalKind   string            `json:"approval_kind,omitempty"`
+	OutcomePrompt  string            `json:"outcome_prompt,omitempty"`
+	SuccessOutcome *EventOutcomeSpec `json:"success_outcome,omitempty"`
+	FailureOutcome *EventOutcomeSpec `json:"failure_outcome,omitempty"`
+}
+
+// EffectiveMaxTurns returns the bounded turn limit for this event type.
+func (e EventTypeSpec) EffectiveMaxTurns() int {
+	if e.MaxTurns > 0 {
+		return e.MaxTurns
+	}
+	if e.Mode == EventModePersonaThread {
+		return DefaultPersonaThreadMaxTurns
+	}
+	return DefaultFormulaSceneMaxTurns
+}
+
+// EffectiveApprovalKind returns the approval policy kind checked via
+// Pack.ApprovalModeFor, defaulting to "async_event".
+func (e EventTypeSpec) EffectiveApprovalKind() string {
+	if k := strings.TrimSpace(e.ApprovalKind); k != "" {
+		return k
+	}
+	return "async_event"
+}
+
 // Pack is the root declarative configuration stored in campaigns.config.
 type Pack struct {
-	Version          int                     `json:"version,omitempty"`
-	Modules          map[string]bool         `json:"modules,omitempty"`
-	Personas         map[string]Persona      `json:"personas,omitempty"`
-	Channels         ChannelBindings         `json:"channels,omitempty"`
-	Formulas         map[string]string       `json:"formulas,omitempty"`
-	ApprovalPolicies map[string]ApprovalMode `json:"approval_policies,omitempty"`
+	Version          int                      `json:"version,omitempty"`
+	Modules          map[string]bool          `json:"modules,omitempty"`
+	Personas         map[string]Persona       `json:"personas,omitempty"`
+	Channels         ChannelBindings          `json:"channels,omitempty"`
+	Formulas         map[string]string        `json:"formulas,omitempty"`
+	ApprovalPolicies map[string]ApprovalMode  `json:"approval_policies,omitempty"`
+	Events           map[string]EventTypeSpec `json:"events,omitempty"`
 }
 
 // Default returns a valid empty v1 campaign pack.
@@ -223,6 +322,18 @@ func Validate(p *Pack) error {
 		if !ValidApprovalMode(mode) {
 			return fmt.Errorf("approval policy %q: invalid mode %q (want %q or %q)",
 				k, mode, ApprovalModeDMReview, ApprovalModeAuto)
+		}
+	}
+
+	if len(p.Events) > MaxEventTypes {
+		return fmt.Errorf("too many event types (%d > %d)", len(p.Events), MaxEventTypes)
+	}
+	for _, k := range sortedKeys(p.Events) {
+		if err := validateKey("event", k); err != nil {
+			return err
+		}
+		if err := validateEventType(p, k, p.Events[k]); err != nil {
+			return err
 		}
 	}
 
@@ -342,6 +453,111 @@ func validateChannelID(field, id string) error {
 		if id[i] < '0' || id[i] > '9' {
 			return fmt.Errorf("channels.%s %q must be a numeric Discord snowflake ID", field, id)
 		}
+	}
+	return nil
+}
+
+func validateEventType(p *Pack, key string, e EventTypeSpec) error {
+	if strings.TrimSpace(e.Label) == "" {
+		return fmt.Errorf("event %q: label must not be empty", key)
+	}
+	if n := utf8.RuneCountInString(e.Label); n > MaxPersonaNameLen {
+		return fmt.Errorf("event %q: label exceeds max length (%d > %d)", key, n, MaxPersonaNameLen)
+	}
+	if n := utf8.RuneCountInString(e.Description); n > MaxEventDescriptionLen {
+		return fmt.Errorf("event %q: description exceeds max length (%d > %d)", key, n, MaxEventDescriptionLen)
+	}
+	if !ValidEventMode(e.Mode) {
+		return fmt.Errorf("event %q: invalid mode %q (want %q or %q)", key, e.Mode, EventModeFormulaScene, EventModePersonaThread)
+	}
+	if e.PersonaKey != "" {
+		if err := validateKey("event persona", e.PersonaKey); err != nil {
+			return fmt.Errorf("event %q: %w", key, err)
+		}
+		if _, ok := p.Personas[e.PersonaKey]; !ok {
+			return fmt.Errorf("event %q: persona_key %q is not defined in personas", key, e.PersonaKey)
+		}
+	}
+	if e.ClockCost < 0 {
+		return fmt.Errorf("event %q: clock_cost must be >= 0 (got %d)", key, e.ClockCost)
+	}
+	if e.ClockCost > 0 && strings.TrimSpace(e.ClockKey) == "" {
+		return fmt.Errorf("event %q: clock_key is required when clock_cost > 0", key)
+	}
+	if e.ClockKey != "" {
+		if err := validateKey("event clock", e.ClockKey); err != nil {
+			return fmt.Errorf("event %q: %w", key, err)
+		}
+	}
+	if e.CurrencyCost < 0 {
+		return fmt.Errorf("event %q: currency_cost must be >= 0 (got %d)", key, e.CurrencyCost)
+	}
+	if e.CurrencyCost > 0 && strings.TrimSpace(e.CurrencyKey) == "" {
+		return fmt.Errorf("event %q: currency_key is required when currency_cost > 0", key)
+	}
+	if e.CurrencyKey != "" {
+		if err := validateKey("event currency", e.CurrencyKey); err != nil {
+			return fmt.Errorf("event %q: %w", key, err)
+		}
+	}
+	if e.FormulaKey != "" {
+		if err := validateKey("event formula", e.FormulaKey); err != nil {
+			return fmt.Errorf("event %q: %w", key, err)
+		}
+		if _, ok := p.Formulas[e.FormulaKey]; !ok {
+			return fmt.Errorf("event %q: formula_key %q is not defined in formulas", key, e.FormulaKey)
+		}
+	}
+	if e.StatKey != "" {
+		if err := validateKey("event stat", e.StatKey); err != nil {
+			return fmt.Errorf("event %q: %w", key, err)
+		}
+	}
+	if e.MaxTurns < 0 || e.MaxTurns > MaxEventTurns {
+		return fmt.Errorf("event %q: max_turns %d out of range [0, %d]", key, e.MaxTurns, MaxEventTurns)
+	}
+	if e.ApprovalKind != "" {
+		if err := validateKey("event approval_kind", e.ApprovalKind); err != nil {
+			return fmt.Errorf("event %q: %w", key, err)
+		}
+	}
+	if n := utf8.RuneCountInString(e.OutcomePrompt); n > MaxEventOutcomePromptLen {
+		return fmt.Errorf("event %q: outcome_prompt exceeds max length (%d > %d)", key, n, MaxEventOutcomePromptLen)
+	}
+	if err := validateEventOutcome(key, "success_outcome", e.SuccessOutcome); err != nil {
+		return err
+	}
+	if err := validateEventOutcome(key, "failure_outcome", e.FailureOutcome); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateEventOutcome(eventKey, field string, o *EventOutcomeSpec) error {
+	if o == nil {
+		return nil
+	}
+	if n := utf8.RuneCountInString(o.LedgerSummary); n > MaxEventSummaryLen {
+		return fmt.Errorf("event %q: %s.ledger_summary exceeds max length (%d > %d)", eventKey, field, n, MaxEventSummaryLen)
+	}
+	if o.MeterDelta != 0 && strings.TrimSpace(o.MeterKey) == "" {
+		return fmt.Errorf("event %q: %s.meter_key is required when meter_delta != 0", eventKey, field)
+	}
+	if o.MeterKey != "" {
+		if err := validateKey("event outcome meter", o.MeterKey); err != nil {
+			return fmt.Errorf("event %q: %s: %w", eventKey, field, err)
+		}
+	}
+	if o.CurrencyDelta != 0 && strings.TrimSpace(o.CurrencyKey) == "" {
+		return fmt.Errorf("event %q: %s.currency_key is required when currency_delta != 0", eventKey, field)
+	}
+	if o.CurrencyKey != "" {
+		if err := validateKey("event outcome currency", o.CurrencyKey); err != nil {
+			return fmt.Errorf("event %q: %s: %w", eventKey, field, err)
+		}
+	}
+	if len(o.GrantItemRef) > MaxKeyLen {
+		return fmt.Errorf("event %q: %s.grant_item_ref exceeds max length (%d > %d)", eventKey, field, len(o.GrantItemRef), MaxKeyLen)
 	}
 	return nil
 }

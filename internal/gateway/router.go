@@ -273,6 +273,11 @@ func (g *Gateway) registerDefaultRoutes() {
 		},
 		g.handleReviewModalSubmit,
 	)
+	g.router.RegisterButton(
+		PrefixCustomID(eventButtonPrefix),
+		g.handleEventButton,
+	)
+	g.router.RegisterThreadMessage(g.handleEventThreadMessage)
 }
 
 func (g *Gateway) logger() *slog.Logger {

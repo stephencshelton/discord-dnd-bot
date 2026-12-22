@@ -252,7 +252,8 @@
         "internal/campaignpack/**",
         "internal/proposals/**",
         "internal/vtt/**",
-        "internal/trackers/**"
+        "internal/trackers/**",
+        "internal/asyncevents/**"
       ],
       "domains": [],
       "anchors": [

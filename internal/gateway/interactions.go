@@ -314,6 +314,19 @@ func (ic *ictx) followup(content string) error {
 	return err
 }
 
+// followupWithComponents edits the deferred response with text and action-row
+// components (buttons/select menus).
+func (ic *ictx) followupWithComponents(content string, components []discord.LayoutComponent) error {
+	_, err := ic.e.Client().Rest.UpdateInteractionResponse(
+		ic.e.ApplicationID(), ic.e.Token(),
+		discord.MessageUpdate{
+			Content:    &content,
+			Components: &components,
+		},
+	)
+	return err
+}
+
 // followupLong edits the deferred response with text that may exceed Discord's
 // 2000-char message limit, continuing into additional follow-up messages instead
 // of throwing the remainder away.
@@ -470,6 +483,8 @@ func (g *Gateway) routeCommand(ic *ictx) {
 		err = g.handleClock(ctx, ic)
 	case "meter":
 		err = g.handleMeter(ctx, ic)
+	case "event":
+		err = g.handleEvent(ctx, ic)
 	case "character":
 		err = g.handleCharacter(ctx, ic)
 	case "world":
