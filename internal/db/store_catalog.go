@@ -58,6 +58,10 @@ type CatalogOrderParams struct {
 	CorrelationID  string
 }
 
+// defaultCatalogOrderLimit is the fallback row cap for ListCatalogOrders when
+// callers pass a non-positive limit (matching store_ledger.go conventions).
+const defaultCatalogOrderLimit = 15
+
 const catalogOrderCols = `id, campaign_id, user_id, external_actor_id, order_kind, item_key, item_name,
 	quantity, currency_key, currency_cost, clock_key, clock_cost, status, proposal_id, idempotency_key,
 	payload, created_at`
@@ -159,9 +163,17 @@ func (s *Store) ExecuteCatalogOrder(ctx context.Context, p CatalogOrderParams) (
 		return nil, false, catalog.ErrNoSyncedSheet
 	}
 
-	// 5) Validate recipe ingredients against snapshot inventory.
-	if err := catalog.ValidateRecipeInputs(snap, p.Inputs); err != nil {
-		return nil, false, err
+	// 5) Validate recipe ingredients against snapshot inventory minus any
+	// pending/dispatched remove_item reservations so players cannot craft twice
+	// offline using the same ingredient stack before the VTT re-syncs.
+	if len(p.Inputs) > 0 {
+		pendingRemoved, err := pendingRemovedItemsTx(ctx, tx, p.CampaignID, snap.ExternalActorID)
+		if err != nil {
+			return nil, false, err
+		}
+		if err := catalog.ValidateRecipeInputs(snap, p.Inputs, pendingRemoved); err != nil {
+			return nil, false, err
+		}
 	}
 
 	// 6) Check available VTT currency balance (snapshot minus pending/dispatched debits).
@@ -185,16 +197,6 @@ func (s *Store) ExecuteCatalogOrder(ctx context.Context, p CatalogOrderParams) (
 
 	orderID := uuid.New()
 
-	// 7) Deduct optional campaign clock cost atomically in the same transaction.
-	if p.ClockCost > 0 && p.ClockKey != "" {
-		if err := spendClockInTx(ctx, tx, p.CampaignID, p.ClockKey, p.ClockCost, p.UserID,
-			fmt.Sprintf("catalog %s %s", p.OrderKind, p.ItemKey),
-			fmt.Sprintf("order:%s:clock", orderID),
-		); err != nil {
-			return nil, false, err
-		}
-	}
-
 	orderPayload := map[string]any{
 		"order_id":        orderID.String(),
 		"order_kind":      string(p.OrderKind),
@@ -217,6 +219,13 @@ func (s *Store) ExecuteCatalogOrder(ctx context.Context, p CatalogOrderParams) (
 	var proposalID *uuid.UUID
 
 	if p.ApprovalMode == campaignpack.ApprovalModeDMReview {
+		// dm_review mode validates clock capacity read-only without mutating
+		// campaign_clocks or VTT outbox until the DM approves.
+		if p.ClockCost > 0 && p.ClockKey != "" {
+			if err := checkClockCapacityTx(ctx, tx, p.CampaignID, p.ClockKey, p.ClockCost); err != nil {
+				return nil, false, err
+			}
+		}
 		orderStatus = "pending_review"
 		propID := uuid.New()
 		summary := fmt.Sprintf("%s requested %s (%s)", snap.Name, p.ItemName, p.OrderKind)
@@ -230,57 +239,39 @@ func (s *Store) ExecuteCatalogOrder(ctx context.Context, p CatalogOrderParams) (
 		}
 		proposalID = &propID
 	} else {
-		// Auto mode: enqueue VTT mutations and write campaign_ledger audit row.
-		if p.CurrencyCost > 0 {
-			if err := insertVTTMutationTx(ctx, tx, vtt.Mutation{
-				CampaignID:      p.CampaignID,
-				ExternalActorID: snap.ExternalActorID,
-				DiscordUserID:   p.UserID,
-				Kind:            vtt.MutationAdjustCurrency,
-				CurrencyKey:     p.CurrencyKey,
-				CurrencyDelta:   -p.CurrencyCost,
-				Payload: map[string]any{
-					"currency": p.CurrencyKey,
-					"delta":    -p.CurrencyCost,
-					"reason":   fmt.Sprintf("catalog %s %s", p.OrderKind, p.ItemKey),
-				},
-				IdempotencyKey: fmt.Sprintf("order:%s:currency", orderID),
-				CorrelationID:  p.CorrelationID,
-			}); err != nil {
+		// Auto mode: deduct optional campaign clock, enqueue validated VTT
+		// mutations, and write the campaign_ledger audit row in one transaction.
+		if p.ClockCost > 0 && p.ClockKey != "" {
+			if err := spendClockInTx(ctx, tx, p.CampaignID, p.ClockKey, p.ClockCost, p.UserID,
+				fmt.Sprintf("catalog %s %s", p.OrderKind, p.ItemKey),
+				fmt.Sprintf("order:%s:clock", orderID),
+			); err != nil {
 				return nil, false, err
 			}
 		}
-		for idx, in := range p.Inputs {
-			if err := insertVTTMutationTx(ctx, tx, vtt.Mutation{
-				CampaignID:      p.CampaignID,
-				ExternalActorID: snap.ExternalActorID,
-				DiscordUserID:   p.UserID,
-				Kind:            vtt.MutationRemoveItem,
-				Payload: map[string]any{
-					"item_name": in.Name,
-					"quantity":  in.Quantity,
-					"reason":    fmt.Sprintf("catalog craft %s", p.ItemKey),
-				},
-				IdempotencyKey: fmt.Sprintf("order:%s:remove:%d", orderID, idx),
-				CorrelationID:  p.CorrelationID,
-			}); err != nil {
-				return nil, false, err
-			}
-		}
-		if err := insertVTTMutationTx(ctx, tx, vtt.Mutation{
+
+		muts, err := catalog.BuildOrderMutations(catalog.OrderMutationSpec{
+			OrderID:         orderID,
 			CampaignID:      p.CampaignID,
 			ExternalActorID: snap.ExternalActorID,
-			DiscordUserID:   p.UserID,
-			Kind:            vtt.MutationGrantItem,
-			Payload: map[string]any{
-				"item_ref": p.OutputItemRef,
-				"quantity": p.OutputQuantity,
-				"reason":   fmt.Sprintf("catalog %s %s", p.OrderKind, p.ItemKey),
-			},
-			IdempotencyKey: fmt.Sprintf("order:%s:grant", orderID),
-			CorrelationID:  p.CorrelationID,
-		}); err != nil {
+			UserID:          p.UserID,
+			OrderKind:       p.OrderKind,
+			ItemKey:         p.ItemKey,
+			ItemName:        p.ItemName,
+			CurrencyKey:     p.CurrencyKey,
+			CurrencyCost:    p.CurrencyCost,
+			Inputs:          p.Inputs,
+			OutputItemRef:   p.OutputItemRef,
+			OutputQuantity:  p.OutputQuantity,
+			CorrelationID:   p.CorrelationID,
+		})
+		if err != nil {
 			return nil, false, err
+		}
+		for _, m := range muts {
+			if err := insertVTTMutationTx(ctx, tx, m); err != nil {
+				return nil, false, err
+			}
 		}
 
 		if err := insertLedgerEntryTx(ctx, tx, LedgerEntry{
@@ -320,7 +311,7 @@ func (s *Store) ExecuteCatalogOrder(ctx context.Context, p CatalogOrderParams) (
 // ListCatalogOrders returns recent catalog orders for userID in campaignID.
 func (s *Store) ListCatalogOrders(ctx context.Context, campaignID uuid.UUID, userID string, limit int) ([]CatalogOrder, error) {
 	if limit <= 0 {
-		limit = 15
+		limit = defaultCatalogOrderLimit
 	}
 	rows, err := s.db.Pool.Query(ctx,
 		`SELECT `+catalogOrderCols+`
@@ -393,6 +384,61 @@ func lockCharacterSnapshotByUserTx(ctx context.Context, tx pgx.Tx, campaignID uu
 	return snap, nil
 }
 
+func pendingRemovedItemsTx(ctx context.Context, tx pgx.Tx, campaignID uuid.UUID, externalActorID string) (map[string]int64, error) {
+	rows, err := tx.Query(ctx,
+		`SELECT LOWER(TRIM(COALESCE(payload->>'name', ''))), COALESCE(SUM((payload->>'quantity')::bigint), 0)
+		 FROM vtt_mutation_outbox
+		 WHERE campaign_id=$1 AND external_actor_id=$2
+		   AND kind='remove_item' AND status IN ('pending','dispatched')
+		   AND payload ? 'name' AND payload ? 'quantity'
+		 GROUP BY LOWER(TRIM(COALESCE(payload->>'name', '')))`,
+		campaignID, externalActorID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("sum pending removed items: %w", err)
+	}
+	defer rows.Close()
+
+	out := map[string]int64{}
+	for rows.Next() {
+		var name string
+		var qty int64
+		if err := rows.Scan(&name, &qty); err != nil {
+			return nil, err
+		}
+		if name != "" && qty > 0 {
+			out[name] = qty
+		}
+	}
+	return out, rows.Err()
+}
+
+func checkClockCapacityTx(ctx context.Context, tx pgx.Tx, campaignID uuid.UUID, key string, cost int64) error {
+	var (
+		current    int64
+		maxVal     int64
+		hardCapped bool
+	)
+	err := tx.QueryRow(ctx,
+		`SELECT current_value, max_value, hard_capped
+		 FROM campaign_clocks
+		 WHERE campaign_id=$1 AND key=$2`,
+		campaignID, key,
+	).Scan(&current, &maxVal, &hardCapped)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("%w: clock %q", trackers.ErrNotFound, key)
+	}
+	if err != nil {
+		return fmt.Errorf("check clock %q: %w", key, err)
+	}
+	_, err = trackers.ApplyClockDelta(trackers.Clock{
+		CurrentValue: current,
+		MaxValue:     maxVal,
+		HardCapped:   hardCapped,
+	}, -cost)
+	return err
+}
+
 func spendClockInTx(ctx context.Context, tx pgx.Tx, campaignID uuid.UUID, key string, cost int64, actorUserID, reason, idem string) error {
 	var (
 		clockID    uuid.UUID
@@ -429,10 +475,11 @@ func spendClockInTx(ctx context.Context, tx pgx.Tx, campaignID uuid.UUID, key st
 	}
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO tracker_ledger
-			(campaign_id, target_kind, target_id, target_key, delta, previous_value, new_value, actor_user_id, source, reason, idempotency_key)
-		 VALUES ($1, 'clock', $2, $3, $4, $5, $6, $7, 'catalog', $8, $9)
+			(campaign_id, target_kind, target_key, character_id, actor_user_id,
+			 source, delta, resulting_value, reason, idempotency_key)
+		 VALUES ($1, $2, $3, NULL, $4, 'catalog', $5, $6, $7, $8)
 		 ON CONFLICT (campaign_id, idempotency_key) DO NOTHING`,
-		campaignID, clockID, key, -cost, current, nextVal, actorUserID, reason, idem,
+		campaignID, string(trackers.TargetKindClock), key, actorUserID, -cost, nextVal, trimReason(reason), idem,
 	); err != nil {
 		return fmt.Errorf("insert clock spend ledger: %w", err)
 	}
@@ -440,6 +487,9 @@ func spendClockInTx(ctx context.Context, tx pgx.Tx, campaignID uuid.UUID, key st
 }
 
 func insertVTTMutationTx(ctx context.Context, tx pgx.Tx, m vtt.Mutation) error {
+	if err := vtt.ValidateMutation(m); err != nil {
+		return fmt.Errorf("validate vtt mutation %s: %w", m.Kind, err)
+	}
 	payloadJSON, err := marshalJSONObject(m.Payload)
 	if err != nil {
 		return fmt.Errorf("marshal vtt mutation payload: %w", err)

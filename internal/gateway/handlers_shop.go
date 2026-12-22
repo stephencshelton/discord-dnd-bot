@@ -15,6 +15,7 @@ import (
 	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
 	"github.com/stephencshelton/discord-dnd-bot/internal/catalog"
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
+	"github.com/stephencshelton/discord-dnd-bot/internal/discordfmt"
 	"github.com/stephencshelton/discord-dnd-bot/internal/logging"
 	"github.com/stephencshelton/discord-dnd-bot/internal/trackers"
 	"github.com/stephencshelton/discord-dnd-bot/internal/vtt"
@@ -30,9 +31,12 @@ const (
 	// shopHistoryLimit bounds how many recent orders /shop history renders.
 	shopHistoryLimit = 15
 
-	// maxShopCategoryCustomIDLen caps the category filter encoded inside a
-	// Discord component custom_id (Discord caps custom_id at 100 chars).
-	maxShopCategoryCustomIDLen = 40
+	// Discord protocol hard caps for interactive components and embeds
+	// (fixed by Discord's API, not deployment tuning knobs).
+	maxShopButtonLabelRunes      = 80
+	maxShopSelectOptionRunes     = 100
+	maxShopEmbedTitleRunes       = 256
+	maxShopCategoryCustomIDRunes = campaignpack.MaxCatalogCategoryLen // 64; keeps "shop:page:recipes:99:<cat>" <= 85 bytes
 )
 
 func (g *Gateway) handleShop(ctx context.Context, ic *ictx) error {
@@ -73,8 +77,14 @@ func (g *Gateway) handleShopBuy(ctx context.Context, ic *ictx) error {
 		return ic.reply(errMsg, true)
 	}
 	key := strings.TrimSpace(ic.optString("item"))
-	msg := g.executePurchase(ctx, camp, pack, ic.userID(), key, "interaction:"+ic.interactionID())
-	return ic.reply(msg, true)
+	msg, auditOrder := g.executePurchase(ctx, camp, pack, ic.userID(), key, "interaction:"+ic.interactionID())
+	if err := ic.reply(msg, true); err != nil {
+		return err
+	}
+	if auditOrder != nil {
+		g.postShopAuditNotice(pack, ic.userID(), "purchased", auditOrder)
+	}
+	return nil
 }
 
 func (g *Gateway) handleShopCraft(ctx context.Context, ic *ictx) error {
@@ -86,8 +96,14 @@ func (g *Gateway) handleShopCraft(ctx context.Context, ic *ictx) error {
 		return ic.reply(errMsg, true)
 	}
 	key := strings.TrimSpace(ic.optString("recipe"))
-	msg := g.executeCraft(ctx, camp, pack, ic.userID(), key, "interaction:"+ic.interactionID())
-	return ic.reply(msg, true)
+	msg, auditOrder := g.executeCraft(ctx, camp, pack, ic.userID(), key, "interaction:"+ic.interactionID())
+	if err := ic.reply(msg, true); err != nil {
+		return err
+	}
+	if auditOrder != nil {
+		g.postShopAuditNotice(pack, ic.userID(), "crafted", auditOrder)
+	}
+	return nil
 }
 
 func (g *Gateway) handleShopHistory(ctx context.Context, ic *ictx) error {
@@ -134,11 +150,17 @@ func (g *Gateway) handleShopButton(ctx context.Context, e *events.ComponentInter
 			Components: &comps,
 		})
 	case "buy":
-		msg := g.executePurchase(ctx, camp, pack, userID, arg1, "component:"+e.ID().String())
+		msg, auditOrder := g.executePurchase(ctx, camp, pack, userID, arg1, "component:"+e.ID().String())
 		_ = e.CreateMessage(discord.MessageCreate{Content: msg, Flags: discord.MessageFlagEphemeral})
+		if auditOrder != nil {
+			g.postShopAuditNotice(pack, userID, "purchased", auditOrder)
+		}
 	case "craft":
-		msg := g.executeCraft(ctx, camp, pack, userID, arg1, "component:"+e.ID().String())
+		msg, auditOrder := g.executeCraft(ctx, camp, pack, userID, arg1, "component:"+e.ID().String())
 		_ = e.CreateMessage(discord.MessageCreate{Content: msg, Flags: discord.MessageFlagEphemeral})
+		if auditOrder != nil {
+			g.postShopAuditNotice(pack, userID, "crafted", auditOrder)
+		}
 	}
 }
 
@@ -175,7 +197,10 @@ func (g *Gateway) handleShopSelectMenu(ctx context.Context, e *events.ComponentI
 		embed := buildRecipeDetailEmbed(selectedKey, spec)
 		comps := []discord.LayoutComponent{
 			discord.NewActionRow(
-				discord.NewSuccessButton("Craft "+spec.Name, fmt.Sprintf("%s:craft:%s", shopComponentPrefix, selectedKey)),
+				discord.NewSuccessButton(
+					discordfmt.Truncate("Craft "+spec.Name, maxShopButtonLabelRunes),
+					fmt.Sprintf("%s:craft:%s", shopComponentPrefix, selectedKey),
+				),
 			),
 		}
 		_ = e.CreateMessage(discord.MessageCreate{
@@ -194,7 +219,10 @@ func (g *Gateway) handleShopSelectMenu(ctx context.Context, e *events.ComponentI
 	embed := buildItemDetailEmbed(selectedKey, spec)
 	comps := []discord.LayoutComponent{
 		discord.NewActionRow(
-			discord.NewSuccessButton("Buy "+spec.Name, fmt.Sprintf("%s:buy:%s", shopComponentPrefix, selectedKey)),
+			discord.NewSuccessButton(
+				discordfmt.Truncate("Buy "+spec.Name, maxShopButtonLabelRunes),
+				fmt.Sprintf("%s:buy:%s", shopComponentPrefix, selectedKey),
+			),
 		),
 	}
 	_ = e.CreateMessage(discord.MessageCreate{
@@ -225,11 +253,11 @@ func (g *Gateway) loadShopCampaign(ctx context.Context, guildID string) (*db.Cam
 	return camp, pack, "", nil
 }
 
-func (g *Gateway) executePurchase(ctx context.Context, camp *db.Campaign, pack *campaignpack.Pack, userID, key, idemKey string) string {
+func (g *Gateway) executePurchase(ctx context.Context, camp *db.Campaign, pack *campaignpack.Pack, userID, key, idemKey string) (string, *db.CatalogOrder) {
 	log := logging.FromContext(ctx, g.logger())
 	spec, ok := pack.Catalog.Items[key]
 	if !ok {
-		return fmt.Sprintf("Item `%s` was not found in the catalog.", key)
+		return fmt.Sprintf("Item `%s` was not found in the catalog.", key), nil
 	}
 	mode := catalog.ApprovalMode(pack)
 	order, created, err := g.store.ExecuteCatalogOrder(ctx, db.CatalogOrderParams{
@@ -252,23 +280,22 @@ func (g *Gateway) executePurchase(ctx context.Context, camp *db.Campaign, pack *
 	})
 	if err != nil {
 		log.Warn("catalog purchase failed", "item_key", key, "user_id", userID, "err", err)
-		return formatCatalogOrderError(spec.Name, err)
+		return formatCatalogOrderError(spec.Name, err), nil
 	}
 	if !created {
-		return fmt.Sprintf("Order for **%s** was already processed (`%s`).", order.ItemName, order.ID)
+		return fmt.Sprintf("Order for **%s** was already processed (`%s`).", order.ItemName, order.ID), nil
 	}
 	if mode == campaignpack.ApprovalModeDMReview {
-		return fmt.Sprintf("📝 Requested **%s** (x%d). Queued for DM approval in `/review-session`.", order.ItemName, order.Quantity)
+		return fmt.Sprintf("📝 Requested **%s** (x%d). Queued for DM approval in `/review-session`.", order.ItemName, order.Quantity), nil
 	}
-	g.postShopAuditNotice(pack, userID, "purchased", order)
-	return fmt.Sprintf("🛒 Purchased **%s** (x%d)! Queued for VTT sheet sync.", order.ItemName, order.Quantity)
+	return fmt.Sprintf("🛒 Purchased **%s** (x%d)! Queued for VTT sheet sync.", order.ItemName, order.Quantity), order
 }
 
-func (g *Gateway) executeCraft(ctx context.Context, camp *db.Campaign, pack *campaignpack.Pack, userID, key, idemKey string) string {
+func (g *Gateway) executeCraft(ctx context.Context, camp *db.Campaign, pack *campaignpack.Pack, userID, key, idemKey string) (string, *db.CatalogOrder) {
 	log := logging.FromContext(ctx, g.logger())
 	spec, ok := pack.Catalog.Recipes[key]
 	if !ok {
-		return fmt.Sprintf("Recipe `%s` was not found in the catalog.", key)
+		return fmt.Sprintf("Recipe `%s` was not found in the catalog.", key), nil
 	}
 	mode := catalog.ApprovalMode(pack)
 	order, created, err := g.store.ExecuteCatalogOrder(ctx, db.CatalogOrderParams{
@@ -292,16 +319,15 @@ func (g *Gateway) executeCraft(ctx context.Context, camp *db.Campaign, pack *cam
 	})
 	if err != nil {
 		log.Warn("catalog craft failed", "recipe_key", key, "user_id", userID, "err", err)
-		return formatCatalogOrderError(spec.Name, err)
+		return formatCatalogOrderError(spec.Name, err), nil
 	}
 	if !created {
-		return fmt.Sprintf("Craft order for **%s** was already processed (`%s`).", order.ItemName, order.ID)
+		return fmt.Sprintf("Craft order for **%s** was already processed (`%s`).", order.ItemName, order.ID), nil
 	}
 	if mode == campaignpack.ApprovalModeDMReview {
-		return fmt.Sprintf("📝 Requested craft of **%s** (x%d). Queued for DM approval in `/review-session`.", order.ItemName, order.Quantity)
+		return fmt.Sprintf("📝 Requested craft of **%s** (x%d). Queued for DM approval in `/review-session`.", order.ItemName, order.Quantity), nil
 	}
-	g.postShopAuditNotice(pack, userID, "crafted", order)
-	return fmt.Sprintf("⚒️ Crafted **%s** (x%d)! Ingredients removed and item queued for VTT sheet sync.", order.ItemName, order.Quantity)
+	return fmt.Sprintf("⚒️ Crafted **%s** (x%d)! Ingredients removed and item queued for VTT sheet sync.", order.ItemName, order.Quantity), order
 }
 
 func (g *Gateway) buildShopPageView(
@@ -361,8 +387,8 @@ func (g *Gateway) buildShopPageView(
 	}
 
 	embed := discord.Embed{
-		Title:       title,
-		Description: strings.TrimSpace(b.String()),
+		Title:       discordfmt.Truncate(title, maxShopEmbedTitleRunes),
+		Description: discordfmt.Truncate(strings.TrimSpace(b.String()), discordfmt.EmbedDescriptionLimit),
 		Color:       shopEmbedColor,
 		Footer: &discord.EmbedFooter{
 			Text: fmt.Sprintf("Page %d/%d · %d total", page.PageIndex+1, page.TotalPages, page.TotalItems),
@@ -373,9 +399,12 @@ func (g *Gateway) buildShopPageView(
 	if len(page.Entries) > 0 {
 		opts := make([]discord.StringSelectMenuOption, 0, len(page.Entries))
 		for _, entry := range page.Entries {
-			opt := discord.NewStringSelectMenuOption(entry.Name, entry.Key)
+			opt := discord.NewStringSelectMenuOption(
+				discordfmt.Truncate(entry.Name, maxShopSelectOptionRunes),
+				entry.Key,
+			)
 			if costs := formatEntryCosts(entry); costs != "" {
-				opt = opt.WithDescription(costs)
+				opt = opt.WithDescription(discordfmt.Truncate(costs, maxShopSelectOptionRunes))
 			}
 			opts = append(opts, opt)
 		}
@@ -388,10 +417,7 @@ func (g *Gateway) buildShopPageView(
 		))
 	}
 
-	catSlug := category
-	if len(catSlug) > maxShopCategoryCustomIDLen {
-		catSlug = catSlug[:maxShopCategoryCustomIDLen]
-	}
+	catSlug := truncateRunesUTF8(category, maxShopCategoryCustomIDRunes)
 	prevBtn := discord.NewSecondaryButton("◀ Prev", fmt.Sprintf("%s:page:%s:%d:%s", shopComponentPrefix, tab, page.PageIndex-1, catSlug)).
 		WithDisabled(page.PageIndex <= 0)
 	nextBtn := discord.NewSecondaryButton("Next ▶", fmt.Sprintf("%s:page:%s:%d:%s", shopComponentPrefix, tab, page.PageIndex+1, catSlug)).
@@ -477,7 +503,10 @@ func buildRecipeDetailEmbed(key string, spec campaignpack.CatalogRecipeSpec) dis
 }
 
 func formatAvailableBalances(snap *vtt.SheetSnapshot, debits map[string]int64) string {
-	if snap == nil || len(snap.Currencies) == 0 {
+	if snap == nil {
+		return "*No synced VTT character sheet linked to your Discord account yet.*\n"
+	}
+	if len(snap.Currencies) == 0 {
 		return fmt.Sprintf("**Character:** %s (no currencies on synced sheet)\n", snap.Name)
 	}
 	keys := make([]string, 0, len(snap.Currencies))
@@ -545,6 +574,17 @@ func normalizeShopTab(tab string) string {
 		return "recipes"
 	}
 	return "items"
+}
+
+func truncateRunesUTF8(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes])
 }
 
 func parseShopCustomID(id string) (action, arg1, arg2, arg3 string, ok bool) {

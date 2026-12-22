@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/google/uuid"
+
 	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
 	"github.com/stephencshelton/discord-dnd-bot/internal/vtt"
 )
@@ -183,10 +185,11 @@ func CheckStockLimits(stockLimit, perPlayerLimit, globalUsed, playerUsed int) er
 	return nil
 }
 
-// ValidateRecipeInputs checks that snap.Inventory contains at least the
-// required quantity of every recipe input (matching item names case-insensitively
-// and summing quantities across split inventory stacks).
-func ValidateRecipeInputs(snap *vtt.SheetSnapshot, inputs []campaignpack.RecipeInputSpec) error {
+// ValidateRecipeInputs checks that snap.Inventory (minus any already-reserved
+// pendingRemoved quantities from in-flight remove_item outbox mutations)
+// contains at least the required quantity of every recipe input. Item names are
+// matched case-insensitively and duplicate input entries are summed.
+func ValidateRecipeInputs(snap *vtt.SheetSnapshot, inputs []campaignpack.RecipeInputSpec, pendingRemoved map[string]int64) error {
 	if len(inputs) == 0 {
 		return nil
 	}
@@ -200,15 +203,116 @@ func ValidateRecipeInputs(snap *vtt.SheetSnapshot, inputs []campaignpack.RecipeI
 			have[key] += it.Quantity
 		}
 	}
-	var missing []string
+	for k, rem := range pendingRemoved {
+		key := strings.ToLower(strings.TrimSpace(k))
+		if key != "" && rem > 0 {
+			have[key] -= rem
+			if have[key] < 0 {
+				have[key] = 0
+			}
+		}
+	}
+
+	need := make(map[string]int64, len(inputs))
+	displayName := make(map[string]string, len(inputs))
+	order := make([]string, 0, len(inputs))
 	for _, req := range inputs {
 		key := strings.ToLower(strings.TrimSpace(req.Name))
-		if have[key] < req.Quantity {
-			missing = append(missing, fmt.Sprintf("%s (need %d, have %d)", req.Name, req.Quantity, have[key]))
+		if _, seen := need[key]; !seen {
+			order = append(order, key)
+			displayName[key] = req.Name
+		}
+		need[key] += req.Quantity
+	}
+
+	var missing []string
+	for _, key := range order {
+		if have[key] < need[key] {
+			missing = append(missing, fmt.Sprintf("%s (need %d, have %d)", displayName[key], need[key], have[key]))
 		}
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("%w: %s", ErrMissingIngredients, strings.Join(missing, ", "))
 	}
 	return nil
+}
+
+// OrderMutationSpec carries the validated fields needed to build VTT outbox
+// mutations for an auto-approved catalog purchase or craft.
+type OrderMutationSpec struct {
+	OrderID         uuid.UUID
+	CampaignID      uuid.UUID
+	ExternalActorID string
+	UserID          string
+	OrderKind       OrderKind
+	ItemKey         string
+	ItemName        string
+	CurrencyKey     string
+	CurrencyCost    int64
+	Inputs          []campaignpack.RecipeInputSpec
+	OutputItemRef   string
+	OutputQuantity  int
+	CorrelationID   string
+}
+
+// BuildOrderMutations constructs and validates (via vtt.ValidateMutation) all
+// idempotent VTT outbox mutations for an auto-approved catalog order. Every
+// grant_item and remove_item mutation includes the required payload.name field.
+func BuildOrderMutations(spec OrderMutationSpec) ([]vtt.Mutation, error) {
+	if spec.OutputQuantity < 1 {
+		spec.OutputQuantity = 1
+	}
+	muts := make([]vtt.Mutation, 0, 2+len(spec.Inputs))
+	if spec.CurrencyCost > 0 {
+		muts = append(muts, vtt.Mutation{
+			CampaignID:      spec.CampaignID,
+			ExternalActorID: spec.ExternalActorID,
+			DiscordUserID:   spec.UserID,
+			Kind:            vtt.MutationAdjustCurrency,
+			CurrencyKey:     spec.CurrencyKey,
+			CurrencyDelta:   -spec.CurrencyCost,
+			Payload: map[string]any{
+				"currency": spec.CurrencyKey,
+				"delta":    -spec.CurrencyCost,
+				"reason":   fmt.Sprintf("catalog %s %s", spec.OrderKind, spec.ItemKey),
+			},
+			IdempotencyKey: fmt.Sprintf("order:%s:currency", spec.OrderID),
+			CorrelationID:  spec.CorrelationID,
+		})
+	}
+	for idx, in := range spec.Inputs {
+		muts = append(muts, vtt.Mutation{
+			CampaignID:      spec.CampaignID,
+			ExternalActorID: spec.ExternalActorID,
+			DiscordUserID:   spec.UserID,
+			Kind:            vtt.MutationRemoveItem,
+			Payload: map[string]any{
+				"name":     in.Name,
+				"quantity": in.Quantity,
+				"reason":   fmt.Sprintf("catalog craft %s", spec.ItemKey),
+			},
+			IdempotencyKey: fmt.Sprintf("order:%s:remove:%d", spec.OrderID, idx),
+			CorrelationID:  spec.CorrelationID,
+		})
+	}
+	muts = append(muts, vtt.Mutation{
+		CampaignID:      spec.CampaignID,
+		ExternalActorID: spec.ExternalActorID,
+		DiscordUserID:   spec.UserID,
+		Kind:            vtt.MutationGrantItem,
+		Payload: map[string]any{
+			"name":     spec.ItemName,
+			"item_ref": spec.OutputItemRef,
+			"quantity": spec.OutputQuantity,
+			"reason":   fmt.Sprintf("catalog %s %s", spec.OrderKind, spec.ItemKey),
+		},
+		IdempotencyKey: fmt.Sprintf("order:%s:grant", spec.OrderID),
+		CorrelationID:  spec.CorrelationID,
+	})
+	for i, m := range muts {
+		if err := vtt.ValidateMutation(m); err != nil {
+			return nil, fmt.Errorf("validate catalog mutation[%d] (%s): %w", i, m.Kind, err)
+		}
+	}
+	return muts, nil
 }

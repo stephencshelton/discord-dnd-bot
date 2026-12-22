@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/catalog"
+	"github.com/stephencshelton/discord-dnd-bot/internal/discordfmt"
 	"github.com/stephencshelton/discord-dnd-bot/internal/trackers"
 	"github.com/stephencshelton/discord-dnd-bot/internal/vtt"
 )
@@ -40,6 +42,32 @@ func TestFormatAvailableBalancesAccountsForPendingDebits(t *testing.T) {
 	out := formatAvailableBalances(snap, debits)
 	if !strings.Contains(out, "60 gold") || !strings.Contains(out, "25 silver") {
 		t.Fatalf("formatAvailableBalances = %q, want 60 gold and 25 silver", out)
+	}
+	// Nil snapshot must never panic.
+	if nilOut := formatAvailableBalances(nil, nil); !strings.Contains(nilOut, "No synced VTT") {
+		t.Fatalf("formatAvailableBalances(nil) = %q", nilOut)
+	}
+}
+
+// TestShopDiscordLengthAndUTF8Bounds verifies button labels, select option
+// descriptions, embed titles, and UTF-8 category custom_ids stay strictly
+// within Discord API limits.
+func TestShopDiscordLengthAndUTF8Bounds(t *testing.T) {
+	longName := strings.Repeat("A", 100)
+	if n := utf8.RuneCountInString(discordfmt.Truncate("Craft "+longName, maxShopButtonLabelRunes)); n > maxShopButtonLabelRunes {
+		t.Errorf("button label runes = %d, want <= %d", n, maxShopButtonLabelRunes)
+	}
+	longCosts := strings.Repeat("x", 64) + " + " + strings.Repeat("y", 64)
+	if n := utf8.RuneCountInString(discordfmt.Truncate(longCosts, maxShopSelectOptionRunes)); n > maxShopSelectOptionRunes {
+		t.Errorf("select option description runes = %d, want <= %d", n, maxShopSelectOptionRunes)
+	}
+	multiByteCat := strings.Repeat("é", 70)
+	slug := truncateRunesUTF8(multiByteCat, maxShopCategoryCustomIDRunes)
+	if !utf8.ValidString(slug) {
+		t.Errorf("truncateRunesUTF8 produced invalid UTF-8")
+	}
+	if n := utf8.RuneCountInString(slug); n != maxShopCategoryCustomIDRunes {
+		t.Errorf("slug runes = %d, want %d", n, maxShopCategoryCustomIDRunes)
 	}
 }
 

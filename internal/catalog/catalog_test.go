@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
+
 	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
 	"github.com/stephencshelton/discord-dnd-bot/internal/vtt"
 )
@@ -67,18 +69,20 @@ func TestCheckStockLimits(t *testing.T) {
 }
 
 // TestValidateRecipeInputs verifies case-insensitive ingredient matching,
-// summing across split inventory stacks, and clear missing-ingredient errors.
+// summing across split inventory stacks, duplicate recipe input aggregation,
+// pending remove_item subtraction, and clear missing-ingredient errors.
 func TestValidateRecipeInputs(t *testing.T) {
 	inputs := []campaignpack.RecipeInputSpec{
-		{Name: "Iron Ingot", Quantity: 3},
+		{Name: "Iron Ingot", Quantity: 2},
+		{Name: "iron ingot", Quantity: 1}, // duplicate entry -> total 3 needed
 		{Name: "Leather Strip", Quantity: 2},
 	}
 
-	if err := ValidateRecipeInputs(nil, inputs); !errors.Is(err, ErrNoSyncedSheet) {
+	if err := ValidateRecipeInputs(nil, inputs, nil); !errors.Is(err, ErrNoSyncedSheet) {
 		t.Fatalf("nil snapshot err = %v, want ErrNoSyncedSheet", err)
 	}
 
-	// Split stacks of "iron ingot" (2 + 1 = 3) satisfy requirement of 3.
+	// Split stacks of "iron ingot" (2 + 1 = 3) satisfy combined requirement of 3.
 	okSnap := &vtt.SheetSnapshot{
 		Name: "Grog",
 		Inventory: []vtt.InventoryItem{
@@ -87,8 +91,13 @@ func TestValidateRecipeInputs(t *testing.T) {
 			{Name: "Leather Strip", Quantity: 2},
 		},
 	}
-	if err := ValidateRecipeInputs(okSnap, inputs); err != nil {
+	if err := ValidateRecipeInputs(okSnap, inputs, nil); err != nil {
 		t.Fatalf("valid split-stack inventory rejected: %v", err)
+	}
+
+	// Pending remove_item reservation of 1 Iron Ingot leaves only 2 available -> rejected.
+	if err := ValidateRecipeInputs(okSnap, inputs, map[string]int64{"iron ingot": 1}); !errors.Is(err, ErrMissingIngredients) {
+		t.Fatalf("pending-removed shortage err = %v, want ErrMissingIngredients", err)
 	}
 
 	shortSnap := &vtt.SheetSnapshot{
@@ -97,12 +106,52 @@ func TestValidateRecipeInputs(t *testing.T) {
 			{Name: "Iron Ingot", Quantity: 1},
 		},
 	}
-	err := ValidateRecipeInputs(shortSnap, inputs)
+	err := ValidateRecipeInputs(shortSnap, inputs, nil)
 	if !errors.Is(err, ErrMissingIngredients) {
 		t.Fatalf("short inventory err = %v, want ErrMissingIngredients", err)
 	}
 	if !strings.Contains(err.Error(), "Iron Ingot") || !strings.Contains(err.Error(), "Leather Strip") {
 		t.Fatalf("missing ingredients error should name both short items: %v", err)
+	}
+}
+
+// TestBuildOrderMutationsPassesVTTValidation verifies every mutation emitted
+// for a catalog purchase/craft (adjust_currency, remove_item, grant_item)
+// satisfies vtt.ValidateMutation including required payload.name fields.
+func TestBuildOrderMutationsPassesVTTValidation(t *testing.T) {
+	orderID := uuid.New()
+	muts, err := BuildOrderMutations(OrderMutationSpec{
+		OrderID:         orderID,
+		CampaignID:      uuid.New(),
+		ExternalActorID: "actor-1",
+		UserID:          "user-1",
+		OrderKind:       OrderKindCraft,
+		ItemKey:         "iron_dagger",
+		ItemName:        "Iron Dagger",
+		CurrencyKey:     "gold",
+		CurrencyCost:    10,
+		Inputs: []campaignpack.RecipeInputSpec{
+			{Name: "Iron Ingot", Quantity: 2},
+		},
+		OutputItemRef:  "item.iron_dagger",
+		OutputQuantity: 1,
+	})
+	if err != nil {
+		t.Fatalf("BuildOrderMutations unexpected error: %v", err)
+	}
+	if len(muts) != 3 {
+		t.Fatalf("len(muts) = %d, want 3 (currency + remove + grant)", len(muts))
+	}
+	for i, m := range muts {
+		if err := vtt.ValidateMutation(m); err != nil {
+			t.Errorf("muts[%d] (%s) failed vtt.ValidateMutation: %v", i, m.Kind, err)
+		}
+	}
+	if got := muts[1].Payload["name"]; got != "Iron Ingot" {
+		t.Errorf("remove_item payload.name = %v, want Iron Ingot", got)
+	}
+	if got := muts[2].Payload["name"]; got != "Iron Dagger" {
+		t.Errorf("grant_item payload.name = %v, want Iron Dagger", got)
 	}
 }
 
