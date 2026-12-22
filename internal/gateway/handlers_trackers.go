@@ -106,8 +106,8 @@ func (g *Gateway) clockSet(ctx context.Context, ic *ictx, guildID string) error 
 
 	ephemeral := saved.Visibility == trackers.VisibilityDMOnly
 	return ic.reply(fmt.Sprintf(
-		"Saved clock **%s** (`%s`): **%d/%d** %s (%s, %s).",
-		saved.Label, saved.Key, saved.CurrentValue, saved.MaxValue, saved.Unit, saved.Direction, saved.Visibility,
+		"Saved clock **%s** (`%s`): %s (%s, %s).",
+		saved.Label, saved.Key, formatClockValue(saved), saved.Direction, saved.Visibility,
 	), ephemeral)
 }
 
@@ -140,8 +140,8 @@ func (g *Gateway) clockTick(ctx context.Context, ic *ictx, guildID string) error
 	}
 
 	ephemeral := updated.Visibility == trackers.VisibilityDMOnly
-	msg := fmt.Sprintf("Updated **%s** (`%s`) by `%+d` -> **%d/%d** %s.",
-		updated.Label, updated.Key, delta, updated.CurrentValue, updated.MaxValue, updated.Unit)
+	msg := fmt.Sprintf("Updated **%s** (`%s`) by `%+d` -> %s.",
+		updated.Label, updated.Key, delta, formatClockValue(updated))
 	if reason != "" {
 		msg += fmt.Sprintf(" (%s)", reason)
 	}
@@ -173,8 +173,8 @@ func (g *Gateway) clockReset(ctx context.Context, ic *ictx, guildID string) erro
 	}
 
 	ephemeral := updated.Visibility == trackers.VisibilityDMOnly
-	msg := fmt.Sprintf("Reset **%s** (`%s`) to **%d/%d** %s.",
-		updated.Label, updated.Key, updated.CurrentValue, updated.MaxValue, updated.Unit)
+	msg := fmt.Sprintf("Reset **%s** (`%s`) to %s.",
+		updated.Label, updated.Key, formatClockValue(updated))
 	if reason != "" {
 		msg += fmt.Sprintf(" (%s)", reason)
 	}
@@ -273,60 +273,23 @@ func (g *Gateway) meterAdjust(ctx context.Context, ic *ictx, guildID string) err
 		maxPtr = &iv
 	}
 
-	existing, err := g.store.GetCharacterTracker(ctx, c.ID, pc.ID, key)
-	if errors.Is(err, trackers.ErrNotFound) {
-		label := labelOpt
-		if label == "" {
-			label = key
-		}
-		_, err = g.store.UpsertCharacterTracker(ctx, trackers.CharacterTracker{
-			CampaignID:  c.ID,
-			CharacterID: pc.ID,
-			Key:         key,
-			Label:       label,
-			Value:       0,
-			MinValue:    minPtr,
-			MaxValue:    maxPtr,
-			VTTMeterKey: vttKeyOpt,
-		})
-		if err != nil {
-			if errors.Is(err, trackers.ErrInvalidInput) || errors.Is(err, trackers.ErrOutOfBounds) {
-				return ic.reply(fmt.Sprintf("Invalid meter settings: %v", err), true)
-			}
-			return err
-		}
-	} else if err != nil {
-		return err
-	} else if labelOpt != "" || minPtr != nil || maxPtr != nil || vttKeyOpt != "" {
-		// Apply any updated metadata/bounds while preserving the current value
-		// before the atomic delta transaction runs.
-		upd := *existing
-		if labelOpt != "" {
-			upd.Label = labelOpt
-		}
-		if minPtr != nil {
-			upd.MinValue = minPtr
-		}
-		if maxPtr != nil {
-			upd.MaxValue = maxPtr
-		}
-		if vttKeyOpt != "" {
-			upd.VTTMeterKey = vttKeyOpt
-		}
-		if _, err := g.store.UpsertCharacterTracker(ctx, upd); err != nil {
-			if errors.Is(err, trackers.ErrInvalidInput) || errors.Is(err, trackers.ErrOutOfBounds) {
-				return ic.reply(fmt.Sprintf("Invalid meter settings: %v", err), true)
-			}
-			return err
-		}
-	}
-
 	idemKey := fmt.Sprintf("discord:meter:adjust:%s", ic.interactionID())
 	corrID := logging.CorrelationIDFromContext(ctx)
-	updated, _, err := g.store.AdjustCharacterTracker(
-		ctx, c.ID, pc.ID, key, delta,
-		ic.userID(), trackerSourceDiscord, reason, idemKey, corrID,
-	)
+	updated, _, err := g.store.UpsertAndAdjustCharacterTracker(ctx, db.TrackerUpsertAdjustParams{
+		CampaignID:     c.ID,
+		CharacterID:    pc.ID,
+		Key:            key,
+		Label:          labelOpt,
+		MinValue:       minPtr,
+		MaxValue:       maxPtr,
+		VTTMeterKey:    vttKeyOpt,
+		Delta:          delta,
+		ActorUserID:    ic.userID(),
+		Source:         trackerSourceDiscord,
+		Reason:         reason,
+		IdempotencyKey: idemKey,
+		CorrelationID:  corrID,
+	})
 	if err != nil {
 		if errors.Is(err, trackers.ErrOutOfBounds) || errors.Is(err, trackers.ErrInvalidInput) {
 			return ic.reply(fmt.Sprintf("Cannot adjust `%s` for **%s** by %+d: %v", key, pc.Name, delta, err), true)
@@ -340,6 +303,17 @@ func (g *Gateway) meterAdjust(ctx context.Context, ic *ictx, guildID string) err
 		msg += fmt.Sprintf(" (%s)", reason)
 	}
 	return ic.reply(msg, false)
+}
+
+func formatClockValue(c *trackers.Clock) string {
+	unit := strings.TrimSpace(c.Unit)
+	if unit == "" {
+		unit = trackers.DefaultClockUnit
+	}
+	if c.MaxValue > 0 {
+		return fmt.Sprintf("**%d/%d** %s", c.CurrentValue, c.MaxValue, unit)
+	}
+	return fmt.Sprintf("**%d** %s", c.CurrentValue, unit)
 }
 
 func hasDMOnlyClocks(clocks []trackers.Clock) bool {

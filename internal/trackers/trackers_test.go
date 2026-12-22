@@ -234,6 +234,83 @@ func TestResetTargetValue(t *testing.T) {
 	}
 }
 
+// TestCheckedSubInt64 guards ResetClock's delta calculation against int64
+// subtraction overflow (specifically 0 - math.MinInt64).
+func TestCheckedSubInt64(t *testing.T) {
+	got, err := CheckedSubInt64(8, 3)
+	if err != nil || got != 5 {
+		t.Fatalf("8 - 3 = (%d, %v), want (5, nil)", got, err)
+	}
+	got, err = CheckedSubInt64(-1, math.MinInt64)
+	if err != nil || got != math.MaxInt64 {
+		t.Fatalf("-1 - MinInt64 = (%d, %v), want (MaxInt64, nil)", got, err)
+	}
+	if _, err := CheckedSubInt64(0, math.MinInt64); !errors.Is(err, ErrOutOfBounds) {
+		t.Fatalf("0 - MinInt64 err = %v, want ErrOutOfBounds", err)
+	}
+	if _, err := CheckedSubInt64(math.MinInt64, 1); !errors.Is(err, ErrOutOfBounds) {
+		t.Fatalf("MinInt64 - 1 err = %v, want ErrOutOfBounds", err)
+	}
+	if _, err := CheckedSubInt64(math.MaxInt64, -1); !errors.Is(err, ErrOutOfBounds) {
+		t.Fatalf("MaxInt64 - (-1) err = %v, want ErrOutOfBounds", err)
+	}
+}
+
+// TestPrepareTrackerAdjustment guards atomic create-or-update tracker math:
+// first-time creation with min > 0 validates against the post-delta value,
+// out-of-bounds deltas fail before persistence, and updates merge optional
+// fields without clobbering the locked value.
+func TestPrepareTrackerAdjustment(t *testing.T) {
+	// First-time creation with min=1, delta=5 -> valid post-delta value 5.
+	created, err := PrepareTrackerAdjustment(nil, CharacterTracker{
+		Key:      "tier",
+		MinValue: int64Ptr(1),
+		MaxValue: int64Ptr(10),
+	}, 5)
+	if err != nil {
+		t.Fatalf("first-time creation with min=1, delta=5 failed: %v", err)
+	}
+	if created.Value != 5 || created.Label != "tier" {
+		t.Fatalf("created = %+v, want Value=5 Label=tier", created)
+	}
+
+	// First-time creation with min=10, delta=5 -> ErrOutOfBounds (no row created).
+	if _, err := PrepareTrackerAdjustment(nil, CharacterTracker{
+		Key:      "tier",
+		MinValue: int64Ptr(10),
+	}, 5); !errors.Is(err, ErrOutOfBounds) {
+		t.Fatalf("first-time creation below min err = %v, want ErrOutOfBounds", err)
+	}
+
+	// Existing tracker: merge optional label/bounds while applying delta to existing.Value.
+	existing := &CharacterTracker{
+		Key:      "stress",
+		Label:    "Stress",
+		Value:    4,
+		MinValue: int64Ptr(0),
+		MaxValue: int64Ptr(9),
+	}
+	updated, err := PrepareTrackerAdjustment(existing, CharacterTracker{
+		Key:         "stress",
+		VTTMeterKey: "system.stress",
+	}, 2)
+	if err != nil {
+		t.Fatalf("existing tracker update failed: %v", err)
+	}
+	if updated.Value != 6 || updated.Label != "Stress" || updated.VTTMeterKey != "system.stress" {
+		t.Fatalf("updated = %+v, want Value=6 Label=Stress VTTMeterKey=system.stress", updated)
+	}
+
+	// Inverted bounds return ErrInvalidInput.
+	if _, err := PrepareTrackerAdjustment(existing, CharacterTracker{
+		Key:      "stress",
+		MinValue: int64Ptr(10),
+		MaxValue: int64Ptr(5),
+	}, 0); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("inverted bounds err = %v, want ErrInvalidInput", err)
+	}
+}
+
 // TestFormatClockStatus verifies DM-only visibility filtering and progress bar
 // rendering.
 func TestFormatClockStatus(t *testing.T) {

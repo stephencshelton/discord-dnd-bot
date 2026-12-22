@@ -105,3 +105,16 @@ func TestHasDMOnlyClocks(t *testing.T) {
 		t.Error("expected true when a dm_only clock is present")
 	}
 }
+
+// TestFormatClockValue verifies that open-ended clocks (MaxValue == 0) render
+// without a misleading "/0" denominator, matching FormatClockStatus.
+func TestFormatClockValue(t *testing.T) {
+	bounded := &trackers.Clock{CurrentValue: 3, MaxValue: 6, Unit: "segments"}
+	if got := formatClockValue(bounded); got != "**3/6** segments" {
+		t.Errorf("bounded formatClockValue = %q, want %q", got, "**3/6** segments")
+	}
+	openEnded := &trackers.Clock{CurrentValue: 3, MaxValue: 0, Unit: "days"}
+	if got := formatClockValue(openEnded); got != "**3** days" {
+		t.Errorf("open-ended formatClockValue = %q, want %q", got, "**3** days")
+	}
+}

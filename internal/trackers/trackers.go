@@ -255,6 +255,69 @@ func ResetTargetValue(c Clock) int64 {
 	return c.MaxValue
 }
 
+// CheckedSubInt64 computes a - b and returns ErrOutOfBounds if the result
+// overflows int64 (for example, 0 - math.MinInt64).
+func CheckedSubInt64(a, b int64) (int64, error) {
+	if (b < 0 && a > math.MaxInt64+b) || (b > 0 && a < math.MinInt64+b) {
+		return 0, fmt.Errorf("%w: subtraction %d - %d overflows int64", ErrOutOfBounds, a, b)
+	}
+	return a - b, nil
+}
+
+// PrepareTrackerAdjustment computes the next persisted CharacterTracker state
+// for an atomic create-or-update adjustment. When existing is nil, a new
+// tracker is initialized from base starting at value 0 (with Label defaulting
+// to Key) and delta is applied before validating bounds — so first-time
+// creation with min > 0 and a valid delta succeeds without ever persisting an
+// out-of-bounds value=0 row. When existing is non-nil, only non-empty/non-nil
+// metadata/bound fields from base are merged onto existing before applying
+// delta to existing.Value.
+func PrepareTrackerAdjustment(existing *CharacterTracker, base CharacterTracker, delta int64) (CharacterTracker, error) {
+	var candidate CharacterTracker
+	if existing == nil {
+		candidate = base
+		candidate.Key = strings.TrimSpace(base.Key)
+		candidate.Label = strings.TrimSpace(base.Label)
+		if candidate.Label == "" {
+			candidate.Label = candidate.Key
+		}
+		candidate.VTTMeterKey = strings.TrimSpace(base.VTTMeterKey)
+		candidate.Value = 0
+	} else {
+		candidate = *existing
+		if lbl := strings.TrimSpace(base.Label); lbl != "" {
+			candidate.Label = lbl
+		}
+		if base.MinValue != nil {
+			candidate.MinValue = base.MinValue
+		}
+		if base.MaxValue != nil {
+			candidate.MaxValue = base.MaxValue
+		}
+		if vttKey := strings.TrimSpace(base.VTTMeterKey); vttKey != "" {
+			candidate.VTTMeterKey = vttKey
+		}
+	}
+
+	// Validate min <= max before applying delta so an inverted bound reports
+	// ErrInvalidInput rather than a misleading bounds error.
+	if candidate.MinValue != nil && candidate.MaxValue != nil && *candidate.MinValue > *candidate.MaxValue {
+		return CharacterTracker{}, fmt.Errorf("%w: tracker min_value (%d) exceeds max_value (%d)",
+			ErrInvalidInput, *candidate.MinValue, *candidate.MaxValue)
+	}
+
+	nextVal, err := ApplyTrackerDelta(candidate, delta)
+	if err != nil {
+		return CharacterTracker{}, err
+	}
+	candidate.Value = nextVal
+
+	if err := ValidateCharacterTracker(candidate); err != nil {
+		return CharacterTracker{}, err
+	}
+	return candidate, nil
+}
+
 // FormatClockStatus renders a Discord-friendly status listing of clocks.
 // Clocks with VisibilityDMOnly are omitted unless includeDMOnly is true.
 func FormatClockStatus(clocks []Clock, includeDMOnly bool) string {

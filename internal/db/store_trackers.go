@@ -332,7 +332,10 @@ func (s *Store) ResetClock(
 	}
 
 	target := trackers.ResetTargetValue(*clock)
-	delta := target - clock.CurrentValue
+	delta, err := trackers.CheckedSubInt64(target, clock.CurrentValue)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	updated, err := scanClock(tx.QueryRow(ctx,
 		`UPDATE campaign_clocks
@@ -549,6 +552,176 @@ func (s *Store) AdjustCharacterTracker(
 	return updated, entry, nil
 }
 
+// TrackerUpsertAdjustParams describes an atomic create-or-update adjustment to
+// a character tracker. Optional metadata/bound fields (Label, MinValue,
+// MaxValue, VTTMeterKey) are applied on creation or merged onto an existing
+// tracker when non-empty/non-nil.
+type TrackerUpsertAdjustParams struct {
+	CampaignID     uuid.UUID
+	CharacterID    uuid.UUID
+	Key            string
+	Label          string
+	MinValue       *int64
+	MaxValue       *int64
+	VTTMeterKey    string
+	Delta          int64
+	ActorUserID    string
+	Source         string
+	Reason         string
+	IdempotencyKey string
+	CorrelationID  string
+}
+
+// UpsertAndAdjustCharacterTracker atomically creates (if absent) or updates a
+// character tracker, applies delta, writes an idempotent tracker_ledger entry,
+// and — when vtt_meter_key is set and the character has a synced VTT snapshot —
+// enqueues an idempotent vtt.MutationAdjustMeter inside the same transaction.
+//
+// Locking the parent player_characters row FOR UPDATE serializes concurrent
+// first-time creations, adjustments, and idempotent retries for the character
+// under READ COMMITTED isolation without ever overwriting a concurrent value or
+// leaving an orphaned row when bounds validation fails.
+func (s *Store) UpsertAndAdjustCharacterTracker(
+	ctx context.Context,
+	p TrackerUpsertAdjustParams,
+) (*trackers.CharacterTracker, *trackers.LedgerEntry, error) {
+	key := strings.TrimSpace(p.Key)
+	idempotencyKey := strings.TrimSpace(p.IdempotencyKey)
+	if key == "" {
+		return nil, nil, fmt.Errorf("%w: tracker key is required", trackers.ErrInvalidInput)
+	}
+	if idempotencyKey == "" {
+		return nil, nil, fmt.Errorf("%w: idempotency_key is required", trackers.ErrInvalidInput)
+	}
+
+	tx, err := s.db.Pool.Begin(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("begin upsert and adjust tracker tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Lock the parent character row FIRST to serialize concurrent creates,
+	// updates, and retries with the same idempotency_key.
+	var discordUserID string
+	err = tx.QueryRow(ctx,
+		`SELECT COALESCE(discord_user_id, '')
+		 FROM player_characters
+		 WHERE id = $1 AND campaign_id = $2
+		 FOR UPDATE`,
+		p.CharacterID, p.CampaignID).Scan(&discordUserID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil, trackers.ErrNotFound
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("lock character for tracker adjust: %w", err)
+	}
+
+	// Idempotency check AFTER acquiring the character lock.
+	existingEntry, err := scanTrackerLedgerEntry(tx.QueryRow(ctx,
+		`SELECT `+trackerLedgerCols+`
+		 FROM tracker_ledger
+		 WHERE campaign_id = $1 AND idempotency_key = $2`,
+		p.CampaignID, idempotencyKey))
+	if err == nil {
+		cur, ferr := scanCharacterTracker(tx.QueryRow(ctx,
+			`SELECT `+characterTrackerCols+`
+			 FROM character_trackers
+			 WHERE campaign_id = $1 AND character_id = $2 AND key = $3`,
+			p.CampaignID, p.CharacterID, key))
+		if ferr != nil {
+			return nil, nil, fmt.Errorf("fetch tracker for idempotent replay: %w", ferr)
+		}
+		if cerr := tx.Commit(ctx); cerr != nil {
+			return nil, nil, fmt.Errorf("commit idempotent upsert adjust tracker tx: %w", cerr)
+		}
+		return cur, existingEntry, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil, fmt.Errorf("check existing tracker ledger entry: %w", err)
+	}
+
+	existingTr, err := scanCharacterTracker(tx.QueryRow(ctx,
+		`SELECT `+characterTrackerCols+`
+		 FROM character_trackers
+		 WHERE campaign_id = $1 AND character_id = $2 AND key = $3
+		 FOR UPDATE`,
+		p.CampaignID, p.CharacterID, key))
+	if errors.Is(err, pgx.ErrNoRows) {
+		existingTr = nil
+	} else if err != nil {
+		return nil, nil, fmt.Errorf("lock existing character tracker: %w", err)
+	}
+
+	base := trackers.CharacterTracker{
+		CampaignID:  p.CampaignID,
+		CharacterID: p.CharacterID,
+		Key:         key,
+		Label:       p.Label,
+		MinValue:    p.MinValue,
+		MaxValue:    p.MaxValue,
+		VTTMeterKey: p.VTTMeterKey,
+	}
+	candidate, err := trackers.PrepareTrackerAdjustment(existingTr, base, p.Delta)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var updated *trackers.CharacterTracker
+	if existingTr == nil {
+		updated, err = scanCharacterTracker(tx.QueryRow(ctx,
+			`INSERT INTO character_trackers
+			   (campaign_id, character_id, key, label, value, min_value, max_value, vtt_meter_key)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			 RETURNING `+characterTrackerCols,
+			candidate.CampaignID, candidate.CharacterID, candidate.Key, candidate.Label,
+			candidate.Value, candidate.MinValue, candidate.MaxValue, candidate.VTTMeterKey))
+		if err != nil {
+			return nil, nil, fmt.Errorf("insert character tracker: %w", err)
+		}
+	} else {
+		updated, err = scanCharacterTracker(tx.QueryRow(ctx,
+			`UPDATE character_trackers
+			 SET label = $1,
+			     value = $2,
+			     min_value = $3,
+			     max_value = $4,
+			     vtt_meter_key = $5,
+			     updated_at = now()
+			 WHERE id = $6
+			 RETURNING `+characterTrackerCols,
+			candidate.Label, candidate.Value, candidate.MinValue, candidate.MaxValue,
+			candidate.VTTMeterKey, existingTr.ID))
+		if err != nil {
+			return nil, nil, fmt.Errorf("update character tracker: %w", err)
+		}
+	}
+
+	cleanReason := trimReason(p.Reason)
+	entry, err := scanTrackerLedgerEntry(tx.QueryRow(ctx,
+		`INSERT INTO tracker_ledger
+		   (campaign_id, target_kind, target_key, character_id, actor_user_id,
+		    source, delta, resulting_value, reason, idempotency_key)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		 RETURNING `+trackerLedgerCols,
+		p.CampaignID, string(trackers.TargetKindCharacterTracker), key, p.CharacterID,
+		strings.TrimSpace(p.ActorUserID), strings.TrimSpace(p.Source),
+		p.Delta, updated.Value, cleanReason, idempotencyKey))
+	if err != nil {
+		return nil, nil, fmt.Errorf("insert character tracker ledger entry: %w", err)
+	}
+
+	if vttMeter := strings.TrimSpace(updated.VTTMeterKey); vttMeter != "" && strings.TrimSpace(discordUserID) != "" {
+		if err := enqueueTrackerVTTMeterForUserTx(ctx, tx, p.CampaignID, discordUserID, vttMeter, p.Delta, updated.Value, cleanReason, idempotencyKey, p.CorrelationID); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, nil, fmt.Errorf("commit upsert and adjust tracker tx: %w", err)
+	}
+	return updated, entry, nil
+}
+
 // enqueueTrackerVTTMeterTx enqueues an idempotent VTT adjust_meter outbox
 // mutation within the caller's transaction when the character has a linked
 // Discord user with a synced VTT character snapshot in this campaign.
@@ -572,9 +745,20 @@ func enqueueTrackerVTTMeterTx(
 	if err != nil {
 		return fmt.Errorf("lookup character discord_user_id for vtt sync: %w", err)
 	}
+	return enqueueTrackerVTTMeterForUserTx(ctx, tx, campaignID, discordUserID, vttMeterKey, delta, resultingValue, reason, idempotencyKey, correlationID)
+}
+
+func enqueueTrackerVTTMeterForUserTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	campaignID uuid.UUID,
+	discordUserID, vttMeterKey string,
+	delta, resultingValue int64,
+	reason, idempotencyKey, correlationID string,
+) error {
 
 	var externalActorID string
-	err = tx.QueryRow(ctx,
+	err := tx.QueryRow(ctx,
 		`SELECT external_actor_id
 		 FROM vtt_character_snapshots
 		 WHERE campaign_id = $1 AND discord_user_id = $2
