@@ -246,7 +246,8 @@ func CanDecline(kind Kind, currentStatus Status, expiresAt *time.Time, now time.
 // CanDeliverWithConsent enforces strict double opt-in consent gating for
 // opt-in tagged drops. Untagged drops (optInTag == "") are always permitted.
 // Tagged drops default to OFF and require BOTH:
-//  1. the campaign pack enables either "opt_in_<tag>" or "drops_opt_in"; AND
+//  1. the campaign pack enables "opt_in_<tag>" (explicitly overriding any
+//     umbrella setting when present), or falls back to "drops_opt_in"; AND
 //  2. the recipient player has explicitly enabled that opt-in tag.
 func CanDeliverWithConsent(pack *campaignpack.Pack, optInTag string, playerOptedIn bool) bool {
 	tag := strings.TrimSpace(optInTag)
@@ -256,7 +257,12 @@ func CanDeliverWithConsent(pack *campaignpack.Pack, optInTag string, playerOpted
 	if !playerOptedIn || pack == nil {
 		return false
 	}
-	return pack.ModuleEnabled(OptInModulePrefix+tag) || pack.ModuleEnabled(ModuleDropsOptIn)
+	if pack.Modules != nil {
+		if v, ok := pack.Modules[OptInModulePrefix+tag]; ok {
+			return v
+		}
+	}
+	return pack.ModuleEnabled(ModuleDropsOptIn)
 }
 
 // BuildClaimMutations builds and validates all VTT outbox mutations derived

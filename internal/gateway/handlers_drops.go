@@ -63,6 +63,9 @@ func (g *Gateway) handleDropSend(ctx context.Context, ic *ictx) error {
 	if guildID == "" {
 		return ic.reply("Use `/drop send` inside a server.", true)
 	}
+	if !ic.canManageGuild() {
+		return ic.reply("Only a server manager / DM can send sealed drops.", true)
+	}
 	camp, err := g.activeCampaign(ctx, guildID)
 	if err != nil {
 		return ic.reply(err.Error(), true)
@@ -118,6 +121,13 @@ func (g *Gateway) handleDropSend(ctx context.Context, ic *ictx) error {
 		}
 	}
 
+	// Defer before persistence and outbound DM REST calls (CreateDMChannel +
+	// CreateMessage) so Discord REST jitter or rate limits cannot breach the
+	// 3-second initial-response window (10062 Unknown Interaction).
+	if err := ic.ack(true); err != nil {
+		return err
+	}
+
 	charID, err := g.store.FindPlayerCharacterByUser(ctx, camp.ID, recipientID)
 	if err != nil {
 		logging.FromContext(ctx, g.logger()).Warn("lookup recipient character failed", "recipient", recipientID, "err", err)
@@ -139,7 +149,7 @@ func (g *Gateway) handleDropSend(ctx context.Context, ic *ictx) error {
 		return fmt.Errorf("create sealed drop: %w", err)
 	}
 	if !created {
-		return ic.reply(fmt.Sprintf("Sealed drop **%s** was already created (`%s`).", createdDrop.Title, createdDrop.ID), true)
+		return ic.followup(fmt.Sprintf("Sealed drop **%s** was already created (`%s`).", createdDrop.Title, createdDrop.ID))
 	}
 
 	if err := g.deliverDropDM(createdDrop, pack); err != nil {
@@ -148,19 +158,19 @@ func (g *Gateway) handleDropSend(ctx context.Context, ic *ictx) error {
 		if merr := g.store.MarkDropDeliveryFailed(ctx, createdDrop.ID, err.Error()); merr != nil {
 			logging.FromContext(ctx, g.logger()).Warn("mark drop delivery failed error", "drop_id", createdDrop.ID, "err", merr)
 		}
-		return ic.reply(fmt.Sprintf(
+		return ic.followup(fmt.Sprintf(
 			"Sealed drop **%s** was saved (`%s`), but I could not DM <@%s> (they likely have DMs disabled). They can still claim it inside the server with `/drops list`.",
 			createdDrop.Title, createdDrop.ID, recipientID,
-		), true)
+		))
 	}
 
 	if merr := g.store.MarkDropDelivered(ctx, createdDrop.ID); merr != nil {
 		logging.FromContext(ctx, g.logger()).Warn("mark drop delivered error", "drop_id", createdDrop.ID, "err", merr)
 	}
-	return ic.reply(fmt.Sprintf(
+	return ic.followup(fmt.Sprintf(
 		"Sealed %s **%s** delivered via DM to <@%s> (`%s`).",
 		createdDrop.Kind, createdDrop.Title, recipientID, createdDrop.ID,
-	), true)
+	))
 }
 
 func (g *Gateway) handleDropsList(ctx context.Context, ic *ictx) error {

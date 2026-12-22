@@ -197,8 +197,8 @@ func (s *Store) MarkDropDelivered(ctx context.Context, dropID uuid.UUID) error {
 // keeping it claimable via `/drops list`.
 func (s *Store) MarkDropDeliveryFailed(ctx context.Context, dropID uuid.UUID, deliveryErr string) error {
 	msg := strings.TrimSpace(deliveryErr)
-	if len(msg) > drops.MaxDeliveryErrorLen {
-		msg = msg[:drops.MaxDeliveryErrorLen]
+	if runes := []rune(msg); len(runes) > drops.MaxDeliveryErrorLen {
+		msg = string(runes[:drops.MaxDeliveryErrorLen])
 	}
 	_, err := s.db.Pool.Exec(ctx,
 		`UPDATE sealed_drops

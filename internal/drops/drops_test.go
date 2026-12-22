@@ -114,6 +114,18 @@ func TestCanDeliverWithConsentDefaultsOffAndRequiresBothSides(t *testing.T) {
 		t.Error("tagged drop must be blocked when umbrella module is on but player has not opted in")
 	}
 
+	// Explicit opt_in_<tag>: false must override an enabled drops_opt_in umbrella toggle.
+	overrideOffPack := &campaignpack.Pack{
+		Version: campaignpack.SupportedVersion,
+		Modules: map[string]bool{
+			ModuleDropsOptIn:  true,
+			"opt_in_whispers": false,
+		},
+	}
+	if CanDeliverWithConsent(overrideOffPack, "whispers", true) {
+		t.Error("explicit opt_in_<tag>: false must override drops_opt_in: true")
+	}
+
 	// Both sides enabled -> allowed.
 	if !CanDeliverWithConsent(tagEnabledPack, "whispers", true) {
 		t.Error("tagged drop should be allowed when opt_in_<tag> and player opt-in are both true")
