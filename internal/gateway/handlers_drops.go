@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
@@ -36,6 +37,11 @@ const (
 	maxDropEmbedTitleRunes  = 256
 	maxDropEmbedDescRunes   = 4096
 	maxDropActionRows       = 5
+
+	// dropHistoryTruncatedNotice is appended when rendered /drops history
+	// entries exceed Discord's 4096-rune embed description limit so players know
+	// older entries were cut off and can pass a smaller limit.
+	dropHistoryTruncatedNotice = "\n\n*(History truncated to fit Discord's embed limit. Pass a smaller `limit` to read fewer drops in full.)*"
 )
 
 func (g *Gateway) handleDrop(ctx context.Context, ic *ictx) error {
@@ -51,6 +57,8 @@ func (g *Gateway) handleDrops(ctx context.Context, ic *ictx) error {
 	switch ic.subcommand() {
 	case "list":
 		return g.handleDropsList(ctx, ic)
+	case "history":
+		return g.handleDropsHistory(ctx, ic)
 	case "opt-in":
 		return g.handleDropsOptIn(ctx, ic)
 	default:
@@ -195,6 +203,37 @@ func (g *Gateway) handleDropsList(ctx context.Context, ic *ictx) error {
 	return ic.replyEmbedComponents(embed, comps, true)
 }
 
+func (g *Gateway) handleDropsHistory(ctx context.Context, ic *ictx) error {
+	guildID, ok := g.resolveGuild(ctx, ic.guildID(), ic.userID())
+	if !ok {
+		return ic.reply(dmGuildHelp, true)
+	}
+	camp, err := g.activeCampaign(ctx, guildID)
+	if err != nil {
+		return ic.reply(err.Error(), true)
+	}
+	pack, err := campaignpack.Parse(camp.Config)
+	if err != nil {
+		return fmt.Errorf("parse campaign pack: %w", err)
+	}
+
+	limit := 0
+	if v, hasLimit := ic.optIntOpt("limit"); hasLimit {
+		limit = v
+	}
+	limit = db.ClampDropHistoryLimit(limit)
+
+	items, err := g.store.ListDropHistoryForUser(ctx, camp.ID, ic.userID(), limit)
+	if err != nil {
+		return fmt.Errorf("list drop history: %w", err)
+	}
+	if len(items) == 0 {
+		return ic.reply(fmt.Sprintf("You have no past sealed drops in **%s** yet.", camp.Name), true)
+	}
+	embed := formatDropHistoryEmbed(camp.Name, items, pack)
+	return ic.replyEmbedEphemeral(embed)
+}
+
 func (g *Gateway) handleDropsOptIn(ctx context.Context, ic *ictx) error {
 	guildID, ok := g.resolveGuild(ctx, ic.guildID(), ic.userID())
 	if !ok {
@@ -296,9 +335,41 @@ func (g *Gateway) handleDropButton(ctx context.Context, e *events.ComponentInter
 		Flags:  flags,
 	})
 
-	// Post audit notice AFTER replying to the interaction so audit channel
-	// latency never threatens Discord's 3-second response window.
+	// Post audit notice and optional DM receipt AFTER replying to the
+	// interaction so outbound REST latency never threatens Discord's 3-second
+	// initial-response window.
+	if e.GuildID() != nil && (claimedDrop.Status == drops.StatusOpened || claimedDrop.Status == drops.StatusAccepted) {
+		g.sendDropReceiptDM(ctx, userID, claimedDrop, embed)
+	}
 	g.postDropAuditNotice(pack, userID, claimedDrop)
+}
+
+// sendDropReceiptDM sends a best-effort persistent DM copy of a revealed drop
+// claimed via an ephemeral guild button so the player can re-read it after the
+// ephemeral response dismisses. Failures (e.g. closed DMs) are logged at Warn
+// and never fail the claim.
+func (g *Gateway) sendDropReceiptDM(ctx context.Context, userID string, d *db.SealedDrop, embed discord.Embed) {
+	if g.client == nil || d == nil {
+		return
+	}
+	uid, err := snowflake.Parse(userID)
+	if err != nil {
+		logging.FromContext(ctx, g.logger()).Warn("parse recipient snowflake for drop receipt DM failed",
+			"drop_id", d.ID, "recipient", userID, "err", err)
+		return
+	}
+	dm, err := g.client.Rest.CreateDMChannel(uid)
+	if err != nil {
+		logging.FromContext(ctx, g.logger()).Warn("create DM channel for drop receipt failed",
+			"drop_id", d.ID, "recipient", userID, "err", err)
+		return
+	}
+	if _, err := g.client.Rest.CreateMessage(dm.ID(), discord.MessageCreate{
+		Embeds: []discord.Embed{embed},
+	}); err != nil {
+		logging.FromContext(ctx, g.logger()).Warn("send drop claim DM receipt failed",
+			"drop_id", d.ID, "recipient", userID, "err", err)
+	}
 }
 
 func (g *Gateway) deliverDropDM(d *db.SealedDrop, pack *campaignpack.Pack) error {
@@ -553,4 +624,67 @@ func buildDropsListView(pending []db.SealedDrop, pack *campaignpack.Pack) (disco
 		Color:       defaultDropEmbedColor,
 	}
 	return embed, comps
+}
+
+func formatDropHistoryEmbed(campaignName string, items []db.SealedDrop, pack *campaignpack.Pack) discord.Embed {
+	title := "📜 Sealed Drop History"
+	if name := strings.TrimSpace(campaignName); name != "" {
+		title = "📜 Sealed Drop History — " + name
+	}
+	if len(items) == 0 {
+		emptyMsg := "You have no past sealed drops yet."
+		if name := strings.TrimSpace(campaignName); name != "" {
+			emptyMsg = fmt.Sprintf("You have no past sealed drops in **%s** yet.", name)
+		}
+		return discord.Embed{
+			Title:       discordfmt.Truncate(title, maxDropEmbedTitleRunes),
+			Description: emptyMsg,
+			Color:       defaultDropEmbedColor,
+		}
+	}
+
+	var b strings.Builder
+	for i := range items {
+		d := &items[i]
+		ts := d.UpdatedAt
+		if d.ClaimedAt != nil {
+			ts = *d.ClaimedAt
+		}
+		timePart := ""
+		if !ts.IsZero() {
+			timePart = fmt.Sprintf(" — <t:%d:R>", ts.Unix())
+		}
+		personaPrefix := ""
+		if name, _ := resolveDropPersona(pack, d.PersonaKey); name != "" {
+			personaPrefix = fmt.Sprintf(" from *%s*", name)
+		}
+		fmt.Fprintf(&b, "**%d. %s** (`%s` · **%s**)%s%s\n", i+1, d.Title, d.Kind, d.Status, personaPrefix, timePart)
+
+		// Privacy/spoiler invariant: only opened or accepted drops may display
+		// RevealText or mechanical rewards. Declined and expired drops must
+		// never leak unrevealed payloads.
+		if d.Status == drops.StatusOpened || d.Status == drops.StatusAccepted {
+			if reveal := strings.TrimSpace(d.RevealPayload.RevealText); reveal != "" {
+				for _, line := range strings.Split(reveal, "\n") {
+					fmt.Fprintf(&b, "> %s\n", line)
+				}
+			}
+			if effects := formatDropEffects(d.RevealPayload); len(effects) > 0 {
+				fmt.Fprintf(&b, "*Rewards:* %s\n", strings.Join(effects, "; "))
+			}
+		}
+		b.WriteString("\n")
+	}
+
+	desc := strings.TrimSpace(b.String())
+	if utf8.RuneCountInString(desc) > maxDropEmbedDescRunes {
+		budget := maxDropEmbedDescRunes - utf8.RuneCountInString(dropHistoryTruncatedNotice)
+		desc = discordfmt.Truncate(desc, budget) + dropHistoryTruncatedNotice
+	}
+
+	return discord.Embed{
+		Title:       discordfmt.Truncate(title, maxDropEmbedTitleRunes),
+		Description: desc,
+		Color:       defaultDropEmbedColor,
+	}
 }

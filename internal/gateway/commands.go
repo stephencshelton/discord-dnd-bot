@@ -541,6 +541,18 @@ func allCommandSpecs() []commandSpec {
 					Description: "List your unclaimed sealed drops with claim buttons (works even if DMs are closed)",
 				},
 				discord.ApplicationCommandOptionSubCommand{
+					Name:        "history",
+					Description: "View your recently opened, accepted, declined, or expired sealed drops",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionInt{
+							Name:        "limit",
+							Description: "Number of recent drops to show (1-25, default 10)",
+							MinValue:    intPtr(minDropHistoryLimitOption),
+							MaxValue:    intPtr(maxDropHistoryLimitOption),
+						},
+					},
+				},
+				discord.ApplicationCommandOptionSubCommand{
 					Name:        "opt-in",
 					Description: "Enable or disable an opt-in drop tag for your account",
 					Options: []discord.ApplicationCommandOption{
@@ -625,6 +637,15 @@ func dropKindChoices() []discord.ApplicationCommandOptionChoiceString {
 		{Name: "Message (private Open note)", Value: "message"},
 	}
 }
+
+const (
+	// minDropHistoryLimitOption and maxDropHistoryLimitOption bound the
+	// optional /drops history limit parameter to match db.ClampDropHistoryLimit.
+	minDropHistoryLimitOption = 1
+	maxDropHistoryLimitOption = 25
+)
+
+func intPtr(v int) *int { return &v }
 
 // clockDirectionChoices are the valid directions for /clock set.
 func clockDirectionChoices() []discord.ApplicationCommandOptionChoiceString {

@@ -51,6 +51,31 @@ type PlayerDropOptIn struct {
 // still surfacing older pending drops in text.
 const defaultClaimableDropsLimit = 10
 
+const (
+	// defaultDropHistoryLimit is the default page size for /drops history when
+	// callers omit or pass a non-positive limit, balancing recent context
+	// against Discord's 4096-rune embed description ceiling.
+	defaultDropHistoryLimit = 10
+
+	// maxDropHistoryLimit caps /drops history queries to match the slash
+	// command's maximum limit option so a single lookup cannot pull unbounded
+	// historical rows.
+	maxDropHistoryLimit = 25
+)
+
+// ClampDropHistoryLimit normalizes a /drops history limit into
+// [1, maxDropHistoryLimit], falling back to defaultDropHistoryLimit for
+// non-positive values.
+func ClampDropHistoryLimit(limit int) int {
+	if limit <= 0 {
+		return defaultDropHistoryLimit
+	}
+	if limit > maxDropHistoryLimit {
+		return maxDropHistoryLimit
+	}
+	return limit
+}
+
 const sealedDropCols = `id, campaign_id, recipient_user_id, character_id, kind, title,
 	persona_key, sealed_summary, reveal_payload, opt_in_tag, status, delivery_error,
 	idempotency_key, expires_at, created_at, updated_at, claimed_at`
@@ -163,6 +188,37 @@ func (s *Store) ListClaimableDropsForUser(ctx context.Context, campaignID uuid.U
 	)
 	if err != nil {
 		return nil, fmt.Errorf("list claimable drops: %w", err)
+	}
+	defer rows.Close()
+
+	var out []SealedDrop
+	for rows.Next() {
+		d, err := scanSealedDrop(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *d)
+	}
+	return out, rows.Err()
+}
+
+// ListDropHistoryForUser returns recent terminal sealed drops (opened,
+// accepted, declined, or expired) for recipientUserID in campaignID, ordered
+// most-recently-resolved first.
+func (s *Store) ListDropHistoryForUser(ctx context.Context, campaignID uuid.UUID, recipientUserID string, limit int) ([]SealedDrop, error) {
+	limit = ClampDropHistoryLimit(limit)
+	rows, err := s.db.Pool.Query(ctx,
+		`SELECT `+sealedDropCols+`
+		 FROM sealed_drops
+		 WHERE campaign_id = $1
+		   AND recipient_user_id = $2
+		   AND status IN ('opened', 'accepted', 'declined', 'expired')
+		 ORDER BY COALESCE(claimed_at, updated_at) DESC, created_at DESC
+		 LIMIT $3`,
+		campaignID, strings.TrimSpace(recipientUserID), limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list drop history: %w", err)
 	}
 	defer rows.Close()
 
