@@ -68,3 +68,27 @@ func TestPanicRecovery(t *testing.T) {
 		t.Errorf("panicking handler = %d, want 500", code)
 	}
 }
+
+func TestHandleMount(t *testing.T) {
+	// Additional routes mounted via Server.Handle must coexist with
+	// /healthz, /readyz, /metrics and inherit panic recovery.
+	s := New(":0", nil, nil)
+	s.Handle("/api/vtt/v1/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/vtt/v1/panic" {
+			panic("mounted boom")
+		}
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte("vtt-ok"))
+	}))
+
+	code, body := doRequest(t, s, "/api/vtt/v1/outbox/pending")
+	if code != http.StatusAccepted || body != "vtt-ok" {
+		t.Errorf("mounted route = %d %q, want 202 vtt-ok", code, body)
+	}
+	if hCode, _ := doRequest(t, s, "/healthz"); hCode != http.StatusOK {
+		t.Errorf("healthz after mount = %d, want 200", hCode)
+	}
+	if pCode, _ := doRequest(t, s, "/api/vtt/v1/panic"); pCode != http.StatusInternalServerError {
+		t.Errorf("panicking mounted route = %d, want 500", pCode)
+	}
+}

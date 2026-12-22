@@ -1,0 +1,458 @@
+package db
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
+	"github.com/stephencshelton/discord-dnd-bot/internal/vtt"
+)
+
+// Compile-time guarantee that *Store satisfies vtt.Store.
+var _ vtt.Store = (*Store)(nil)
+
+const vttTokenCols = `id, campaign_id, label, token_hash, revoked_at, last_used_at, created_at`
+
+const vttSnapshotCols = `id, campaign_id, external_actor_id, discord_user_id, name,
+	COALESCE(system_data, '{}'::jsonb), version, synced_at`
+
+const vttMutationCols = `id, campaign_id, external_actor_id, discord_user_id, kind,
+	COALESCE(payload, '{}'::jsonb), currency_key, currency_delta, idempotency_key,
+	correlation_id, status, error_message, created_at, dispatched_at, applied_at`
+
+func scanBridgeToken(row pgx.Row) (*vtt.BridgeToken, error) {
+	var t vtt.BridgeToken
+	if err := row.Scan(
+		&t.ID, &t.CampaignID, &t.Label, &t.TokenHash,
+		&t.RevokedAt, &t.LastUsedAt, &t.CreatedAt,
+	); err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+func scanCharacterSnapshot(row pgx.Row) (*vtt.SheetSnapshot, error) {
+	var (
+		snap       vtt.SheetSnapshot
+		systemJSON []byte
+	)
+	if err := row.Scan(
+		&snap.ID, &snap.CampaignID, &snap.ExternalActorID,
+		&snap.DiscordUserID, &snap.Name, &systemJSON,
+		&snap.Version, &snap.SyncedAt,
+	); err != nil {
+		return nil, err
+	}
+	if len(systemJSON) > 0 {
+		var data vtt.SystemData
+		if err := json.Unmarshal(systemJSON, &data); err != nil {
+			return nil, fmt.Errorf("unmarshal snapshot system_data: %w", err)
+		}
+		snap.Stats = data.Stats
+		snap.Currencies = data.Currencies
+		snap.Inventory = data.Inventory
+		snap.Meters = data.Meters
+		snap.Statuses = data.Statuses
+	}
+	return &snap, nil
+}
+
+func scanMutation(row pgx.Row) (*vtt.Mutation, error) {
+	var (
+		m           vtt.Mutation
+		kind        string
+		status      string
+		payloadJSON []byte
+	)
+	if err := row.Scan(
+		&m.ID, &m.CampaignID, &m.ExternalActorID, &m.DiscordUserID,
+		&kind, &payloadJSON, &m.CurrencyKey, &m.CurrencyDelta,
+		&m.IdempotencyKey, &m.CorrelationID, &status, &m.ErrorMessage,
+		&m.CreatedAt, &m.DispatchedAt, &m.AppliedAt,
+	); err != nil {
+		return nil, err
+	}
+	m.Kind = vtt.MutationKind(kind)
+	m.Status = vtt.MutationStatus(status)
+	m.Payload = unmarshalMetadata(payloadJSON)
+	return &m, nil
+}
+
+// CreateBridgeToken persists a new campaign-scoped VTT bridge token hash.
+func (s *Store) CreateBridgeToken(ctx context.Context, campaignID uuid.UUID, label, tokenHash string) (*vtt.BridgeToken, error) {
+	if strings.TrimSpace(tokenHash) == "" {
+		return nil, fmt.Errorf("%w: token_hash is required", vtt.ErrInvalidInput)
+	}
+	tok, err := scanBridgeToken(s.db.Pool.QueryRow(ctx,
+		`INSERT INTO vtt_bridge_tokens (campaign_id, label, token_hash)
+		 VALUES ($1, $2, $3)
+		 RETURNING `+vttTokenCols,
+		campaignID, strings.TrimSpace(label), tokenHash))
+	if err != nil {
+		return nil, fmt.Errorf("create vtt bridge token: %w", err)
+	}
+	return tok, nil
+}
+
+// RevokeBridgeToken marks an active bridge token revoked. Returns vtt.ErrNotFound
+// if the token does not exist, belongs to another campaign, or is already revoked.
+func (s *Store) RevokeBridgeToken(ctx context.Context, campaignID, tokenID uuid.UUID) error {
+	tag, err := s.db.Pool.Exec(ctx,
+		`UPDATE vtt_bridge_tokens
+		 SET revoked_at = now()
+		 WHERE id = $1 AND campaign_id = $2 AND revoked_at IS NULL`,
+		tokenID, campaignID)
+	if err != nil {
+		return fmt.Errorf("revoke vtt bridge token: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return vtt.ErrNotFound
+	}
+	return nil
+}
+
+// LookupActiveBridgeToken finds a non-revoked token by its SHA-256 hex digest
+// and updates last_used_at. Returns vtt.ErrNotFound if unknown or revoked.
+func (s *Store) LookupActiveBridgeToken(ctx context.Context, tokenHash string) (*vtt.BridgeToken, error) {
+	tok, err := scanBridgeToken(s.db.Pool.QueryRow(ctx,
+		`UPDATE vtt_bridge_tokens
+		 SET last_used_at = now()
+		 WHERE token_hash = $1 AND revoked_at IS NULL
+		 RETURNING `+vttTokenCols,
+		tokenHash))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, vtt.ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lookup active vtt bridge token: %w", err)
+	}
+	return tok, nil
+}
+
+// UpsertCharacterSnapshot inserts or updates a character sheet snapshot keyed by
+// (campaign_id, external_actor_id), incrementing version and refreshing synced_at.
+func (s *Store) UpsertCharacterSnapshot(ctx context.Context, snap vtt.SheetSnapshot) (*vtt.SheetSnapshot, error) {
+	if err := vtt.ValidateSnapshot(snap); err != nil {
+		return nil, err
+	}
+	systemJSON, err := json.Marshal(snap.SystemDataPayload())
+	if err != nil {
+		return nil, fmt.Errorf("marshal snapshot system_data: %w", err)
+	}
+	saved, err := scanCharacterSnapshot(s.db.Pool.QueryRow(ctx,
+		`INSERT INTO vtt_character_snapshots
+		   (campaign_id, external_actor_id, discord_user_id, name, system_data)
+		 VALUES ($1, $2, $3, $4, $5)
+		 ON CONFLICT (campaign_id, external_actor_id) DO UPDATE SET
+		   discord_user_id = EXCLUDED.discord_user_id,
+		   name = EXCLUDED.name,
+		   system_data = EXCLUDED.system_data,
+		   version = vtt_character_snapshots.version + 1,
+		   synced_at = now()
+		 RETURNING `+vttSnapshotCols,
+		snap.CampaignID, snap.ExternalActorID, snap.DiscordUserID, snap.Name, systemJSON))
+	if err != nil {
+		return nil, fmt.Errorf("upsert vtt character snapshot: %w", err)
+	}
+	return saved, nil
+}
+
+// GetCharacterSnapshotByActor returns the snapshot for a specific external VTT actor.
+func (s *Store) GetCharacterSnapshotByActor(ctx context.Context, campaignID uuid.UUID, externalActorID string) (*vtt.SheetSnapshot, error) {
+	snap, err := scanCharacterSnapshot(s.db.Pool.QueryRow(ctx,
+		`SELECT `+vttSnapshotCols+`
+		 FROM vtt_character_snapshots
+		 WHERE campaign_id = $1 AND external_actor_id = $2`,
+		campaignID, externalActorID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, vtt.ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get vtt character snapshot by actor: %w", err)
+	}
+	return snap, nil
+}
+
+// GetCharacterSnapshotByUser returns the most recently synced snapshot linked to
+// a Discord user within the campaign.
+func (s *Store) GetCharacterSnapshotByUser(ctx context.Context, campaignID uuid.UUID, discordUserID string) (*vtt.SheetSnapshot, error) {
+	snap, err := scanCharacterSnapshot(s.db.Pool.QueryRow(ctx,
+		`SELECT `+vttSnapshotCols+`
+		 FROM vtt_character_snapshots
+		 WHERE campaign_id = $1 AND discord_user_id = $2
+		 ORDER BY synced_at DESC
+		 LIMIT 1`,
+		campaignID, discordUserID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, vtt.ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get vtt character snapshot by user: %w", err)
+	}
+	return snap, nil
+}
+
+// ListCharacterSnapshots returns all synced character snapshots for a campaign.
+func (s *Store) ListCharacterSnapshots(ctx context.Context, campaignID uuid.UUID) ([]vtt.SheetSnapshot, error) {
+	rows, err := s.db.Pool.Query(ctx,
+		`SELECT `+vttSnapshotCols+`
+		 FROM vtt_character_snapshots
+		 WHERE campaign_id = $1
+		 ORDER BY name ASC, external_actor_id ASC`,
+		campaignID)
+	if err != nil {
+		return nil, fmt.Errorf("list vtt character snapshots: %w", err)
+	}
+	defer rows.Close()
+
+	var out []vtt.SheetSnapshot
+	for rows.Next() {
+		snap, err := scanCharacterSnapshot(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan vtt character snapshot: %w", err)
+		}
+		out = append(out, *snap)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate vtt character snapshots: %w", err)
+	}
+	return out, nil
+}
+
+// EnqueueMutation inserts a pending outbox mutation idempotently on
+// (campaign_id, idempotency_key). Retries with the same key return the existing
+// persisted mutation without creating duplicates.
+func (s *Store) EnqueueMutation(ctx context.Context, m vtt.Mutation) (*vtt.Mutation, error) {
+	if err := vtt.ValidateMutation(m); err != nil {
+		return nil, err
+	}
+	payloadJSON, err := marshalMetadata(m.Payload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal vtt mutation payload: %w", err)
+	}
+	saved, err := scanMutation(s.db.Pool.QueryRow(ctx,
+		`INSERT INTO vtt_mutation_outbox
+		   (campaign_id, external_actor_id, discord_user_id, kind, payload,
+		    currency_key, currency_delta, idempotency_key, correlation_id, status)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		 ON CONFLICT (campaign_id, idempotency_key) DO NOTHING
+		 RETURNING `+vttMutationCols,
+		m.CampaignID, m.ExternalActorID, m.DiscordUserID, string(m.Kind), payloadJSON,
+		m.CurrencyKey, m.CurrencyDelta, m.IdempotencyKey, m.CorrelationID, string(vtt.StatusPending)))
+	if errors.Is(err, pgx.ErrNoRows) {
+		existing, ferr := scanMutation(s.db.Pool.QueryRow(ctx,
+			`SELECT `+vttMutationCols+`
+			 FROM vtt_mutation_outbox
+			 WHERE campaign_id = $1 AND idempotency_key = $2`,
+			m.CampaignID, m.IdempotencyKey))
+		if ferr != nil {
+			return nil, fmt.Errorf("fetch existing vtt mutation: %w", ferr)
+		}
+		return existing, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("enqueue vtt mutation: %w", err)
+	}
+	return saved, nil
+}
+
+// EnqueueCurrencySpend atomically verifies that the actor's synced currency
+// balance minus all pending/dispatched debits covers the spend before inserting
+// the mutation. Locking the actor's snapshot row with FOR UPDATE serializes
+// concurrent spends for the same actor under READ COMMITTED isolation.
+func (s *Store) EnqueueCurrencySpend(ctx context.Context, m vtt.Mutation) (*vtt.Mutation, error) {
+	if m.Kind != vtt.MutationAdjustCurrency {
+		return nil, fmt.Errorf("%w: EnqueueCurrencySpend requires kind %q", vtt.ErrInvalidInput, vtt.MutationAdjustCurrency)
+	}
+	if m.CurrencyDelta >= 0 {
+		return nil, fmt.Errorf("%w: currency spend requires negative currency_delta", vtt.ErrInvalidInput)
+	}
+	if err := vtt.ValidateMutation(m); err != nil {
+		return nil, err
+	}
+
+	payloadJSON, err := marshalMetadata(m.Payload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal vtt spend payload: %w", err)
+	}
+
+	tx, err := s.db.Pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin vtt currency spend tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Idempotency fast-path: if this exact spend was already recorded, return it
+	// without re-checking the post-reservation balance.
+	existing, err := scanMutation(tx.QueryRow(ctx,
+		`SELECT `+vttMutationCols+`
+		 FROM vtt_mutation_outbox
+		 WHERE campaign_id = $1 AND idempotency_key = $2`,
+		m.CampaignID, m.IdempotencyKey))
+	if err == nil {
+		if cerr := tx.Commit(ctx); cerr != nil {
+			return nil, fmt.Errorf("commit idempotent vtt spend tx: %w", cerr)
+		}
+		return existing, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("check existing vtt spend mutation: %w", err)
+	}
+
+	// Lock the character snapshot row to serialize concurrent spends for the
+	// same actor.
+	var systemJSON []byte
+	err = tx.QueryRow(ctx,
+		`SELECT COALESCE(system_data, '{}'::jsonb)
+		 FROM vtt_character_snapshots
+		 WHERE campaign_id = $1 AND external_actor_id = $2
+		 FOR UPDATE`,
+		m.CampaignID, m.ExternalActorID).Scan(&systemJSON)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, vtt.ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lock vtt character snapshot: %w", err)
+	}
+
+	var data vtt.SystemData
+	if len(systemJSON) > 0 {
+		if err := json.Unmarshal(systemJSON, &data); err != nil {
+			return nil, fmt.Errorf("unmarshal locked snapshot system_data: %w", err)
+		}
+	}
+	snapshotBalance := data.Currencies[m.CurrencyKey]
+
+	// Sum only negative pending/dispatched deltas so unconfirmed credits cannot
+	// mask pending debits while the VTT is offline.
+	var pendingDebitSum int64
+	if err := tx.QueryRow(ctx,
+		`SELECT COALESCE(SUM(currency_delta), 0)
+		 FROM vtt_mutation_outbox
+		 WHERE campaign_id = $1
+		   AND external_actor_id = $2
+		   AND currency_key = $3
+		   AND status IN ('pending', 'dispatched')
+		   AND currency_delta < 0`,
+		m.CampaignID, m.ExternalActorID, m.CurrencyKey).Scan(&pendingDebitSum); err != nil {
+		return nil, fmt.Errorf("sum pending currency debits: %w", err)
+	}
+
+	available := vtt.AvailableCurrency(snapshotBalance, pendingDebitSum)
+	if available+m.CurrencyDelta < 0 {
+		return nil, fmt.Errorf("%w: available %d %s, requested delta %d",
+			vtt.ErrInsufficientFunds, available, m.CurrencyKey, m.CurrencyDelta)
+	}
+
+	saved, err := scanMutation(tx.QueryRow(ctx,
+		`INSERT INTO vtt_mutation_outbox
+		   (campaign_id, external_actor_id, discord_user_id, kind, payload,
+		    currency_key, currency_delta, idempotency_key, correlation_id, status)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		 ON CONFLICT (campaign_id, idempotency_key) DO NOTHING
+		 RETURNING `+vttMutationCols,
+		m.CampaignID, m.ExternalActorID, m.DiscordUserID, string(m.Kind), payloadJSON,
+		m.CurrencyKey, m.CurrencyDelta, m.IdempotencyKey, m.CorrelationID, string(vtt.StatusPending)))
+	if errors.Is(err, pgx.ErrNoRows) {
+		saved, err = scanMutation(tx.QueryRow(ctx,
+			`SELECT `+vttMutationCols+`
+			 FROM vtt_mutation_outbox
+			 WHERE campaign_id = $1 AND idempotency_key = $2`,
+			m.CampaignID, m.IdempotencyKey))
+		if err != nil {
+			return nil, fmt.Errorf("fetch existing vtt spend mutation after conflict: %w", err)
+		}
+	} else if err != nil {
+		return nil, fmt.Errorf("insert vtt spend mutation: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit vtt currency spend tx: %w", err)
+	}
+	return saved, nil
+}
+
+// ClaimPendingMutations atomically claims up to limit pending mutations for a
+// campaign using FOR UPDATE SKIP LOCKED, transitioning them to dispatched.
+func (s *Store) ClaimPendingMutations(ctx context.Context, campaignID uuid.UUID, limit int) ([]vtt.Mutation, error) {
+	if limit <= 0 {
+		limit = vtt.DefaultClaimLimit
+	}
+	if limit > vtt.MaxClaimLimit {
+		limit = vtt.MaxClaimLimit
+	}
+
+	rows, err := s.db.Pool.Query(ctx,
+		`WITH claimed AS (
+		   SELECT id
+		   FROM vtt_mutation_outbox
+		   WHERE campaign_id = $1 AND status = 'pending'
+		   ORDER BY created_at ASC, id ASC
+		   LIMIT $2
+		   FOR UPDATE SKIP LOCKED
+		 )
+		 UPDATE vtt_mutation_outbox o
+		 SET status = 'dispatched', dispatched_at = now()
+		 FROM claimed
+		 WHERE o.id = claimed.id
+		 RETURNING o.id, o.campaign_id, o.external_actor_id, o.discord_user_id, o.kind,
+		   COALESCE(o.payload, '{}'::jsonb), o.currency_key, o.currency_delta,
+		   o.idempotency_key, o.correlation_id, o.status, o.error_message,
+		   o.created_at, o.dispatched_at, o.applied_at`,
+		campaignID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("claim pending vtt mutations: %w", err)
+	}
+	defer rows.Close()
+
+	var out []vtt.Mutation
+	for rows.Next() {
+		m, err := scanMutation(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan claimed vtt mutation: %w", err)
+		}
+		out = append(out, *m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate claimed vtt mutations: %w", err)
+	}
+
+	// PostgreSQL UPDATE ... RETURNING does not preserve CTE order; sort FIFO so
+	// VTT clients apply mutations in the order they were enqueued.
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID.String() < out[j].ID.String()
+	})
+	return out, nil
+}
+
+// AckMutation marks a mutation applied or failed, strictly scoped to campaignID.
+// Returns vtt.ErrNotFound if the mutation does not exist or belongs to another campaign.
+func (s *Store) AckMutation(ctx context.Context, campaignID, mutationID uuid.UUID, status vtt.MutationStatus, errMsg string) (*vtt.Mutation, error) {
+	if status != vtt.StatusApplied && status != vtt.StatusFailed {
+		return nil, fmt.Errorf("%w: ack status must be applied or failed", vtt.ErrInvalidInput)
+	}
+	updated, err := scanMutation(s.db.Pool.QueryRow(ctx,
+		`UPDATE vtt_mutation_outbox
+		 SET status = $3,
+		     error_message = $4,
+		     applied_at = CASE WHEN $3 = 'applied' THEN now() ELSE NULL END
+		 WHERE id = $1 AND campaign_id = $2
+		 RETURNING `+vttMutationCols,
+		mutationID, campaignID, string(status), errMsg))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, vtt.ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("ack vtt mutation: %w", err)
+	}
+	return updated, nil
+}

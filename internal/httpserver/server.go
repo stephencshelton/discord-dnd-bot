@@ -17,12 +17,20 @@ import (
 // ReadinessFunc reports whether the service is ready to serve (deps reachable).
 type ReadinessFunc func(ctx context.Context) error
 
-// Server bundles the health/metrics HTTP server.
+// Server bundles the health/metrics HTTP server and any additional mounted routes.
 type Server struct {
 	srv     *http.Server
+	mux     *http.ServeMux
 	handler http.Handler
 	ready   ReadinessFunc
 	log     *slog.Logger
+}
+
+// Handle registers an additional HTTP handler on the server's mux (inheriting
+// panic recovery, access logging, and request metrics). Must be called before
+// Start.
+func (s *Server) Handle(pattern string, handler http.Handler) {
+	s.mux.Handle(pattern, handler)
 }
 
 // Handler exposes the underlying request handler (health, readiness, metrics)
@@ -47,7 +55,7 @@ func New(addr string, log *slog.Logger, ready ReadinessFunc) *Server {
 		log = slog.Default()
 	}
 	mux := http.NewServeMux()
-	s := &Server{ready: ready, log: log}
+	s := &Server{mux: mux, ready: ready, log: log}
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
