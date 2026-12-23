@@ -456,9 +456,13 @@ func TestBuildEventInviteReviewViewBoundsAndControls(t *testing.T) {
 	if !strings.Contains(embed.Description, "Showing **4** of **6**") {
 		t.Errorf("review description should note capped count, got: %q", embed.Description)
 	}
-	// Each invite field must surface both the event's 1-line premise and the session hook note (#102).
+	// Each invite field must surface both the event's 1-line premise and the
+	// session hook note (#102) without repeating the raw event key (#112).
 	if len(embed.Fields) == 0 || !strings.Contains(embed.Fields[0].Value, "*A private audience with your patron") || !strings.Contains(embed.Fields[0].Value, "> Negotiated with the harbor guildmaster.") {
 		t.Errorf("invite review field should show both event description premise and hook note, got:\n%s", embed.Fields[0].Value)
+	}
+	if strings.Contains(embed.Fields[0].Value, "Event: `patron_summons`") {
+		t.Errorf("invite review field should not repeat raw Event key when field title has label, got:\n%s", embed.Fields[0].Value)
 	}
 	for i, comp := range comps {
 		row, ok := comp.(discord.ActionRowComponent)

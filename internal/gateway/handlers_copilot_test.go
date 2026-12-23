@@ -323,3 +323,22 @@ func TestCopilotWelcomeEmbedAndPersonaFormat(t *testing.T) {
 		t.Errorf("unknown persona message = %q, want sorted available keys", errMsg)
 	}
 }
+
+// TestResolveCopilotPersona guards that /copilot start resolves exact keys,
+// case-insensitive keys, display names, and autocomplete display labels
+// ("Name (key)") to the canonical persona slug key.
+func TestResolveCopilotPersona(t *testing.T) {
+	personas := map[string]campaignpack.Persona{
+		"zev":    {Name: "Zev (Borant PR Agent)"},
+		"broker": {Name: "The Broker"},
+	}
+	for _, input := range []string{"zev", "ZEV", "Zev (Borant PR Agent)", "Zev (Borant PR Agent) (zev)"} {
+		key, p, ok := resolveCopilotPersona(input, personas)
+		if !ok || key != "zev" || p.Name != "Zev (Borant PR Agent)" {
+			t.Errorf("resolveCopilotPersona(%q) = (%q, %q, %v), want (zev, Zev (Borant PR Agent), true)", input, key, p.Name, ok)
+		}
+	}
+	if _, _, ok := resolveCopilotPersona("ghost", personas); ok {
+		t.Error("resolveCopilotPersona(ghost) = true, want false")
+	}
+}

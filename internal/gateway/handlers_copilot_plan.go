@@ -913,9 +913,9 @@ func executeCopilotDomainAction(
 			suffix = " (queued for DM review)"
 		}
 		if qty > 1 {
-			return fmt.Sprintf("Purchased %dx **%s** (`%s`)%s", qty, spec.Name, key, suffix), nil
+			return fmt.Sprintf("Purchased %dx **%s**%s", qty, spec.Name, suffix), nil
 		}
-		return fmt.Sprintf("Purchased **%s** (`%s`)%s", spec.Name, key, suffix), nil
+		return fmt.Sprintf("Purchased **%s**%s", spec.Name, suffix), nil
 
 	case copilot.ActionShopCraft:
 		var p struct {
@@ -959,9 +959,9 @@ func executeCopilotDomainAction(
 			deps.postShopAudit(pack, plan.ActorUserID, "crafted", order)
 		}
 		if mode == campaignpack.ApprovalModeDMReview {
-			return fmt.Sprintf("Crafted **%s** (`%s`) (queued for DM review)", spec.Name, key), nil
+			return fmt.Sprintf("Crafted **%s** (queued for DM review)", spec.Name), nil
 		}
-		return fmt.Sprintf("Crafted **%s** (`%s`)", spec.Name, key), nil
+		return fmt.Sprintf("Crafted **%s**", spec.Name), nil
 
 	case copilot.ActionStartEvent:
 		var p struct {
