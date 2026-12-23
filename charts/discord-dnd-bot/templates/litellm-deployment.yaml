@@ -1,0 +1,102 @@
+{{- if .Values.litellmProxy.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "discord-dnd-bot.fullname" . }}-litellm
+  labels:
+    {{- include "discord-dnd-bot.labels" . | nindent 4 }}
+    app.kubernetes.io/component: litellm
+spec:
+  replicas: {{ .Values.litellmProxy.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "discord-dnd-bot.componentSelectorLabels" (dict "root" . "component" "litellm") | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        # Roll pods cleanly when the LiteLLM routing config changes.
+        checksum/litellm-config: {{ include (print $.Template.BasePath "/litellm-configmap.yaml") . | sha256sum }}
+      labels:
+        {{- include "discord-dnd-bot.componentSelectorLabels" (dict "root" . "component" "litellm") | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "discord-dnd-bot.serviceAccountName" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: litellm
+          image: "{{ .Values.litellmProxy.image.repository }}:{{ .Values.litellmProxy.image.tag }}"
+          imagePullPolicy: {{ .Values.litellmProxy.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          args:
+            - "--config"
+            - "/app/config.yaml"
+            - "--port"
+            - {{ .Values.litellmProxy.port | quote }}
+          {{- with .Values.litellmProxy.extraEnv }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          envFrom:
+            - secretRef:
+                name: {{ .Values.litellmProxy.existingSecret | default (include "discord-dnd-bot.secretName" .) }}
+            {{- with .Values.litellmProxy.envFrom }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.litellmProxy.port }}
+              protocol: TCP
+          # /health/liveliness checks only that the proxy process is alive and
+          # serving HTTP; never use /health, which calls every upstream model
+          # route and causes unnecessary latency, cost, and false restarts.
+          livenessProbe:
+            httpGet:
+              path: /health/liveliness
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 30
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /health/liveliness
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 5
+          resources:
+            {{- toYaml .Values.litellmProxy.resources | nindent 12 }}
+          volumeMounts:
+            # Mount via subPath so the rest of /app in the LiteLLM image stays intact.
+            - name: config
+              mountPath: /app/config.yaml
+              subPath: config.yaml
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "discord-dnd-bot.fullname" . }}-litellm
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.litellmProxy.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.litellmProxy.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.litellmProxy.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

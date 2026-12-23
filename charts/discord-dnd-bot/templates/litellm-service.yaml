@@ -1,0 +1,18 @@
+{{- if .Values.litellmProxy.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "discord-dnd-bot.fullname" . }}-litellm
+  labels:
+    {{- include "discord-dnd-bot.labels" . | nindent 4 }}
+    app.kubernetes.io/component: litellm
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "discord-dnd-bot.componentSelectorLabels" (dict "root" . "component" "litellm") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.litellmProxy.port }}
+      targetPort: http
+      protocol: TCP
+{{- end }}

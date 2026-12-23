@@ -109,6 +109,9 @@ config:
     usePathStyle: true
 
   litellm:
+    # Auto-derived from the bundled LiteLLM proxy Service when
+    # litellmProxy.enabled=true and this is left empty or at its default.
+    # Set an explicit custom URL to point at an external/shared LiteLLM proxy.
     baseURL: "http://litellm.litellm:4000"
     # Optional override for /v1/audio/transcriptions only (e.g. pointing
     # directly at an OpenAI-compatible STT container such as local speaches
@@ -783,6 +786,150 @@ redis:
   podDisruptionBudget:
     enabled: false
     minAvailable: 1
+
+# -------------------------------------------------------------------------
+# Bundled stateless LiteLLM proxy — OPTIONAL, disabled by default.
+#
+# Enable this to deploy the bot as a self-contained unit with your own provider
+# API key (e.g. a personal Google AI Studio key) instead of sharing an external
+# LiteLLM instance. Runs completely statelessly (no Postgres required by LiteLLM
+# itself): routing lives in a ConfigMap mounted read-only at /app/config.yaml,
+# and provider keys arrive from Kubernetes Secrets via existingSecret/envFrom.
+#
+# When enabled and config.litellm.baseURL is left empty or at its default, the
+# chart automatically points LITELLM_BASE_URL at this Service. Remember to also
+# align config.litellm.*Model (e.g. dnd-chat, dnd-notes, dnd-recap, dnd-lore,
+# dnd-ask, dnd-state, dnd-embed, dnd-image, voice-transcribe) with the routes
+# defined in litellmProxy.config below.
+# -------------------------------------------------------------------------
+litellmProxy:
+  enabled: false
+  replicaCount: 1
+  image:
+    repository: ghcr.io/berriai/litellm
+    tag: "main-latest"
+    pullPolicy: IfNotPresent
+  # Port LiteLLM listens on inside the container and on the ClusterIP Service.
+  port: 4000
+  resources:
+    requests:
+      cpu: "250m"
+      memory: "512Mi"
+    limits:
+      cpu: "1"
+      memory: "1Gi"
+  # Optional Secret name containing provider API keys (e.g. GEMINI_API_KEY) and
+  # LITELLM_MASTER_KEY. When empty, falls back to the chart's main app Secret
+  # (secrets.existingSecret / ExternalSecret target / <fullname>-secrets).
+  existingSecret: ""
+  # Additional envFrom sources (e.g. an ExternalSecret-managed Secret holding
+  # GEMINI_API_KEY, OPENAI_API_KEY, or AWS_* credentials).
+  envFrom: []
+  # Additional explicit environment variables passed to the LiteLLM container.
+  extraEnv: []
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  # LiteLLM config.yaml rendered via Helm `tpl` and mounted read-only at
+  # /app/config.yaml. Defaults to Google AI Studio (Gemini 3.1 Pro / 3.8 Flash /
+  # 3.5 Flash / gemini-embedding-001 at 1024-dim / gemini-nano-banana-3) plus
+  # voice-transcribe pointing at the bundled STT Service when stt.enabled=true.
+  # Override with any valid LiteLLM YAML string for custom providers or models.
+  config: |
+    model_list:
+      # --- Long-form & structured generation (high reasoning) ---
+      - model_name: dnd-notes
+        litellm_params:
+          model: gemini/gemini-3.1-pro-preview
+          api_key: os.environ/GEMINI_API_KEY
+          reasoning_effort: high
+
+      - model_name: dnd-recap
+        litellm_params:
+          model: gemini/gemini-3.1-pro-preview
+          api_key: os.environ/GEMINI_API_KEY
+          reasoning_effort: high
+
+      - model_name: dnd-state
+        litellm_params:
+          model: gemini/gemini-3.1-pro-preview
+          api_key: os.environ/GEMINI_API_KEY
+          reasoning_effort: high
+
+      # --- Conversational chat (medium reasoning) ---
+      - model_name: dnd-chat
+        litellm_params:
+          model: gemini/gemini-3.1-pro-preview
+          api_key: os.environ/GEMINI_API_KEY
+          reasoning_effort: medium
+
+      # --- Fast interactive commands (low reasoning) ---
+      - model_name: dnd-ask
+        litellm_params:
+          model: gemini/gemini-3.8-flash
+          api_key: os.environ/GEMINI_API_KEY
+          reasoning_effort: low
+
+      - model_name: dnd-lore
+        litellm_params:
+          model: gemini/gemini-3.8-flash
+          api_key: os.environ/GEMINI_API_KEY
+          reasoning_effort: low
+
+      # --- GA fallback for transient preview 503s ---
+      - model_name: dnd-chat-fallback
+        litellm_params:
+          model: gemini/gemini-3.5-flash
+          api_key: os.environ/GEMINI_API_KEY
+          reasoning_effort: low
+
+      # --- Embeddings (1024-dim) ---
+      # gemini-embedding-001 defaults to 3072 dimensions, and the bot's /v1/embeddings
+      # request does not send `dimensions`. Pinning 1024 here matches LITELLM_EMBED_DIM=1024
+      # (pgvector column width) and keeps parity with Bedrock Titan Embed v2.
+      - model_name: dnd-embed
+        litellm_params:
+          model: gemini/gemini-embedding-001
+          api_key: os.environ/GEMINI_API_KEY
+          dimensions: 1024
+
+      # --- Scene art ---
+      # Nano Banana 3 (latest Google image model); swap to `gemini/gemini-3-pro-image`
+      # (Nano Banana Pro) if you prefer the Pro variant.
+      - model_name: dnd-image
+        litellm_params:
+          model: gemini/gemini-nano-banana-3
+          api_key: os.environ/GEMINI_API_KEY
+
+      # --- Speech-to-text ---
+      # Points at the bundled `stt` (`speaches`) Service when stt.enabled=true so
+      # the worker sends every AI call through one LITELLM_BASE_URL. Override this
+      # route if using an external STT provider (e.g. OpenAI Whisper / Groq).
+      - model_name: voice-transcribe
+        litellm_params:
+          model: openai/{{ .Values.stt.model }}
+          api_base: http://{{ include "discord-dnd-bot.fullname" . }}-stt:{{ .Values.stt.port }}/v1
+          api_key: local-stt-unused
+
+    litellm_settings:
+      # Drop optional OpenAI parameters that a specific provider does not support
+      # instead of failing the request with HTTP 400.
+      drop_params: true
+
+    router_settings:
+      num_retries: 2
+      # Preview models occasionally return transient 503s; automatically fall back
+      # to GA gemini-3.5-flash so sessions are not interrupted.
+      fallbacks:
+        - dnd-notes: ["dnd-chat-fallback"]
+        - dnd-recap: ["dnd-chat-fallback"]
+        - dnd-state: ["dnd-chat-fallback"]
+        - dnd-chat: ["dnd-chat-fallback"]
+        - dnd-ask: ["dnd-chat-fallback"]
+        - dnd-lore: ["dnd-chat-fallback"]
+
+    general_settings:
+      master_key: os.environ/LITELLM_MASTER_KEY
 
 # Optional chart-managed PriorityClass for protecting the bundled Redis (and
 # anything else you point at it) from node-consolidation eviction. Disabled by

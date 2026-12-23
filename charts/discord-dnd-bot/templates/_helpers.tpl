@@ -111,6 +111,21 @@ resolves correctly regardless of which namespace queries it.
 {{- end }}
 
 {{/*
+Effective LiteLLM base URL. When the bundled LiteLLM proxy is enabled and
+config.litellm.baseURL is left empty or at its default placeholder, point
+gateway and worker at the in-chart LiteLLM Service automatically. An explicit
+custom config.litellm.baseURL always wins.
+*/}}
+{{- define "discord-dnd-bot.litellmBaseURL" -}}
+{{- $url := .Values.config.litellm.baseURL -}}
+{{- if and .Values.litellmProxy.enabled (or (empty $url) (eq $url "http://litellm.litellm:4000") (eq $url "http://litellm:4000")) -}}
+{{- printf "http://%s-litellm:%v" (include "discord-dnd-bot.fullname" .) .Values.litellmProxy.port -}}
+{{- else -}}
+{{- $url -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Name of the Secret holding sensitive env. Uses existingSecret when provided.
 */}}
 {{- define "discord-dnd-bot.secretName" -}}

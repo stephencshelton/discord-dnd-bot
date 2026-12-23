@@ -496,6 +496,26 @@ helm upgrade --install discord-dnd-bot charts/discord-dnd-bot \
   --set serviceMonitor.enabled=true
 ```
 
+### Optional bundled LiteLLM proxy
+
+To run the bot as a self-contained unit with your own provider API key (for example a personal Google AI Studio key) instead of an external LiteLLM instance, enable the bundled stateless proxy with `litellmProxy.enabled=true`:
+
+```bash
+helm upgrade --install discord-dnd-bot charts/discord-dnd-bot \
+  --set litellmProxy.enabled=true \
+  --set litellmProxy.existingSecret=my-litellm-keys \
+  --set config.litellm.chatModel=dnd-chat \
+  --set config.litellm.notesModel=dnd-notes \
+  --set config.litellm.recapModel=dnd-recap \
+  --set config.litellm.loreModel=dnd-lore \
+  --set config.litellm.askModel=dnd-ask \
+  --set config.litellm.stateModel=dnd-state \
+  --set config.litellm.embedModel=dnd-embed \
+  --set config.litellm.imageModel=dnd-image
+```
+
+When `litellmProxy.enabled=true` and `config.litellm.baseURL` is left empty or at its default, the chart automatically sets `LITELLM_BASE_URL` to the in-cluster `<fullname>-litellm` Service. Supply `GEMINI_API_KEY` (or your chosen provider's keys) and `LITELLM_MASTER_KEY` (matching `LITELLM_API_KEY`) via `litellmProxy.existingSecret`, `litellmProxy.envFrom`, or the chart's main Secret. The default `litellmProxy.config` mirrors [`litellm-config.yaml`](litellm-config.yaml) and routes `voice-transcribe` to the bundled `stt` Service when `stt.enabled=true`.
+
 ### Grafana dashboard
 
 A ready-made dashboard lives at [`charts/discord-dnd-bot/dashboards/discord-dnd-bot.json`](charts/discord-dnd-bot/dashboards/discord-dnd-bot.json). It covers everything the app exports:
