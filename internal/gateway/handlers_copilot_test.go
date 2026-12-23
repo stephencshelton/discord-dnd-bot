@@ -127,10 +127,10 @@ func TestCopilotCommandIsDMCapable(t *testing.T) {
 }
 
 // TestParseCopilotButtonCustomID verifies round-trip parsing and rejects
-// malformed prefixes, unknown actions, and non-UUID session IDs.
+// malformed prefixes, unknown actions, and non-UUID IDs.
 func TestParseCopilotButtonCustomID(t *testing.T) {
 	id := uuid.New()
-	for _, action := range []string{copilotActionReset, copilotActionClose} {
+	for _, action := range []string{copilotActionReset, copilotActionClose, copilotActionApprove, copilotActionCancel} {
 		cid := copilotButtonCustomID(action, id)
 		gotAction, gotID, ok := parseCopilotButtonCustomID(cid)
 		if !ok || gotAction != action || gotID != id {
@@ -138,7 +138,7 @@ func TestParseCopilotButtonCustomID(t *testing.T) {
 				cid, gotAction, gotID, ok, action, id)
 		}
 	}
-	for _, bad := range []string{"", "copilot:approve:" + id.String(), "other:reset:" + id.String(), "copilot:reset:not-a-uuid"} {
+	for _, bad := range []string{"", "copilot:unknown:" + id.String(), "other:reset:" + id.String(), "copilot:reset:not-a-uuid"} {
 		if _, _, ok := parseCopilotButtonCustomID(bad); ok {
 			t.Errorf("parseCopilotButtonCustomID(%q) succeeded, want false", bad)
 		}

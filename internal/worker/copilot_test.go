@@ -7,6 +7,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/disgoorg/disgo/discord"
 	"github.com/google/uuid"
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/config"
@@ -123,7 +124,11 @@ func (f *fakeCopilotStore) ListPendingProposalsForCampaign(_ context.Context, _ 
 }
 
 func (f *fakeCopilotStore) CreateCopilotPlan(_ context.Context, plan db.CopilotPlan) (*db.CopilotPlan, error) {
-	return &plan, nil
+	if plan.ID == uuid.Nil {
+		plan.ID = uuid.New()
+	}
+	cp := plan
+	return &cp, nil
 }
 
 type fakeCopilotAI struct {
@@ -165,12 +170,12 @@ func newCopilotTestWorker() *Worker {
 	return w
 }
 
-// TestHandleCopilotTurnToolLoopPreservesMetadataAndIsReadOnly verifies that the
-// tool-calling loop continues on len(ToolCalls) > 0 regardless of FinishReason,
-// preserves ExtraContent/ProviderSpecificFields, keeps tool messages ephemeral,
-// exposes only read-only tools (no propose_plan), and appends the auto-reset
-// footer to the posted message only.
-func TestHandleCopilotTurnToolLoopPreservesMetadataAndIsReadOnly(t *testing.T) {
+// TestHandleCopilotTurnToolLoopPreservesMetadataAndExposesProposePlan verifies
+// that the tool-calling loop continues on len(ToolCalls) > 0 regardless of
+// FinishReason, preserves ExtraContent/ProviderSpecificFields, keeps tool
+// messages ephemeral, exposes propose_plan in the live registry, and appends
+// the auto-reset footer to the posted message only.
+func TestHandleCopilotTurnToolLoopPreservesMetadataAndExposesProposePlan(t *testing.T) {
 	campID := uuid.New()
 	sessID := uuid.New()
 	st := &fakeCopilotStore{
@@ -225,7 +230,7 @@ func TestHandleCopilotTurnToolLoopPreservesMetadataAndIsReadOnly(t *testing.T) {
 	}
 
 	var posted []string
-	postFn := func(channelID, content string) error {
+	postFn := func(channelID, content string, _ []stagedCopilotPlan) error {
 		if channelID != "thread-1" {
 			t.Errorf("post channelID = %q, want thread-1", channelID)
 		}
@@ -253,10 +258,15 @@ func TestHandleCopilotTurnToolLoopPreservesMetadataAndIsReadOnly(t *testing.T) {
 	if ai.calls[0].model != "copilot-pro" || ai.calls[0].maxTokens != 6000 {
 		t.Errorf("call[0] model=%q maxTokens=%d, want copilot-pro/6000", ai.calls[0].model, ai.calls[0].maxTokens)
 	}
+	hasProposePlan := false
 	for _, tool := range ai.calls[0].tools {
 		if tool.Function.Name == "propose_plan" {
-			t.Fatalf("PR 2 read-only runtime must not expose propose_plan")
+			hasProposePlan = true
+			break
 		}
+	}
+	if !hasProposePlan {
+		t.Fatalf("PR 3 runtime must expose propose_plan in ToolsFor")
 	}
 
 	// Verify second call carries the echoed assistant ToolCall with opaque metadata
@@ -327,7 +337,7 @@ func TestHandleCopilotTurnIdempotentRetrySkipsDuplicatePost(t *testing.T) {
 	})
 
 	w := newCopilotTestWorker()
-	if err := w.handleCopilotTurnWithDeps(context.Background(), st, ai, func(string, string) error {
+	if err := w.handleCopilotTurnWithDeps(context.Background(), st, ai, func(string, string, []stagedCopilotPlan) error {
 		postCount++
 		return nil
 	}, raw); err != nil {
@@ -352,7 +362,7 @@ func TestHandleCopilotTurnClosedSessionNoOp(t *testing.T) {
 	})
 
 	w := newCopilotTestWorker()
-	if err := w.handleCopilotTurnWithDeps(context.Background(), st, ai, func(string, string) error {
+	if err := w.handleCopilotTurnWithDeps(context.Background(), st, ai, func(string, string, []stagedCopilotPlan) error {
 		postCount++
 		return nil
 	}, raw); err != nil {
@@ -405,7 +415,7 @@ func TestHandleCopilotTurnMaxToolStepsForcesSynthesis(t *testing.T) {
 	})
 
 	w := newCopilotTestWorker()
-	if err := w.handleCopilotTurnWithDeps(context.Background(), st, ai, func(_ string, content string) error {
+	if err := w.handleCopilotTurnWithDeps(context.Background(), st, ai, func(_ string, content string, _ []stagedCopilotPlan) error {
 		posted = content
 		return nil
 	}, raw); err != nil {
@@ -431,7 +441,7 @@ func TestHandleCopilotTurnInvalidPayloadIsPermanent(t *testing.T) {
 	w := newCopilotTestWorker()
 	st := &fakeCopilotStore{}
 	ai := &fakeCopilotAI{}
-	post := func(string, string) error { return nil }
+	post := func(string, string, []stagedCopilotPlan) error { return nil }
 
 	badPayloads := []string{
 		`{not-json`,
@@ -515,7 +525,7 @@ func TestHandleCopilotTurnStalePreResetAndMissingUserTurnSkips(t *testing.T) {
 			SessionID: sessID, GuildID: "guild-1", ChannelID: "thread-1", UserID: "dm-1", TurnSeq: 2,
 		})
 		w := newCopilotTestWorker()
-		if err := w.handleCopilotTurnWithDeps(context.Background(), st, ai, func(string, string) error {
+		if err := w.handleCopilotTurnWithDeps(context.Background(), st, ai, func(string, string, []stagedCopilotPlan) error {
 			posts++
 			return nil
 		}, raw); err != nil {
@@ -550,7 +560,7 @@ func TestHandleCopilotTurnStalePreResetAndMissingUserTurnSkips(t *testing.T) {
 			SessionID: sessID, GuildID: "guild-1", ChannelID: "thread-1", UserID: "dm-1", TurnSeq: 2,
 		})
 		w := newCopilotTestWorker()
-		if err := w.handleCopilotTurnWithDeps(context.Background(), st, ai, func(string, string) error {
+		if err := w.handleCopilotTurnWithDeps(context.Background(), st, ai, func(string, string, []stagedCopilotPlan) error {
 			posts++
 			return nil
 		}, raw); err != nil {
@@ -587,7 +597,7 @@ func TestHandleCopilotTurnStalePreResetAndMissingUserTurnSkips(t *testing.T) {
 			SessionID: sessID, GuildID: "guild-1", ChannelID: "thread-1", UserID: "dm-1", TurnSeq: 1,
 		})
 		w := newCopilotTestWorker()
-		if err := w.handleCopilotTurnWithDeps(context.Background(), st, ai, func(string, string) error { return nil }, raw); err != nil {
+		if err := w.handleCopilotTurnWithDeps(context.Background(), st, ai, func(string, string, []stagedCopilotPlan) error { return nil }, raw); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if len(ai.calls) != 1 {
@@ -599,4 +609,124 @@ func TestHandleCopilotTurnStalePreResetAndMissingUserTurnSkips(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestHandleCopilotTurnProposePlanAttachesActionPlanCard verifies that a
+// successful propose_plan tool call during handleCopilotTurn captures the
+// persisted plan ID + actions and renders an Amber Action Plan Card embed with
+// numbered steps and copilot:approve:<id> / copilot:cancel:<id> buttons.
+func TestHandleCopilotTurnProposePlanAttachesActionPlanCard(t *testing.T) {
+	campID := uuid.New()
+	sessID := uuid.New()
+	st := &fakeCopilotStore{
+		session: &db.CopilotSession{
+			ID:         sessID,
+			CampaignID: campID,
+			GuildID:    "guild-1",
+			ChannelID:  "thread-plan",
+			UserID:     "dm-1",
+			Role:       db.CopilotRoleDM,
+			Status:     db.CopilotSessionActive,
+			TurnSeq:    1,
+		},
+		camp: &db.Campaign{
+			ID:      campID,
+			GuildID: "guild-1",
+			Name:    "Iron Frontier",
+			System:  "D&D 5e",
+			Config:  json.RawMessage(`{}`),
+		},
+		turns: []db.CopilotTurn{
+			{SessionID: sessID, TurnSeq: 1, Role: db.CopilotTurnRoleUser, Content: "Add a City Heat clock and enable catalog."},
+		},
+	}
+
+	planArgs := `{"summary":"Create City Heat clock and enable catalog","actions":[{"kind":"set_clock","params":{"key":"heat","label":"City Heat","max_value":6}},{"kind":"toggle_module","params":{"module":"catalog","enabled":true}}]}`
+	ai := &fakeCopilotAI{
+		responses: []litellm.ChatResult{
+			{
+				FinishReason: "tool_calls",
+				ToolCalls: []litellm.ToolCall{
+					{
+						ID:       "call_plan",
+						Type:     "function",
+						Function: litellm.ToolCallFunction{Name: "propose_plan", Arguments: planArgs},
+					},
+				},
+			},
+			{
+				FinishReason: "stop",
+				Content:      "I've staged the changes below — click Approve & Run when ready.",
+			},
+		},
+	}
+
+	var (
+		gotContent string
+		gotPlans   []stagedCopilotPlan
+	)
+	raw, _ := json.Marshal(queue.CopilotTurnPayload{
+		SessionID: sessID,
+		GuildID:   "guild-1",
+		ChannelID: "thread-plan",
+		UserID:    "dm-1",
+		TurnSeq:   1,
+	})
+
+	w := newCopilotTestWorker()
+	if err := w.handleCopilotTurnWithDeps(context.Background(), st, ai, func(_ string, content string, plans []stagedCopilotPlan) error {
+		gotContent = content
+		gotPlans = plans
+		return nil
+	}, raw); err != nil {
+		t.Fatalf("handleCopilotTurnWithDeps error: %v", err)
+	}
+
+	if !strings.Contains(gotContent, "Approve & Run") {
+		t.Errorf("posted content = %q, want Approve & Run mention", gotContent)
+	}
+	if len(gotPlans) != 1 {
+		t.Fatalf("stagedPlans count = %d, want 1", len(gotPlans))
+	}
+	if gotPlans[0].ID == uuid.Nil {
+		t.Fatal("stagedPlan ID should be non-nil UUID")
+	}
+
+	embed, comps := buildCopilotPlanCard(gotPlans[0])
+	if embed.Title != "📋 Action Plan" {
+		t.Errorf("embed.Title = %q, want 📋 Action Plan", embed.Title)
+	}
+	if embed.Color != 0xf59e0b {
+		t.Errorf("embed.Color = 0x%x, want 0xf59e0b (amber)", embed.Color)
+	}
+	for _, want := range []string{
+		"Create City Heat clock and enable catalog",
+		"1. Set clock `heat` (City Heat, max 6)",
+		"2. Enable module `catalog`",
+	} {
+		if !strings.Contains(embed.Description, want) {
+			t.Errorf("embed.Description missing %q:\n%s", want, embed.Description)
+		}
+	}
+	if embed.Footer == nil || embed.Footer.Text != "Expires in 15m · Click Approve & Run to execute" {
+		t.Errorf("embed.Footer = %+v, want expiry footer", embed.Footer)
+	}
+	if len(comps) != 1 {
+		t.Fatalf("len(comps) = %d, want 1 action row", len(comps))
+	}
+	row, ok := comps[0].(discord.ActionRowComponent)
+	if !ok || len(row.Components) != 2 {
+		t.Fatalf("unexpected action row: %+v", comps[0])
+	}
+	approveBtn, ok1 := row.Components[0].(discord.ButtonComponent)
+	cancelBtn, ok2 := row.Components[1].(discord.ButtonComponent)
+	if !ok1 || !ok2 {
+		t.Fatalf("action row children must be buttons: %+v", row.Components)
+	}
+	if approveBtn.CustomID != "copilot:approve:"+gotPlans[0].ID.String() {
+		t.Errorf("approveBtn.CustomID = %q, want copilot:approve:%s", approveBtn.CustomID, gotPlans[0].ID)
+	}
+	if cancelBtn.CustomID != "copilot:cancel:"+gotPlans[0].ID.String() {
+		t.Errorf("cancelBtn.CustomID = %q, want copilot:cancel:%s", cancelBtn.CustomID, gotPlans[0].ID)
+	}
 }

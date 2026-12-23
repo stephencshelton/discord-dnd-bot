@@ -41,7 +41,54 @@ const (
 	ActionInviteEvent      = "invite_event"
 	ActionTriggerWorldTick = "trigger_world_tick"
 	ActionTriggerBroadcast = "trigger_broadcast"
+
+	// MaxShopBuyQuantity caps a single shop_buy action's quantity so one
+	// approved plan step cannot trigger an unbounded loop of sequential
+	// catalog_orders transactions against Discord's interaction budget.
+	MaxShopBuyQuantity = 10
+
+	// maxStepPreviewRunes bounds optional free-text snippets (hook notes,
+	// reasons) inside FormatActionStep so Action Plan Card lines stay compact.
+	maxStepPreviewRunes = 60
 )
+
+var configActionKinds = map[string]bool{
+	ActionUpsertPersona: true,
+	ActionUpsertEvent:   true,
+	ActionEditPrompts:   true,
+	ActionEditBroadcast: true,
+	ActionToggleModule:  true,
+	ActionSetApproval:   true,
+}
+
+// IsConfigAction reports whether actionKind mutates the campaign pack JSON.
+func IsConfigAction(actionKind string) bool {
+	return configActionKinds[actionKind]
+}
+
+// PlanHasConfigAction reports whether any action in actions mutates the
+// campaign pack JSON (requiring optimistic concurrency verification via
+// config_hash before execution).
+func PlanHasConfigAction(actions []PlanAction) bool {
+	for _, a := range actions {
+		if IsConfigAction(a.Kind) {
+			return true
+		}
+	}
+	return false
+}
+
+// PlanNeedsBroadcastSync reports whether any action in actions modifies
+// broadcast settings or module toggles, requiring SyncBroadcastSchedule after
+// persisting the updated campaign pack.
+func PlanNeedsBroadcastSync(actions []PlanAction) bool {
+	for _, a := range actions {
+		if a.Kind == ActionEditBroadcast || a.Kind == ActionToggleModule {
+			return true
+		}
+	}
+	return false
+}
 
 var playerActionKinds = map[string]bool{
 	ActionShopBuy:      true,
@@ -231,6 +278,9 @@ func validateAndDryRunAction(pack *campaignpack.Pack, act PlanAction) (bool, err
 		if p.Quantity < 0 {
 			return false, fmt.Errorf("quantity must be >= 1 when specified")
 		}
+		if p.Quantity > MaxShopBuyQuantity {
+			return false, fmt.Errorf("quantity must be <= %d", MaxShopBuyQuantity)
+		}
 		return false, nil
 
 	case ActionShopCraft:
@@ -312,157 +362,10 @@ func validateAndDryRunAction(pack *campaignpack.Pack, act PlanAction) (bool, err
 		return false, nil
 
 	// --- DM campaignpack mutations (dry-run on scratch pack) ---
-	case ActionUpsertPersona:
-		var p struct {
-			Key     string               `json:"key"`
-			Persona campaignpack.Persona `json:"persona"`
-		}
-		if err := decodeStrictJSON(act.Params, &p); err != nil {
+	case ActionUpsertPersona, ActionUpsertEvent, ActionEditPrompts, ActionEditBroadcast, ActionToggleModule, ActionSetApproval:
+		if _, err := ApplyConfigAction(pack, act); err != nil {
 			return false, err
 		}
-		key := strings.TrimSpace(p.Key)
-		if key == "" {
-			return false, fmt.Errorf("key is required")
-		}
-		if pack.Personas == nil {
-			pack.Personas = make(map[string]campaignpack.Persona)
-		}
-		pack.Personas[key] = p.Persona
-		return true, nil
-
-	case ActionUpsertEvent:
-		var p struct {
-			Key   string                     `json:"key"`
-			Event campaignpack.EventTypeSpec `json:"event"`
-		}
-		if err := decodeStrictJSON(act.Params, &p); err != nil {
-			return false, err
-		}
-		key := strings.TrimSpace(p.Key)
-		if key == "" {
-			return false, fmt.Errorf("key is required")
-		}
-		if pack.Events == nil {
-			pack.Events = make(map[string]campaignpack.EventTypeSpec)
-		}
-		pack.Events[key] = p.Event
-		return true, nil
-
-	case ActionEditPrompts:
-		var p struct {
-			VoiceStyle   *string `json:"voice_style,omitempty"`
-			ArtStyle     *string `json:"art_style,omitempty"`
-			NotesFocus   *string `json:"notes_focus,omitempty"`
-			PrepFocus    *string `json:"prep_focus,omitempty"`
-			RecapTone    *string `json:"recap_tone,omitempty"`
-			ExtractFocus *string `json:"extract_focus,omitempty"`
-			CriticFocus  *string `json:"critic_focus,omitempty"`
-		}
-		if err := decodeStrictJSON(act.Params, &p); err != nil {
-			return false, err
-		}
-		if p.VoiceStyle == nil && p.ArtStyle == nil && p.NotesFocus == nil &&
-			p.PrepFocus == nil && p.RecapTone == nil && p.ExtractFocus == nil && p.CriticFocus == nil {
-			return false, fmt.Errorf("at least one prompt tuning field must be specified")
-		}
-		if pack.Prompts == nil {
-			pack.Prompts = &campaignpack.PromptTuning{}
-		}
-		if p.VoiceStyle != nil {
-			pack.Prompts.VoiceStyle = *p.VoiceStyle
-		}
-		if p.ArtStyle != nil {
-			pack.Prompts.ArtStyle = *p.ArtStyle
-		}
-		if p.NotesFocus != nil {
-			pack.Prompts.NotesFocus = *p.NotesFocus
-		}
-		if p.PrepFocus != nil {
-			pack.Prompts.PrepFocus = *p.PrepFocus
-		}
-		if p.RecapTone != nil {
-			pack.Prompts.RecapTone = *p.RecapTone
-		}
-		if p.ExtractFocus != nil {
-			pack.Prompts.ExtractFocus = *p.ExtractFocus
-		}
-		if p.CriticFocus != nil {
-			pack.Prompts.CriticFocus = *p.CriticFocus
-		}
-		return true, nil
-
-	case ActionEditBroadcast:
-		var p struct {
-			PersonaKey            *string   `json:"persona_key,omitempty"`
-			Title                 *string   `json:"title,omitempty"`
-			ScheduleIntervalHours *int      `json:"schedule_interval_hours,omitempty"`
-			BackgroundTemplates   *[]string `json:"background_templates,omitempty"`
-			IncludeFronts         *bool     `json:"include_fronts,omitempty"`
-		}
-		if err := decodeStrictJSON(act.Params, &p); err != nil {
-			return false, err
-		}
-		if p.PersonaKey == nil && p.Title == nil && p.ScheduleIntervalHours == nil &&
-			p.BackgroundTemplates == nil && p.IncludeFronts == nil {
-			return false, fmt.Errorf("at least one broadcast field must be specified")
-		}
-		if pack.Broadcast == nil {
-			pack.Broadcast = &campaignpack.BroadcastSpec{}
-		}
-		if p.PersonaKey != nil {
-			pack.Broadcast.PersonaKey = *p.PersonaKey
-		}
-		if p.Title != nil {
-			pack.Broadcast.Title = *p.Title
-		}
-		if p.ScheduleIntervalHours != nil {
-			pack.Broadcast.ScheduleIntervalHours = *p.ScheduleIntervalHours
-		}
-		if p.BackgroundTemplates != nil {
-			pack.Broadcast.BackgroundTemplates = *p.BackgroundTemplates
-		}
-		if p.IncludeFronts != nil {
-			pack.Broadcast.IncludeFronts = *p.IncludeFronts
-		}
-		return true, nil
-
-	case ActionToggleModule:
-		var p struct {
-			Module  string `json:"module"`
-			Enabled *bool  `json:"enabled"`
-		}
-		if err := decodeStrictJSON(act.Params, &p); err != nil {
-			return false, err
-		}
-		mod := strings.TrimSpace(p.Module)
-		if mod == "" {
-			return false, fmt.Errorf("module is required")
-		}
-		if p.Enabled == nil {
-			return false, fmt.Errorf("enabled boolean is required")
-		}
-		if pack.Modules == nil {
-			pack.Modules = make(map[string]bool)
-		}
-		pack.Modules[mod] = *p.Enabled
-		return true, nil
-
-	case ActionSetApproval:
-		var p struct {
-			Kind string                    `json:"kind"`
-			Mode campaignpack.ApprovalMode `json:"mode"`
-		}
-		if err := decodeStrictJSON(act.Params, &p); err != nil {
-			return false, err
-		}
-		kind := strings.TrimSpace(p.Kind)
-		if kind == "" {
-			return false, fmt.Errorf("kind is required")
-		}
-		if pack.ApprovalPolicies == nil {
-			pack.ApprovalPolicies = make(map[string]campaignpack.ApprovalMode)
-		}
-		pack.ApprovalPolicies[kind] = p.Mode
 		return true, nil
 
 	// --- DM operational actions ---
@@ -637,6 +540,381 @@ func validateAndDryRunAction(pack *campaignpack.Pack, act PlanAction) (bool, err
 	default:
 		return false, fmt.Errorf("unsupported action kind %q", act.Kind)
 	}
+}
+
+// ApplyConfigAction applies a single campaign-config PlanAction onto pack and
+// returns a concise human-readable receipt describing the mutation. Shared by
+// propose_plan dry-run validation and live gateway plan execution so both paths
+// enforce identical field semantics.
+func ApplyConfigAction(pack *campaignpack.Pack, act PlanAction) (string, error) {
+	switch act.Kind {
+	case ActionUpsertPersona:
+		var p struct {
+			Key     string               `json:"key"`
+			Persona campaignpack.Persona `json:"persona"`
+		}
+		if err := decodeStrictJSON(act.Params, &p); err != nil {
+			return "", err
+		}
+		key := strings.TrimSpace(p.Key)
+		if key == "" {
+			return "", fmt.Errorf("key is required")
+		}
+		if pack.Personas == nil {
+			pack.Personas = make(map[string]campaignpack.Persona)
+		}
+		pack.Personas[key] = p.Persona
+		if name := strings.TrimSpace(p.Persona.Name); name != "" {
+			return fmt.Sprintf("Updated persona `%s` (%s)", key, name), nil
+		}
+		return fmt.Sprintf("Updated persona `%s`", key), nil
+
+	case ActionUpsertEvent:
+		var p struct {
+			Key   string                     `json:"key"`
+			Event campaignpack.EventTypeSpec `json:"event"`
+		}
+		if err := decodeStrictJSON(act.Params, &p); err != nil {
+			return "", err
+		}
+		key := strings.TrimSpace(p.Key)
+		if key == "" {
+			return "", fmt.Errorf("key is required")
+		}
+		if pack.Events == nil {
+			pack.Events = make(map[string]campaignpack.EventTypeSpec)
+		}
+		pack.Events[key] = p.Event
+		if label := strings.TrimSpace(p.Event.Label); label != "" {
+			return fmt.Sprintf("Updated event `%s` (%s)", key, label), nil
+		}
+		return fmt.Sprintf("Updated event `%s`", key), nil
+
+	case ActionEditPrompts:
+		var p struct {
+			VoiceStyle   *string `json:"voice_style,omitempty"`
+			ArtStyle     *string `json:"art_style,omitempty"`
+			NotesFocus   *string `json:"notes_focus,omitempty"`
+			PrepFocus    *string `json:"prep_focus,omitempty"`
+			RecapTone    *string `json:"recap_tone,omitempty"`
+			ExtractFocus *string `json:"extract_focus,omitempty"`
+			CriticFocus  *string `json:"critic_focus,omitempty"`
+		}
+		if err := decodeStrictJSON(act.Params, &p); err != nil {
+			return "", err
+		}
+		if p.VoiceStyle == nil && p.ArtStyle == nil && p.NotesFocus == nil &&
+			p.PrepFocus == nil && p.RecapTone == nil && p.ExtractFocus == nil && p.CriticFocus == nil {
+			return "", fmt.Errorf("at least one prompt tuning field must be specified")
+		}
+		if pack.Prompts == nil {
+			pack.Prompts = &campaignpack.PromptTuning{}
+		}
+		var updated []string
+		if p.VoiceStyle != nil {
+			pack.Prompts.VoiceStyle = *p.VoiceStyle
+			updated = append(updated, "voice_style")
+		}
+		if p.ArtStyle != nil {
+			pack.Prompts.ArtStyle = *p.ArtStyle
+			updated = append(updated, "art_style")
+		}
+		if p.NotesFocus != nil {
+			pack.Prompts.NotesFocus = *p.NotesFocus
+			updated = append(updated, "notes_focus")
+		}
+		if p.PrepFocus != nil {
+			pack.Prompts.PrepFocus = *p.PrepFocus
+			updated = append(updated, "prep_focus")
+		}
+		if p.RecapTone != nil {
+			pack.Prompts.RecapTone = *p.RecapTone
+			updated = append(updated, "recap_tone")
+		}
+		if p.ExtractFocus != nil {
+			pack.Prompts.ExtractFocus = *p.ExtractFocus
+			updated = append(updated, "extract_focus")
+		}
+		if p.CriticFocus != nil {
+			pack.Prompts.CriticFocus = *p.CriticFocus
+			updated = append(updated, "critic_focus")
+		}
+		return fmt.Sprintf("Updated prompt tuning (%s)", strings.Join(updated, ", ")), nil
+
+	case ActionEditBroadcast:
+		var p struct {
+			PersonaKey            *string   `json:"persona_key,omitempty"`
+			Title                 *string   `json:"title,omitempty"`
+			ScheduleIntervalHours *int      `json:"schedule_interval_hours,omitempty"`
+			BackgroundTemplates   *[]string `json:"background_templates,omitempty"`
+			IncludeFronts         *bool     `json:"include_fronts,omitempty"`
+		}
+		if err := decodeStrictJSON(act.Params, &p); err != nil {
+			return "", err
+		}
+		if p.PersonaKey == nil && p.Title == nil && p.ScheduleIntervalHours == nil &&
+			p.BackgroundTemplates == nil && p.IncludeFronts == nil {
+			return "", fmt.Errorf("at least one broadcast field must be specified")
+		}
+		if pack.Broadcast == nil {
+			pack.Broadcast = &campaignpack.BroadcastSpec{}
+		}
+		var updated []string
+		if p.PersonaKey != nil {
+			pack.Broadcast.PersonaKey = *p.PersonaKey
+			updated = append(updated, "persona_key")
+		}
+		if p.Title != nil {
+			pack.Broadcast.Title = *p.Title
+			updated = append(updated, "title")
+		}
+		if p.ScheduleIntervalHours != nil {
+			pack.Broadcast.ScheduleIntervalHours = *p.ScheduleIntervalHours
+			updated = append(updated, "schedule_interval_hours")
+		}
+		if p.BackgroundTemplates != nil {
+			pack.Broadcast.BackgroundTemplates = *p.BackgroundTemplates
+			updated = append(updated, "background_templates")
+		}
+		if p.IncludeFronts != nil {
+			pack.Broadcast.IncludeFronts = *p.IncludeFronts
+			updated = append(updated, "include_fronts")
+		}
+		return fmt.Sprintf("Updated broadcast settings (%s)", strings.Join(updated, ", ")), nil
+
+	case ActionToggleModule:
+		var p struct {
+			Module  string `json:"module"`
+			Enabled *bool  `json:"enabled"`
+		}
+		if err := decodeStrictJSON(act.Params, &p); err != nil {
+			return "", err
+		}
+		mod := strings.TrimSpace(p.Module)
+		if mod == "" {
+			return "", fmt.Errorf("module is required")
+		}
+		if p.Enabled == nil {
+			return "", fmt.Errorf("enabled boolean is required")
+		}
+		if pack.Modules == nil {
+			pack.Modules = make(map[string]bool)
+		}
+		pack.Modules[mod] = *p.Enabled
+		state := "disabled"
+		if *p.Enabled {
+			state = "enabled"
+		}
+		return fmt.Sprintf("Set module `%s` to %s", mod, state), nil
+
+	case ActionSetApproval:
+		var p struct {
+			Kind string                    `json:"kind"`
+			Mode campaignpack.ApprovalMode `json:"mode"`
+		}
+		if err := decodeStrictJSON(act.Params, &p); err != nil {
+			return "", err
+		}
+		kind := strings.TrimSpace(p.Kind)
+		if kind == "" {
+			return "", fmt.Errorf("kind is required")
+		}
+		if pack.ApprovalPolicies == nil {
+			pack.ApprovalPolicies = make(map[string]campaignpack.ApprovalMode)
+		}
+		pack.ApprovalPolicies[kind] = p.Mode
+		return fmt.Sprintf("Set approval policy `%s` → `%s`", kind, p.Mode), nil
+
+	default:
+		return "", fmt.Errorf("action kind %q is not a campaign config action", act.Kind)
+	}
+}
+
+// FormatActionStep renders a concise, human-readable one-line description of a
+// PlanAction for Action Plan Cards in Discord.
+func FormatActionStep(act PlanAction) string {
+	switch act.Kind {
+	case ActionShopBuy:
+		var p struct {
+			ItemKey  string `json:"item_key"`
+			Quantity int    `json:"quantity"`
+		}
+		if json.Unmarshal(act.Params, &p) == nil && strings.TrimSpace(p.ItemKey) != "" {
+			if p.Quantity > 1 {
+				return fmt.Sprintf("Buy %dx `%s`", p.Quantity, strings.TrimSpace(p.ItemKey))
+			}
+			return fmt.Sprintf("Buy `%s`", strings.TrimSpace(p.ItemKey))
+		}
+	case ActionShopCraft:
+		var p struct {
+			RecipeKey string `json:"recipe_key"`
+		}
+		if json.Unmarshal(act.Params, &p) == nil && strings.TrimSpace(p.RecipeKey) != "" {
+			return fmt.Sprintf("Craft `%s`", strings.TrimSpace(p.RecipeKey))
+		}
+	case ActionStartEvent:
+		var p struct {
+			EventKey string `json:"event_key"`
+			Note     string `json:"note"`
+		}
+		if json.Unmarshal(act.Params, &p) == nil && strings.TrimSpace(p.EventKey) != "" {
+			if note := strings.TrimSpace(p.Note); note != "" {
+				return fmt.Sprintf("Start event `%s` (%s)", strings.TrimSpace(p.EventKey), truncateRunes(note, maxStepPreviewRunes))
+			}
+			return fmt.Sprintf("Start event `%s`", strings.TrimSpace(p.EventKey))
+		}
+	case ActionClaimDrop:
+		var p struct {
+			DropID   string `json:"drop_id"`
+			Decision string `json:"decision"`
+		}
+		if json.Unmarshal(act.Params, &p) == nil && strings.TrimSpace(p.DropID) != "" {
+			dec := strings.TrimSpace(p.Decision)
+			if dec == "" {
+				dec = "claim"
+			}
+			return fmt.Sprintf("%s sealed drop `%s`", dec, strings.TrimSpace(p.DropID))
+		}
+	case ActionSetDropOptIn:
+		var p struct {
+			OptInTag string `json:"opt_in_tag"`
+			Enabled  *bool  `json:"enabled"`
+		}
+		if json.Unmarshal(act.Params, &p) == nil && strings.TrimSpace(p.OptInTag) != "" && p.Enabled != nil {
+			verb := "Disable"
+			if *p.Enabled {
+				verb = "Enable"
+			}
+			return fmt.Sprintf("%s drop opt-in `%s`", verb, strings.TrimSpace(p.OptInTag))
+		}
+	case ActionUpsertPersona:
+		var p struct {
+			Key     string               `json:"key"`
+			Persona campaignpack.Persona `json:"persona"`
+		}
+		if json.Unmarshal(act.Params, &p) == nil && strings.TrimSpace(p.Key) != "" {
+			if name := strings.TrimSpace(p.Persona.Name); name != "" {
+				return fmt.Sprintf("Upsert persona `%s` (%s)", strings.TrimSpace(p.Key), name)
+			}
+			return fmt.Sprintf("Upsert persona `%s`", strings.TrimSpace(p.Key))
+		}
+	case ActionUpsertEvent:
+		var p struct {
+			Key   string                     `json:"key"`
+			Event campaignpack.EventTypeSpec `json:"event"`
+		}
+		if json.Unmarshal(act.Params, &p) == nil && strings.TrimSpace(p.Key) != "" {
+			if label := strings.TrimSpace(p.Event.Label); label != "" {
+				return fmt.Sprintf("Upsert event `%s` (%s)", strings.TrimSpace(p.Key), label)
+			}
+			return fmt.Sprintf("Upsert event `%s`", strings.TrimSpace(p.Key))
+		}
+	case ActionEditPrompts:
+		return "Update campaign prompt tuning"
+	case ActionEditBroadcast:
+		return "Update broadcast configuration"
+	case ActionToggleModule:
+		var p struct {
+			Module  string `json:"module"`
+			Enabled *bool  `json:"enabled"`
+		}
+		if json.Unmarshal(act.Params, &p) == nil && strings.TrimSpace(p.Module) != "" && p.Enabled != nil {
+			verb := "Disable"
+			if *p.Enabled {
+				verb = "Enable"
+			}
+			return fmt.Sprintf("%s module `%s`", verb, strings.TrimSpace(p.Module))
+		}
+	case ActionSetApproval:
+		var p struct {
+			Kind string `json:"kind"`
+			Mode string `json:"mode"`
+		}
+		if json.Unmarshal(act.Params, &p) == nil && strings.TrimSpace(p.Kind) != "" {
+			return fmt.Sprintf("Set approval policy `%s` → `%s`", strings.TrimSpace(p.Kind), strings.TrimSpace(p.Mode))
+		}
+	case ActionSetClock:
+		var p struct {
+			Key      string `json:"key"`
+			Label    string `json:"label"`
+			MaxValue int64  `json:"max_value"`
+		}
+		if json.Unmarshal(act.Params, &p) == nil && strings.TrimSpace(p.Key) != "" {
+			return fmt.Sprintf("Set clock `%s` (%s, max %d)", strings.TrimSpace(p.Key), strings.TrimSpace(p.Label), p.MaxValue)
+		}
+	case ActionTickClock:
+		var p struct {
+			Key    string `json:"key"`
+			Delta  int64  `json:"delta"`
+			Reason string `json:"reason"`
+		}
+		if json.Unmarshal(act.Params, &p) == nil && strings.TrimSpace(p.Key) != "" {
+			base := fmt.Sprintf("Tick clock `%s` by `%+d`", strings.TrimSpace(p.Key), p.Delta)
+			if r := strings.TrimSpace(p.Reason); r != "" {
+				return fmt.Sprintf("%s (%s)", base, truncateRunes(r, maxStepPreviewRunes))
+			}
+			return base
+		}
+	case ActionResetClock:
+		var p struct {
+			Key    string `json:"key"`
+			Reason string `json:"reason"`
+		}
+		if json.Unmarshal(act.Params, &p) == nil && strings.TrimSpace(p.Key) != "" {
+			base := fmt.Sprintf("Reset clock `%s`", strings.TrimSpace(p.Key))
+			if r := strings.TrimSpace(p.Reason); r != "" {
+				return fmt.Sprintf("%s (%s)", base, truncateRunes(r, maxStepPreviewRunes))
+			}
+			return base
+		}
+	case ActionAdjustMeter:
+		var p struct {
+			CharacterID   string `json:"character_id"`
+			CharacterName string `json:"character_name"`
+			Key           string `json:"key"`
+			Delta         int64  `json:"delta"`
+			Reason        string `json:"reason"`
+		}
+		if json.Unmarshal(act.Params, &p) == nil && strings.TrimSpace(p.Key) != "" {
+			target := strings.TrimSpace(p.CharacterName)
+			if target == "" {
+				target = strings.TrimSpace(p.CharacterID)
+			}
+			base := fmt.Sprintf("Adjust meter `%s` for %s by `%+d`", strings.TrimSpace(p.Key), target, p.Delta)
+			if r := strings.TrimSpace(p.Reason); r != "" {
+				return fmt.Sprintf("%s (%s)", base, truncateRunes(r, maxStepPreviewRunes))
+			}
+			return base
+		}
+	case ActionSendDrop:
+		var p struct {
+			RecipientUserID string `json:"recipient_user_id"`
+			Kind            string `json:"kind"`
+			Title           string `json:"title"`
+		}
+		if json.Unmarshal(act.Params, &p) == nil && strings.TrimSpace(p.Title) != "" {
+			return fmt.Sprintf("Send sealed %s **%s** to <@%s>", strings.TrimSpace(p.Kind), strings.TrimSpace(p.Title), strings.TrimSpace(p.RecipientUserID))
+		}
+	case ActionInviteEvent:
+		var p struct {
+			EventKey     string `json:"event_key"`
+			TargetUserID string `json:"target_user_id"`
+		}
+		if json.Unmarshal(act.Params, &p) == nil && strings.TrimSpace(p.EventKey) != "" {
+			return fmt.Sprintf("Invite <@%s> to event `%s`", strings.TrimSpace(p.TargetUserID), strings.TrimSpace(p.EventKey))
+		}
+	case ActionTriggerWorldTick:
+		var p struct {
+			FrontKey string `json:"front_key"`
+		}
+		if json.Unmarshal(act.Params, &p) == nil && strings.TrimSpace(p.FrontKey) != "" {
+			return fmt.Sprintf("Trigger world tick for front `%s`", strings.TrimSpace(p.FrontKey))
+		}
+		return "Trigger world tick for all active fronts"
+	case ActionTriggerBroadcast:
+		return "Trigger in-world broadcast"
+	}
+	return fmt.Sprintf("Run `%s`", act.Kind)
 }
 
 func decodeStrictJSON(raw json.RawMessage, dst any) error {

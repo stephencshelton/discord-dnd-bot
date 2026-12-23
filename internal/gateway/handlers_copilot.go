@@ -25,22 +25,25 @@ const (
 	copilotComponentPrefix = "copilot"
 	copilotActionReset     = "reset"
 	copilotActionClose     = "close"
+	copilotActionApprove   = "approve"
+	copilotActionCancel    = "cancel"
 )
 
-// copilotButtonCustomID encodes a copilot session control button custom ID in
-// the "copilot:<action>:<session_uuid>" format matched by PrefixCustomID.
-func copilotButtonCustomID(action string, sessionID uuid.UUID) string {
-	return fmt.Sprintf("%s:%s:%s", copilotComponentPrefix, action, sessionID.String())
+// copilotButtonCustomID encodes a copilot button custom ID in the
+// "copilot:<action>:<uuid>" format matched by PrefixCustomID.
+func copilotButtonCustomID(action string, targetID uuid.UUID) string {
+	return fmt.Sprintf("%s:%s:%s", copilotComponentPrefix, action, targetID.String())
 }
 
-// parseCopilotButtonCustomID decodes a "copilot:<action>:<session_uuid>"
-// button custom ID.
-func parseCopilotButtonCustomID(id string) (action string, sessionID uuid.UUID, ok bool) {
+// parseCopilotButtonCustomID decodes a "copilot:<action>:<uuid>" button custom ID.
+func parseCopilotButtonCustomID(id string) (action string, targetID uuid.UUID, ok bool) {
 	parts := strings.Split(id, ":")
 	if len(parts) != 3 || parts[0] != copilotComponentPrefix {
 		return "", uuid.Nil, false
 	}
-	if parts[1] != copilotActionReset && parts[1] != copilotActionClose {
+	switch parts[1] {
+	case copilotActionReset, copilotActionClose, copilotActionApprove, copilotActionCancel:
+	default:
 		return "", uuid.Nil, false
 	}
 	parsed, err := uuid.Parse(parts[2])
@@ -53,11 +56,11 @@ func parseCopilotButtonCustomID(id string) (action string, sessionID uuid.UUID, 
 func copilotWelcomeEmbed(campName, role, personaName string) discord.Embed {
 	title := "🧭 Player Concierge"
 	color := colorTeal
-	desc := fmt.Sprintf("Connected to **%s** in **Player Concierge** mode (read-only).\nAsk about your character, meters, public clocks, available events, shop catalog, or claimable drops — just type a message here.", campName)
+	desc := fmt.Sprintf("Connected to **%s** in **Player Concierge** mode.\nAsk about your character, meters, public clocks, available events, shop catalog, or claimable drops — or ask to stage an Action Plan for your approval.", campName)
 	if role == db.CopilotRoleDM {
 		title = "🛠️ DM Copilot"
 		color = colorViolet
-		desc = fmt.Sprintf("Connected to **%s** in **DM Copilot** mode (read-only).\nAsk about campaign config, clocks, meters, world state, fronts, pending proposals, invites, or events — just type a message here.", campName)
+		desc = fmt.Sprintf("Connected to **%s** in **DM Copilot** mode.\nAsk about campaign config, clocks, meters, world state, fronts, pending proposals, invites, or events — or ask to stage an Action Plan for your approval.", campName)
 	} else if strings.TrimSpace(personaName) != "" {
 		title = fmt.Sprintf("🧭 Player Concierge — %s", personaName)
 	}
@@ -306,10 +309,19 @@ func (g *Gateway) handleCopilotClose(ctx context.Context, ic *ictx) error {
 
 func (g *Gateway) handleCopilotButton(ctx context.Context, e *events.ComponentInteractionCreate, data discord.ButtonInteractionData) {
 	log := logging.FromContext(ctx, g.logger())
-	action, sessionID, ok := parseCopilotButtonCustomID(data.CustomID())
+	action, targetID, ok := parseCopilotButtonCustomID(data.CustomID())
 	if !ok {
 		return
 	}
+	switch action {
+	case copilotActionApprove:
+		g.handleCopilotPlanApprove(ctx, e, targetID)
+		return
+	case copilotActionCancel:
+		g.handleCopilotPlanCancel(ctx, e, targetID)
+		return
+	}
+
 	replyEphemeral := func(content string) {
 		_ = e.CreateMessage(discord.MessageCreate{
 			Content: content,
@@ -320,11 +332,11 @@ func (g *Gateway) handleCopilotButton(ctx context.Context, e *events.ComponentIn
 	guildID := componentGuildID(e)
 	channelID := e.Channel().ID().String()
 	msg, closedThreadID, err := executeCopilotButtonAction(
-		ctx, g.store, g.allowsGuild, action, sessionID,
+		ctx, g.store, g.allowsGuild, action, targetID,
 		e.User().ID.String(), channelID, guildID,
 	)
 	if err != nil {
-		log.Error("copilot button action failed", "action", action, "session_id", sessionID, "err", err)
+		log.Error("copilot button action failed", "action", action, "session_id", targetID, "err", err)
 		replyEphemeral("Something went wrong. Please try again.")
 		return
 	}
