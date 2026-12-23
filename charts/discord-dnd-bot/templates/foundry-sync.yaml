@@ -1,0 +1,113 @@
+{{- $root := . -}}
+{{- range $inst := .Values.foundrySync.instances }}
+{{- $name := required "foundrySync.instances[].name is required" $inst.name -}}
+{{- $foundryUrl := required (printf "foundrySync.instances[%s].foundryUrl is required" $name) $inst.foundryUrl -}}
+{{- $component := printf "foundry-sync-%s" $name -}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "discord-dnd-bot.fullname" $root }}-foundry-sync-{{ $name }}
+  labels:
+    {{- include "discord-dnd-bot.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: {{ $component }}
+spec:
+  replicas: 1
+  # Prevent two headless Chromium sessions from fighting over the same Foundry
+  # user login during rollouts.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "discord-dnd-bot.componentSelectorLabels" (dict "root" $root "component" $component) | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "discord-dnd-bot.componentSelectorLabels" (dict "root" $root "component" $component) | nindent 8 }}
+        {{- with $root.Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "discord-dnd-bot.serviceAccountName" $root }}
+      {{- with $root.Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml $root.Values.foundrySync.podSecurityContext | nindent 8 }}
+      containers:
+        - name: foundry-sync
+          image: "{{ $root.Values.foundrySync.image.repository }}:{{ $root.Values.foundrySync.image.tag | default $root.Chart.AppVersion }}"
+          imagePullPolicy: {{ $root.Values.foundrySync.image.pullPolicy | default "IfNotPresent" }}
+          securityContext:
+            {{- toYaml $root.Values.foundrySync.securityContext | nindent 12 }}
+          env:
+            - name: FOUNDRY_URL
+              value: {{ $foundryUrl | quote }}
+            - name: FOUNDRY_USERNAME
+              value: {{ $inst.username | default "discord-bridge" | quote }}
+            - name: HEALTH_PORT
+              value: {{ $root.Values.foundrySync.healthPort | toString | quote }}
+            - name: HEALTH_CHECK_INTERVAL_MS
+              value: {{ $root.Values.foundrySync.healthCheckIntervalMs | toString | quote }}
+            - name: RECONNECT_BACKOFF_MIN_MS
+              value: {{ $root.Values.foundrySync.reconnectBackoffMinMs | toString | quote }}
+            - name: RECONNECT_BACKOFF_MAX_MS
+              value: {{ $root.Values.foundrySync.reconnectBackoffMaxMs | toString | quote }}
+            - name: DISABLE_CANVAS
+              value: {{ $root.Values.foundrySync.disableCanvas | toString | quote }}
+            {{- if $inst.existingSecret }}
+            - name: FOUNDRY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $inst.existingSecret | quote }}
+                  key: {{ $inst.passwordKey | default "FOUNDRY_PASSWORD" | quote }}
+                  optional: true
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ $root.Values.foundrySync.healthPort }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 15
+            timeoutSeconds: 5
+          resources:
+            {{- toYaml ($inst.resources | default $root.Values.foundrySync.resources) | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            # Kubernetes defaults /dev/shm to 64Mi, which causes Chromium tab
+            # crashes under memory pressure; mount a 128Mi in-memory emptyDir.
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 128Mi
+      {{- with $root.Values.foundrySync.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $root.Values.foundrySync.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $root.Values.foundrySync.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{ end -}}

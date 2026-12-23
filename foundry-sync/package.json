@@ -1,0 +1,17 @@
+{
+  "name": "foundry-sync",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Headless Playwright companion that keeps the discord-dnd-bridge Foundry VTT module active without a human GM browser open.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node src/index.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "1.52.0"
+  }
+}

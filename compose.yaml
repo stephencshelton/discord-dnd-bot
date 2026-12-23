@@ -268,6 +268,43 @@ services:
     volumes:
       - foundry-data:/data
       - ./foundry-module/discord-dnd-bridge:/data/Data/modules/discord-dnd-bridge:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:30000/api/status >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    restart: unless-stopped
+
+  # Optional headless Playwright companion that stays logged into Foundry VTT as
+  # the bridge user so `discord-dnd-bridge` keeps syncing even when no human GM
+  # browser is open. Enable alongside Foundry with:
+  #   docker compose --profile foundry --profile foundry-sync up -d --build
+  foundry-sync:
+    build: ./foundry-sync
+    profiles: ["foundry-sync"]
+    depends_on:
+      foundry:
+        condition: service_healthy
+    environment:
+      FOUNDRY_URL: http://foundry:30000
+      FOUNDRY_USERNAME: ${FOUNDRY_SYNC_USERNAME:-discord-bridge}
+      FOUNDRY_PASSWORD: ${FOUNDRY_SYNC_PASSWORD:-}
+      HEALTH_PORT: "8088"
+      DISABLE_CANVAS: ${FOUNDRY_SYNC_DISABLE_CANVAS:-true}
+    shm_size: "128m"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:8088/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     restart: unless-stopped
 
 volumes:
