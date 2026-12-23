@@ -945,3 +945,66 @@ priorityClass:
   name: ""
   value: 1000000
   description: "High priority for discord-dnd-bot stateful/queue components (protects from node consolidation eviction)."
+
+# -------------------------------------------------------------------------
+# Headless Foundry VTT sync companion(s) — OPTIONAL, empty by default.
+#
+# Keeps a headless Chromium browser logged into each configured Foundry VTT
+# world as a dedicated bot user (e.g. "discord-bridge") so the browser-resident
+# `discord-dnd-bridge` module stays active and syncs character snapshots /
+# outbox mutations even when no human GM browser tab is open.
+#
+# Each entry under `instances` renders its own standalone Deployment
+# (`<fullname>-foundry-sync-<name>`) with `strategy.type: Recreate` so two
+# headless sessions never fight over the same Foundry user login.
+# -------------------------------------------------------------------------
+foundrySync:
+  image:
+    repository: ghcr.io/stephencshelton/discord-dnd-bot-foundry-sync
+    # Defaults to .Chart.AppVersion when empty.
+    tag: ""
+    pullPolicy: IfNotPresent
+  # Port the companion's /healthz and /readyz HTTP server listens on.
+  healthPort: 8088
+  # When true, sets Foundry's `core.noCanvas` setting to true and reloads once
+  # so headless Chromium skips PixiJS/WebGL software rendering 24/7.
+  disableCanvas: true
+  # Health check polling interval and reconnect exponential backoff bounds (ms).
+  healthCheckIntervalMs: 15000
+  reconnectBackoffMinMs: 5000
+  reconnectBackoffMaxMs: 60000
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "256Mi"
+    limits:
+      cpu: "500m"
+      memory: "768Mi"
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop:
+        - ALL
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  # Foundry VTT worlds to keep synced. Leave empty to deploy zero companions.
+  # Example:
+  #   instances:
+  #     - name: spore-war
+  #       foundryUrl: http://foundry-vtt.foundry-vtt.svc.cluster.local
+  #       username: discord-bridge
+  #       existingSecret: foundry-sync-spore-war
+  #       passwordKey: FOUNDRY_PASSWORD
+  #       # Optional per-instance resource overrides:
+  #       # resources:
+  #       #   requests: { cpu: "100m", memory: "256Mi" }
+  #       #   limits:   { cpu: "500m", memory: "768Mi" }
+  instances: []

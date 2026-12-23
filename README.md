@@ -411,6 +411,14 @@ To test slash commands, voice capture, S3 audio checkpointing, prompts, and work
    ```
 
    Foundry listens on `http://127.0.0.1:30000` (default admin key `foundrydev`), with the generic `foundry-module/discord-dnd-bridge` module mounted read-only into `/data/Data/modules/discord-dnd-bridge`. The `gateway` container pre-allows `http://127.0.0.1:30000` and `http://localhost:30000` via `VTT_BRIDGE_ALLOWED_ORIGINS`. Enable **Discord D&D Bridge** in your Foundry world's **Manage Modules** dialog, generate a bridge token via `/vtt-bridge token`, and configure the module's **Bridge URL** and **Bridge Token** settings (see [`foundry-module/discord-dnd-bridge/README.md`](foundry-module/discord-dnd-bridge/README.md)).
+
+   To also run the optional headless Playwright `foundry-sync` companion so `discord-dnd-bridge` stays connected without a human GM browser tab open, create a dedicated Foundry user (default `discord-bridge`) and enable the `foundry-sync` profile:
+
+   ```bash
+   docker compose --profile foundry --profile foundry-sync up -d --build
+   ```
+
+   Configure `FOUNDRY_SYNC_USERNAME` (default `discord-bridge`) and optional `FOUNDRY_SYNC_PASSWORD` in `.env`. The companion disables Foundry's WebGL canvas (`core.noCanvas=true`) by default and serves `/healthz` and `/readyz` on port `8088`.
 4. **Or run only backing services in Docker** for faster native `go run` iteration (the same `.env` works for both modes; on Linux without Docker Desktop, set `LITELLM_BASE_URL` to `http://localhost:<port>` or your dev cluster URL when running natively):
 
    ```bash
@@ -515,6 +523,26 @@ helm upgrade --install discord-dnd-bot charts/discord-dnd-bot \
 ```
 
 When `litellmProxy.enabled=true` and `config.litellm.baseURL` is left empty or at its default, the chart automatically sets `LITELLM_BASE_URL` to the in-cluster `<fullname>-litellm` Service. Supply `GEMINI_API_KEY` (or your chosen provider's keys) and `LITELLM_MASTER_KEY` (matching `LITELLM_API_KEY`) via `litellmProxy.existingSecret`, `litellmProxy.envFrom`, or the chart's main Secret. The default `litellmProxy.config` mirrors [`litellm-config.yaml`](litellm-config.yaml) and routes `voice-transcribe` to the bundled `stt` Service when `stt.enabled=true`.
+
+### Optional headless Foundry sync companions (`foundrySync.instances`)
+
+Because Foundry VTT modules execute inside a connected browser session, `discord-dnd-bridge` only syncs while at least one client is logged into the world. To keep one or more Foundry VTT worlds synced 24/7 without leaving a human GM browser open, configure `foundrySync.instances` in your Helm values (empty by default):
+
+```yaml
+foundrySync:
+  instances:
+    - name: spore-war
+      foundryUrl: http://foundry-vtt.foundry-vtt.svc.cluster.local
+      username: discord-bridge
+      existingSecret: foundry-sync-spore-war
+      passwordKey: FOUNDRY_PASSWORD
+    - name: dcc
+      foundryUrl: http://foundry-dcc.foundry-dcc.svc.cluster.local
+      username: discord-bridge
+      existingSecret: foundry-sync-dcc
+```
+
+Each entry renders a standalone `Deployment` (`<fullname>-foundry-sync-<name>`) with `strategy.type: Recreate` (so two headless browsers never fight over the same Foundry user login), `/healthz` and `/readyz` probes, a `128Mi` memory-backed `/dev/shm` volume for Chromium stability, and `DISABLE_CANVAS=true` so Foundry skips WebGL/PixiJS rendering. Store each world's optional `FOUNDRY_PASSWORD` in its Kubernetes Secret (or ExternalSecret) referenced by `existingSecret`; never put passwords in Helm values.
 
 ### Grafana dashboard
 
