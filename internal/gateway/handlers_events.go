@@ -893,6 +893,14 @@ func (g *Gateway) handleEventInviteButton(ctx context.Context, e *events.Compone
 		})
 		return
 	}
+	guildID := componentGuildID(e)
+	if !inviteBelongsToGuild(camp, guildID) {
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: "Invite not found.",
+			Flags:   discord.MessageFlagEphemeral,
+		})
+		return
+	}
 	pack, err := campaignpack.Parse(camp.Config)
 	if err != nil {
 		log.Error("parse campaign pack for event invite", "invite_id", inviteID, "campaign_id", camp.ID, "err", err)
@@ -991,11 +999,11 @@ func (g *Gateway) handleEventInviteButton(ctx context.Context, e *events.Compone
 			displayName: displayName,
 			invitedByID: actorID,
 		}
-		ev, postChannel, _, userErrMsg, lerr := g.launchAsyncEventCore(
+		ev, postChannel, created, userErrMsg, lerr := g.launchAsyncEventCore(
 			ctx,
-			componentGuildID(e),
+			guildID,
 			e.Channel().ID().String(),
-			"invite:"+inv.ID.String(),
+			inviteDispatchIdempotencyKey(inv.ID, e.ID().String()),
 			camp, pack, inv.EventTypeKey, spec, inv.HookNote, target,
 		)
 		if lerr != nil || userErrMsg != "" {
@@ -1019,8 +1027,28 @@ func (g *Gateway) handleEventInviteButton(ctx context.Context, e *events.Compone
 				log.Warn("record dispatched_event_id on event invite", "invite_id", inv.ID, "event_id", ev.ID, "err", serr)
 			}
 		}
+		if !created && ev != nil {
+			updateCard(fmt.Sprintf("Event `%s` is already running (`%s`).", spec.Label, ev.ID))
+			return
+		}
 		updateCard(formatEventStartConfirmation(spec, ev, postChannel, target))
 	}
+}
+
+// inviteBelongsToGuild verifies that an event invite's campaign belongs to the
+// Discord guild where the component interaction occurred, preventing cross-guild
+// state mutation or leakage of another guild's pending invites.
+func inviteBelongsToGuild(camp *db.Campaign, guildID string) bool {
+	return camp != nil && strings.TrimSpace(guildID) != "" && camp.GuildID == guildID
+}
+
+// inviteDispatchIdempotencyKey scopes async_events creation to one specific DM
+// button interaction so retrying Dispatch after a reverted launch failure
+// creates a fresh async_events row rather than colliding on an earlier
+// cancelled attempt. Concurrent double-clicks are already serialized by the
+// atomic pending -> dispatched transition on event_invites.
+func inviteDispatchIdempotencyKey(inviteID uuid.UUID, interactionID string) string {
+	return fmt.Sprintf("invite:%s:%s", inviteID, interactionID)
 }
 
 func parseEventInviteButtonCustomID(id string) (verb string, inviteID uuid.UUID, ok bool) {

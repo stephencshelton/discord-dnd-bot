@@ -320,3 +320,41 @@ func TestEventRollInvitesRegisteredInCommandSpecs(t *testing.T) {
 	}
 	t.Fatal("command 'event' not found in allCommandSpecs")
 }
+
+// TestInviteBelongsToGuildRejectsCrossGuildAndDM verifies cross-guild ownership
+// enforcement so a manager in Guild A cannot dispatch, reject, or view Guild B's
+// pending event invites.
+func TestInviteBelongsToGuildRejectsCrossGuildAndDM(t *testing.T) {
+	campA := &db.Campaign{ID: uuid.New(), GuildID: "guild-a"}
+	if !inviteBelongsToGuild(campA, "guild-a") {
+		t.Error("matching guild should be allowed")
+	}
+	if inviteBelongsToGuild(campA, "guild-b") {
+		t.Error("mismatched guild must be rejected")
+	}
+	if inviteBelongsToGuild(campA, "") || inviteBelongsToGuild(campA, "   ") {
+		t.Error("empty/DM guild must be rejected")
+	}
+	if inviteBelongsToGuild(nil, "guild-a") {
+		t.Error("nil campaign must be rejected")
+	}
+}
+
+// TestInviteDispatchIdempotencyKeyDistinctPerAttempt verifies that retrying
+// Dispatch on the same invite after a reverted failure uses a distinct
+// per-interaction idempotency key so CreateAsyncEvent does not collide with an
+// earlier cancelled attempt.
+func TestInviteDispatchIdempotencyKeyDistinctPerAttempt(t *testing.T) {
+	invID := uuid.New()
+	k1 := inviteDispatchIdempotencyKey(invID, "111111111")
+	k2 := inviteDispatchIdempotencyKey(invID, "222222222")
+	if k1 == k2 {
+		t.Fatalf("distinct dispatch attempts produced identical key %q", k1)
+	}
+	if k1 != inviteDispatchIdempotencyKey(invID, "111111111") {
+		t.Fatalf("same invite + interaction should produce deterministic key, got %q", k1)
+	}
+	if !strings.HasPrefix(k1, "invite:"+invID.String()+":") {
+		t.Errorf("key %q missing expected invite:<uuid>: prefix", k1)
+	}
+}
