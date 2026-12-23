@@ -751,3 +751,94 @@ func TestParseDowntimeBudgetAndStatusValidationRejectsInvalid(t *testing.T) {
 		})
 	}
 }
+
+// TestInviteRollAndWeightValidation verifies invite_roll and event invite_weight
+// schema bounds: chance_percent in [1, 100], max_per_session >= 0, and
+// invite_weight >= 0.
+func TestInviteRollAndWeightValidation(t *testing.T) {
+	validJSON := `{
+		"version": 1,
+		"modules": {"events": true},
+		"invite_roll": {"chance_percent": 35, "max_per_session": 2},
+		"events": {
+			"patron_summons": {
+				"label": "Patron Summons",
+				"mode": "persona_thread",
+				"access": "dm_only",
+				"invite_weight": 3
+			}
+		}
+	}`
+	pack, err := Parse([]byte(validJSON))
+	if err != nil {
+		t.Fatalf("Parse valid invite_roll pack failed: %v", err)
+	}
+	if pack.InviteRoll == nil || pack.InviteRoll.ChancePercent != 35 || pack.InviteRoll.MaxPerSession != 2 {
+		t.Fatalf("parsed InviteRoll = %+v, want {35, 2}", pack.InviteRoll)
+	}
+	if got := pack.Events["patron_summons"].InviteWeight; got != 3 {
+		t.Fatalf("InviteWeight = %d, want 3", got)
+	}
+	if _, err := pack.Marshal(); err != nil {
+		t.Fatalf("Marshal valid invite_roll pack failed: %v", err)
+	}
+
+	// Boundary values: chance_percent = 1 and 100, max_per_session = 0, invite_weight = 0.
+	for _, chance := range []int{MinInviteRollChancePercent, MaxInviteRollChancePercent} {
+		p := &Pack{
+			Version:    SupportedVersion,
+			InviteRoll: &InviteRollSpec{ChancePercent: chance, MaxPerSession: 0},
+			Events: map[string]EventTypeSpec{
+				"ev": {Label: "Ev", Mode: EventModeFormulaScene, Access: EventAccessDMOnly, InviteWeight: 0},
+			},
+		}
+		if err := Validate(p); err != nil {
+			t.Errorf("Validate(chance=%d) unexpected error: %v", chance, err)
+		}
+	}
+
+	invalidCases := []struct {
+		name    string
+		jsonStr string
+		wantErr string
+	}{
+		{
+			name:    "chance_percent zero",
+			jsonStr: `{"invite_roll": {"chance_percent": 0}}`,
+			wantErr: "chance_percent",
+		},
+		{
+			name:    "chance_percent negative",
+			jsonStr: `{"invite_roll": {"chance_percent": -5}}`,
+			wantErr: "chance_percent",
+		},
+		{
+			name:    "chance_percent over 100",
+			jsonStr: `{"invite_roll": {"chance_percent": 101}}`,
+			wantErr: "chance_percent",
+		},
+		{
+			name:    "negative max_per_session",
+			jsonStr: `{"invite_roll": {"chance_percent": 50, "max_per_session": -1}}`,
+			wantErr: "max_per_session",
+		},
+		{
+			name: "negative invite_weight",
+			jsonStr: `{"events": {"ev": {
+				"label": "Ev", "mode": "formula_scene", "access": "dm_only", "invite_weight": -1
+			}}}`,
+			wantErr: "invite_weight",
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse([]byte(tc.jsonStr))
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}

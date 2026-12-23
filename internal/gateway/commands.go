@@ -502,6 +502,13 @@ func allCommandSpecs() []commandSpec {
 					},
 				},
 				discord.ApplicationCommandOptionSubCommand{
+					Name:        "roll-invites",
+					Description: "Roll or review pending post-session event invites (DM / Manage Server only)",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionBool{Name: "reroll", Description: "Roll a fresh batch of invite suggestions even if pending invites exist"},
+					},
+				},
+				discord.ApplicationCommandOptionSubCommand{
 					Name:        "list",
 					Description: "List configured event types and your recent between-session events",
 				},

@@ -278,6 +278,10 @@ func (g *Gateway) registerDefaultRoutes() {
 		g.handleEventButton,
 	)
 	g.router.RegisterButton(
+		PrefixCustomID(eventInviteButtonPrefix),
+		g.handleEventInviteButton,
+	)
+	g.router.RegisterButton(
 		PrefixCustomID(shopComponentPrefix),
 		g.handleShopButton,
 	)
