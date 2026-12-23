@@ -42,8 +42,9 @@ func TestParseDropCustomID(t *testing.T) {
 }
 
 // TestBuildDropsListViewRespectsDiscordCapsAndDMFallback verifies that
-// /drops list renders delivery_failed drops cleanly with claim buttons, caps
-// action rows at Discord's 5-row maximum, and stays within embed/button limits.
+// /drops list renders delivery_failed drops cleanly, builds a String Select
+// Menu capped at Discord's 25-option and 100-rune limits with a View History
+// button row, and stays within embed limits.
 func TestBuildDropsListViewRespectsDiscordCapsAndDMFallback(t *testing.T) {
 	pack := &campaignpack.Pack{
 		Version: campaignpack.SupportedVersion,
@@ -52,15 +53,26 @@ func TestBuildDropsListViewRespectsDiscordCapsAndDMFallback(t *testing.T) {
 		},
 	}
 
-	// Empty state returns no components.
+	// Empty state returns the single View History button row (no empty select menu).
 	emptyEmbed, emptyComps := buildDropsListView(nil, pack)
-	if len(emptyComps) != 0 || emptyEmbed.Description == "" {
-		t.Fatalf("unexpected empty view: embed=%+v comps=%d", emptyEmbed, len(emptyComps))
+	if emptyEmbed.Description == "" {
+		t.Fatalf("unexpected empty embed description: %+v", emptyEmbed)
+	}
+	if len(emptyComps) != 1 {
+		t.Fatalf("empty drops list should return 1 action row (View History), got %d", len(emptyComps))
+	}
+	emptyRow, ok := emptyComps[0].(discord.ActionRowComponent)
+	if !ok || len(emptyRow.Components) != 1 {
+		t.Fatalf("expected single history button in empty state row, got %+v", emptyComps[0])
+	}
+	if btn, ok := emptyRow.Components[0].(discord.ButtonComponent); !ok || btn.CustomID != dropHistoryCustomID {
+		t.Fatalf("expected drop:history button in empty state, got %+v", emptyRow.Components[0])
 	}
 
-	// 7 pending drops -> at most 5 action rows, with long titles truncated <= 80 runes.
+	// 30 pending drops -> capped at 25 select options, all labels/descriptions <= 100 runes.
 	longTitle := strings.Repeat("Sealed Package Title ", 8)
-	pending := make([]db.SealedDrop, 7)
+	longSummary := strings.Repeat("A mysterious sealed parcel awaits your hand. ", 6)
+	pending := make([]db.SealedDrop, 30)
 	for i := range pending {
 		kind := drops.KindContainer
 		status := drops.StatusDelivered
@@ -71,16 +83,16 @@ func TestBuildDropsListViewRespectsDiscordCapsAndDMFallback(t *testing.T) {
 		pending[i] = db.SealedDrop{
 			ID:            uuid.New(),
 			Kind:          kind,
-			Title:         longTitle,
+			Title:         fmt.Sprintf("%s #%d", longTitle, i+1),
 			PersonaKey:    "courier",
-			SealedSummary: "A sealed parcel awaits.",
+			SealedSummary: longSummary,
 			Status:        status,
 		}
 	}
 
 	embed, comps := buildDropsListView(pending, pack)
-	if len(comps) > maxDropActionRows {
-		t.Fatalf("got %d action rows, Discord allows max %d", len(comps), maxDropActionRows)
+	if len(comps) != 2 {
+		t.Fatalf("got %d action rows, want 2 (select menu + View History)", len(comps))
 	}
 	if !strings.Contains(embed.Description, "DM closed") {
 		t.Errorf("expected DM-closed fallback hint in description, got:\n%s", embed.Description)
@@ -92,23 +104,152 @@ func TestBuildDropsListViewRespectsDiscordCapsAndDMFallback(t *testing.T) {
 		t.Errorf("embed description = %d runes, want <= %d", n, maxDropEmbedDescRunes)
 	}
 
-	for rowIdx, row := range comps {
-		ar, ok := row.(discord.ActionRowComponent)
-		if !ok {
-			t.Fatalf("row %d is not ActionRowComponent", rowIdx)
+	// Row 1: String Select Menu (drop:select) with <= 25 options.
+	selectRow, ok := comps[0].(discord.ActionRowComponent)
+	if !ok || len(selectRow.Components) != 1 {
+		t.Fatalf("row 0 should contain a single select menu, got %+v", comps[0])
+	}
+	menu, ok := selectRow.Components[0].(discord.StringSelectMenuComponent)
+	if !ok {
+		t.Fatalf("row 0 component is %T, want StringSelectMenuComponent", selectRow.Components[0])
+	}
+	if menu.CustomID != dropSelectCustomID {
+		t.Errorf("select custom ID = %q, want %q", menu.CustomID, dropSelectCustomID)
+	}
+	if len(menu.Options) != maxDiscordSelectOptions {
+		t.Fatalf("select options = %d, want %d (capped at Discord max)", len(menu.Options), maxDiscordSelectOptions)
+	}
+	for i, opt := range menu.Options {
+		if n := utf8.RuneCountInString(opt.Label); n == 0 || n > maxDiscordSelectOptionRunes {
+			t.Errorf("option %d label = %d runes, want 1..%d", i, n, maxDiscordSelectOptionRunes)
 		}
-		for _, comp := range ar.Components {
-			btn, ok := comp.(discord.ButtonComponent)
-			if !ok {
-				continue
-			}
-			if n := len([]rune(btn.Label)); n > maxDropButtonLabelRunes {
-				t.Errorf("row %d button label = %d runes, want <= %d", rowIdx, n, maxDropButtonLabelRunes)
-			}
-			if _, _, ok := parseDropCustomID(btn.CustomID); !ok {
-				t.Errorf("row %d button has invalid custom ID %q", rowIdx, btn.CustomID)
-			}
+		if n := utf8.RuneCountInString(opt.Description); n > maxDiscordSelectOptionRunes {
+			t.Errorf("option %d description = %d runes, want <= %d", i, n, maxDiscordSelectOptionRunes)
 		}
+		if _, err := uuid.Parse(opt.Value); err != nil {
+			t.Errorf("option %d value %q is not a valid UUID: %v", i, opt.Value, err)
+		}
+	}
+
+	// Row 2: View History button (drop:history).
+	histRow, ok := comps[1].(discord.ActionRowComponent)
+	if !ok || len(histRow.Components) != 1 {
+		t.Fatalf("row 1 should contain a single history button, got %+v", comps[1])
+	}
+	histBtn, ok := histRow.Components[0].(discord.ButtonComponent)
+	if !ok || histBtn.CustomID != dropHistoryCustomID {
+		t.Fatalf("row 1 button = %+v, want custom ID %q", histRow.Components[0], dropHistoryCustomID)
+	}
+}
+
+// TestDropDraftStoreTTLAndOneShotConsume guards the bounded-memory TTL and
+// one-shot consumption invariants for /drop send modal drafts.
+func TestDropDraftStoreTTLAndOneShotConsume(t *testing.T) {
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	store := newDropDraftStore(10 * time.Minute)
+	store.now = func() time.Time { return now }
+
+	token1 := store.put(dropDraft{
+		guildID:      "g1",
+		authorUserID: "u1",
+		recipientID:  "r1",
+		kind:         drops.KindOffer,
+	})
+	if len(formatDropSendModalID(token1)) > maxDiscordCustomIDBytes {
+		t.Fatalf("modal custom ID exceeds %d bytes: %q", maxDiscordCustomIDBytes, formatDropSendModalID(token1))
+	}
+
+	// Mismatched guild or user must fail WITHOUT burning the author's draft.
+	if _, ok := store.consumeFor(token1, "g2", "u1"); ok {
+		t.Fatal("consumeFor with wrong guild must fail")
+	}
+	if _, ok := store.consumeFor(token1, "g1", "u2"); ok {
+		t.Fatal("consumeFor with wrong user must fail")
+	}
+
+	// First consume by the real author succeeds; second consume of the same token must fail (one-shot).
+	got, ok := store.consumeFor(token1, "g1", "u1")
+	if !ok || got.recipientID != "r1" || got.kind != drops.KindOffer {
+		t.Fatalf("first consumeFor = (%+v, %v), want recipient r1", got, ok)
+	}
+	if _, ok := store.consumeFor(token1, "g1", "u1"); ok {
+		t.Fatal("second consumeFor of same token must fail (one-shot)")
+	}
+
+	// Expired drafts must fail consumeFor and be pruned from memory.
+	token2 := store.put(dropDraft{guildID: "g1", authorUserID: "u1", recipientID: "r2", kind: drops.KindMessage})
+	now = now.Add(11 * time.Minute)
+	if _, ok := store.consumeFor(token2, "g1", "u1"); ok {
+		t.Fatal("expired draft must not be consumable")
+	}
+	if len(store.drafts) != 0 {
+		t.Errorf("expired drafts must be purged, map still has %d entries", len(store.drafts))
+	}
+}
+
+// TestBuildDropSendModalAndCustomID verifies modal custom-ID parsing, byte-cap
+// enforcement, and the 3-field composer layout (title, summary, reveal).
+func TestBuildDropSendModalAndCustomID(t *testing.T) {
+	token := uuid.New().String()
+	modal := buildDropSendModal(token, drops.KindOffer)
+	if len(modal.CustomID) > maxDiscordCustomIDBytes {
+		t.Fatalf("modal custom ID len = %d, want <= %d", len(modal.CustomID), maxDiscordCustomIDBytes)
+	}
+	parsed, ok := parseDropSendModalID(modal.CustomID)
+	if !ok || parsed != token {
+		t.Fatalf("parseDropSendModalID(%q) = (%q, %v), want (%q, true)", modal.CustomID, parsed, ok, token)
+	}
+	if len(modal.Components) != 3 {
+		t.Fatalf("drop send modal has %d components, want 3 (title, summary, reveal)", len(modal.Components))
+	}
+
+	for _, bad := range []string{
+		"",
+		"drop:sendmodal:",
+		"drop:sendmodal:a:b",
+		"drop:open:" + token,
+		"drop:sendmodal:" + strings.Repeat("x", maxDiscordCustomIDBytes),
+	} {
+		if _, ok := parseDropSendModalID(bad); ok {
+			t.Errorf("parseDropSendModalID(%q) = true, want false", bad)
+		}
+	}
+}
+
+// TestBuildDropPreviewViewHasClaimAndBackButtons verifies that selecting a drop
+// renders its claim actions alongside a Back to List button ("drop:back").
+func TestBuildDropPreviewViewHasClaimAndBackButtons(t *testing.T) {
+	offer := &db.SealedDrop{
+		ID:            uuid.New(),
+		Kind:          drops.KindOffer,
+		Title:         "Bargain",
+		SealedSummary: "A sealed offer.",
+	}
+	_, offerComps := buildDropPreviewView(offer, nil)
+	if len(offerComps) != 1 {
+		t.Fatalf("offer preview rows = %d, want 1", len(offerComps))
+	}
+	ar := offerComps[0].(discord.ActionRowComponent)
+	if len(ar.Components) != 3 {
+		t.Fatalf("offer preview buttons = %d, want 3 (Accept, Decline, Back)", len(ar.Components))
+	}
+	if btn := ar.Components[2].(discord.ButtonComponent); btn.CustomID != dropBackCustomID {
+		t.Errorf("third offer button custom ID = %q, want %q", btn.CustomID, dropBackCustomID)
+	}
+
+	container := &db.SealedDrop{
+		ID:            uuid.New(),
+		Kind:          drops.KindContainer,
+		Title:         "Parcel",
+		SealedSummary: "A sealed parcel.",
+	}
+	_, contComps := buildDropPreviewView(container, nil)
+	contRow := contComps[0].(discord.ActionRowComponent)
+	if len(contRow.Components) != 2 {
+		t.Fatalf("container preview buttons = %d, want 2 (Open, Back)", len(contRow.Components))
+	}
+	if btn := contRow.Components[1].(discord.ButtonComponent); btn.CustomID != dropBackCustomID {
+		t.Errorf("second container button custom ID = %q, want %q", btn.CustomID, dropBackCustomID)
 	}
 }
 
@@ -203,6 +344,38 @@ func TestDropsCommandsAreRegisteredAndDMCapable(t *testing.T) {
 	}
 	if !foundHistory {
 		t.Error("/drops must register a history subcommand")
+	}
+
+	// Verify /drop send uses modal composition (no title/summary/reveal slash options).
+	var foundSend bool
+	for _, spec := range allCommandSpecs() {
+		if spec.def.Name != "drop" {
+			continue
+		}
+		for _, opt := range spec.def.Options {
+			sub, ok := opt.(discord.ApplicationCommandOptionSubCommand)
+			if !ok || sub.Name != "send" {
+				continue
+			}
+			foundSend = true
+			seen := map[string]bool{}
+			for _, subOpt := range sub.Options {
+				seen[subOpt.OptionName()] = true
+			}
+			for _, want := range []string{"recipient", "kind", "persona", "item_name", "item_ref", "currency_key", "currency_delta", "opt_in_tag"} {
+				if !seen[want] {
+					t.Errorf("/drop send missing expected option %q", want)
+				}
+			}
+			for _, removed := range []string{"title", "summary", "reveal"} {
+				if seen[removed] {
+					t.Errorf("/drop send option %q should be collected via modal, not slash options", removed)
+				}
+			}
+		}
+	}
+	if !foundSend {
+		t.Error("/drop must register a send subcommand")
 	}
 }
 

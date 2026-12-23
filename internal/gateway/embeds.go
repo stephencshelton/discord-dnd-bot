@@ -25,6 +25,11 @@ const (
 	// deployment knobs.
 	maxEmbedTitleRunes  = 256
 	maxEmbedFooterRunes = 2048
+
+	// Discord interactive component protocol caps, fixed by Discord's API.
+	maxDiscordCustomIDBytes     = 100
+	maxDiscordSelectOptions     = 25
+	maxDiscordSelectOptionRunes = 100
 )
 
 // Embed-rendering helpers that keep replies inside Discord's limits.

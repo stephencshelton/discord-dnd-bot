@@ -1,9 +1,11 @@
 package gateway
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/google/uuid"
@@ -359,6 +361,93 @@ func TestParseShareCustomID(t *testing.T) {
 	} {
 		if _, _, ok := parseShareCustomID(bad); ok {
 			t.Errorf("parseShareCustomID(%q) = true, want false", bad)
+		}
+	}
+}
+
+// TestBuildWorldListSelectComponents verifies /world list quick-inspect select
+// menu respects Discord's 25-option and 100-rune limits and returns nil when
+// there are no entries.
+func TestBuildWorldListSelectComponents(t *testing.T) {
+	if comps := buildWorldListSelectComponents(nil); comps != nil {
+		t.Fatalf("empty world list should return nil components, got %d", len(comps))
+	}
+
+	entries := make([]db.WorldEntity, 30)
+	for i := range entries {
+		entries[i] = db.WorldEntity{
+			ID:          uuid.New(),
+			Kind:        db.KindNPC,
+			Name:        fmt.Sprintf("%s #%d", strings.Repeat("Archmage ", 15), i+1),
+			Description: strings.Repeat("Keeper of the silver spire and ancient lore. ", 5),
+		}
+	}
+
+	comps := buildWorldListSelectComponents(entries)
+	if len(comps) != 1 {
+		t.Fatalf("world list select rows = %d, want 1", len(comps))
+	}
+	ar := comps[0].(discord.ActionRowComponent)
+	menu := ar.Components[0].(discord.StringSelectMenuComponent)
+	if menu.CustomID != inspectWorldCustomID {
+		t.Errorf("custom ID = %q, want %q", menu.CustomID, inspectWorldCustomID)
+	}
+	if len(menu.Options) != maxDiscordSelectOptions {
+		t.Fatalf("options = %d, want %d", len(menu.Options), maxDiscordSelectOptions)
+	}
+	for i, opt := range menu.Options {
+		if n := utf8.RuneCountInString(opt.Label); n == 0 || n > maxDiscordSelectOptionRunes || !utf8.ValidString(opt.Label) {
+			t.Errorf("option %d invalid label len=%d", i, n)
+		}
+		if n := utf8.RuneCountInString(opt.Description); n > maxDiscordSelectOptionRunes || !utf8.ValidString(opt.Description) {
+			t.Errorf("option %d invalid description len=%d", i, n)
+		}
+		if _, err := uuid.Parse(opt.Value); err != nil {
+			t.Errorf("option %d value %q is not a UUID: %v", i, opt.Value, err)
+		}
+	}
+}
+
+// TestBuildCharacterListSelectComponents verifies /character list quick-inspect
+// select menu respects Discord's 25-option and 100-rune limits and returns nil
+// when there are no characters.
+func TestBuildCharacterListSelectComponents(t *testing.T) {
+	if comps := buildCharacterListSelectComponents(nil); comps != nil {
+		t.Fatalf("empty character list should return nil components, got %d", len(comps))
+	}
+
+	pcs := make([]db.PlayerCharacter, 28)
+	for i := range pcs {
+		pcs[i] = db.PlayerCharacter{
+			ID:    uuid.New(),
+			Name:  fmt.Sprintf("%s #%d", strings.Repeat("Throck ", 18), i+1),
+			Level: i + 1,
+			Race:  strings.Repeat("Half-Orc ", 8),
+			Class: strings.Repeat("Barbarian ", 8),
+		}
+	}
+
+	comps := buildCharacterListSelectComponents(pcs)
+	if len(comps) != 1 {
+		t.Fatalf("character list select rows = %d, want 1", len(comps))
+	}
+	ar := comps[0].(discord.ActionRowComponent)
+	menu := ar.Components[0].(discord.StringSelectMenuComponent)
+	if menu.CustomID != inspectCharCustomID {
+		t.Errorf("custom ID = %q, want %q", menu.CustomID, inspectCharCustomID)
+	}
+	if len(menu.Options) != maxDiscordSelectOptions {
+		t.Fatalf("options = %d, want %d", len(menu.Options), maxDiscordSelectOptions)
+	}
+	for i, opt := range menu.Options {
+		if n := utf8.RuneCountInString(opt.Label); n == 0 || n > maxDiscordSelectOptionRunes || !utf8.ValidString(opt.Label) {
+			t.Errorf("option %d invalid label len=%d", i, n)
+		}
+		if n := utf8.RuneCountInString(opt.Description); n > maxDiscordSelectOptionRunes || !utf8.ValidString(opt.Description) {
+			t.Errorf("option %d invalid description len=%d", i, n)
+		}
+		if _, err := uuid.Parse(opt.Value); err != nil {
+			t.Errorf("option %d value %q is not a UUID: %v", i, opt.Value, err)
 		}
 	}
 }

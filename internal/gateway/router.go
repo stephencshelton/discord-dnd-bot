@@ -285,9 +285,17 @@ func (g *Gateway) registerDefaultRoutes() {
 		PrefixCustomID(shopComponentPrefix),
 		g.handleShopSelectMenu,
 	)
+	g.router.RegisterModal(
+		PrefixCustomID(dropSendModalPrefix),
+		g.handleDropSendModalSubmit,
+	)
 	g.router.RegisterButton(
 		PrefixCustomID(dropComponentPrefix),
 		g.handleDropButton,
+	)
+	g.router.RegisterSelectMenu(
+		PrefixCustomID(dropComponentPrefix),
+		g.handleDropSelectMenu,
 	)
 	g.router.RegisterButton(
 		PrefixCustomID(rollComponentPrefix),
@@ -296,6 +304,18 @@ func (g *Gateway) registerDefaultRoutes() {
 	g.router.RegisterButton(
 		PrefixCustomID(shareComponentPrefix),
 		g.handleShareButton,
+	)
+	g.router.RegisterSelectMenu(
+		PrefixCustomID(inspectComponentPrefix),
+		g.handleInspectSelectMenu,
+	)
+	g.router.RegisterButton(
+		PrefixCustomID(clockComponentPrefix),
+		g.handleClockButton,
+	)
+	g.router.RegisterSelectMenu(
+		PrefixCustomID(clockComponentPrefix),
+		g.handleClockSelectMenu,
 	)
 	g.router.RegisterThreadMessage(g.handleEventThreadMessage)
 }

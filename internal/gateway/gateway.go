@@ -46,6 +46,7 @@ type Gateway struct {
 	voice         *voiceManager
 	router        *eventRouter
 	proposals     *proposals.Registry
+	dropDrafts    *dropDraftStore
 	appID         snowflake.ID
 	allowedGuilds map[string]struct{}
 	isGuildMember func(guildID, userID string) bool
@@ -68,6 +69,7 @@ func New(cfg *config.Config, log *slog.Logger, store *db.Store, q *queue.Queue, 
 		allowedGuilds: allowedGuilds,
 	}
 	g.voice = newVoiceManager(g)
+	g.dropDrafts = newDropDraftStore(dropDraftTTL)
 	g.router = newEventRouter()
 	g.registerDefaultRoutes()
 	reg, err := proposals.NewDefaultRegistry(store, g.onWorldProposalApplied)
