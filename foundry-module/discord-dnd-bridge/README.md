@@ -5,8 +5,22 @@ A generic, RPG-system-agnostic Foundry VTT module (v12–v14) that connects a Fo
 ## What It Does
 
 - **Claims and applies outbox mutations** queued by Discord commands (`adjust_currency`, `grant_item`, `remove_item`, `adjust_meter`, `apply_status`) with per-actor idempotency deduplication (`flags["discord-dnd-bridge"].appliedIdempotencyKeys`, ring buffer of 200 keys).
+- **Resolves Foundry Compendium UUIDs (`fromUuid`)** for `grant_item` and `apply_status` in a 100% RPG-system-agnostic way, with automatic fallback when a pack is missing or unavailable.
 - **Pushes character sheet snapshots** (`stats`, `currencies`, `inventory`, `meters`, `statuses`) for player-owned or linked actors back to the bot so Discord commands can read character state even when Foundry is offline.
 - **Runs GM-only** (`game.user.isGM`) with an in-flight guard so overlapping poll intervals never run concurrently.
+
+## Compendium UUID Resolution
+
+When a mutation supplies a Foundry Compendium UUID (any string starting with `"Compendium."`), the module resolves it via `globalThis.fromUuid(uuid)` rather than hardcoding any RPG system or pack names:
+
+- **`grant_item`:** Checks `payload.item_ref` first, then `payload.metadata.compendium_uuid` (so `payload.name` can stay human-readable).
+  - Resolves to a Foundry `Item` document, clones via `toObject()`, strips `_id`, stamps `_stats.compendiumSource` and `flags["discord-dnd-bridge"].compendiumSource`, applies `quantity`, and embeds via `actor.createEmbeddedDocuments("Item", [itemData])`.
+  - Repeat grants with a new `idempotency_key` increment `system.quantity` on an existing matching stackable item instead of creating duplicates.
+  - **Fallback:** If the pack is missing, `fromUuid` returns `null` or throws, or the resolved document is not an `Item`, the module logs a warning and creates a generic `defaultItemType` item so the mutation still succeeds.
+- **`apply_status`:** Checks `payload.status` first, then `payload.metadata.compendium_uuid`.
+  - **Apply (`active: true` / default):** Resolves to a Foundry `ActiveEffect` document, clones via `toObject()`, strips `_id`, stamps `compendiumSource`, and embeds via `actor.createEmbeddedDocuments("ActiveEffect", [effectData])` (idempotent if an equivalent effect is already on `actor.effects`).
+  - **Remove (`active: false` or `remove: true`):** Removes matching embedded `ActiveEffect` documents on `actor.effects` (matched by `compendiumSource`, `flags.core.sourceId`, or resolved document name) via `actor.deleteEmbeddedDocuments("ActiveEffect", ids)` (no-op if none match).
+  - **Fallback:** If `fromUuid` returns `null`, throws, or resolves to a non-`ActiveEffect` document on apply, the module logs a warning and falls back to `actor.toggleStatusEffect` (if the status ID is known) or `flags["discord-dnd-bridge"].statuses`.
 
 ## Local Development Setup
 
