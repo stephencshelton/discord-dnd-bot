@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -36,6 +37,7 @@ func (f *fakeInteractiveRunner) RunAsyncEventTurn(ctx context.Context, p queue.A
 type recordedFallbackJob struct {
 	jobType queue.JobType
 	payload any
+	corrID  string
 }
 
 type fakeFallbackEnqueuer struct {
@@ -43,10 +45,14 @@ type fakeFallbackEnqueuer struct {
 	jobs []recordedFallbackJob
 }
 
-func (f *fakeFallbackEnqueuer) Enqueue(_ context.Context, jobType queue.JobType, payload any) error {
+func (f *fakeFallbackEnqueuer) Enqueue(ctx context.Context, jobType queue.JobType, payload any) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.jobs = append(f.jobs, recordedFallbackJob{jobType: jobType, payload: payload})
+	f.jobs = append(f.jobs, recordedFallbackJob{
+		jobType: jobType,
+		payload: payload,
+		corrID:  logging.CorrelationIDFromContext(ctx),
+	})
 	return nil
 }
 
@@ -414,5 +420,105 @@ func TestInteractiveTurnPanicRecovered(t *testing.T) {
 				t.Fatal("semaphore slot was not released after panic recovery")
 			}
 		}
+	}
+}
+
+// TestInteractiveTurnTransientErrorFallsBackPermanentDoesNot verifies that a
+// transient in-process turn failure enqueues the turn onto the Redis fallback
+// queue (preserving correlation ID) so the worker retries it, whereas a
+// queue.Permanent failure is dropped without enqueueing.
+func TestInteractiveTurnTransientErrorFallsBackPermanentDoesNot(t *testing.T) {
+	runner := &fakeInteractiveRunner{
+		copilotFn: func(_ context.Context, p queue.CopilotTurnPayload) error {
+			if p.TurnSeq == 1 {
+				return errors.New("litellm 503 service unavailable")
+			}
+			return queue.Permanent(errors.New("invalid copilot role"))
+		},
+		eventFn: func(_ context.Context, p queue.AsyncEventTurnPayload) error {
+			if p.TurnNumber == 1 {
+				return errors.New("discord 502 bad gateway")
+			}
+			return queue.Permanent(errors.New("event not found"))
+		},
+	}
+	fallback := &fakeFallbackEnqueuer{}
+	pool := newInteractivePool(4, nil)
+	g := &Gateway{
+		interactive:   runner,
+		turns:         pool,
+		fallbackQueue: fallback,
+	}
+
+	ctx1 := logging.WithCorrelationID(context.Background(), g.logger(), "corr-transient-copilot")
+	ctx2 := logging.WithCorrelationID(context.Background(), g.logger(), "corr-transient-event")
+
+	// Transient failures should enqueue to fallback.
+	if err := g.dispatchCopilotTurn(ctx1, queue.CopilotTurnPayload{
+		SessionID: uuid.New(),
+		ChannelID: "ch-1",
+		TurnSeq:   1,
+	}); err != nil {
+		t.Fatalf("dispatch transient copilot: %v", err)
+	}
+	if err := g.dispatchAsyncEventTurn(ctx2, queue.AsyncEventTurnPayload{
+		EventID:    uuid.New().String(),
+		ChannelID:  "ch-2",
+		TurnNumber: 1,
+	}); err != nil {
+		t.Fatalf("dispatch transient event: %v", err)
+	}
+
+	// Permanent failures must NOT enqueue to fallback.
+	if err := g.dispatchCopilotTurn(context.Background(), queue.CopilotTurnPayload{
+		SessionID: uuid.New(),
+		ChannelID: "ch-3",
+		TurnSeq:   2,
+	}); err != nil {
+		t.Fatalf("dispatch permanent copilot: %v", err)
+	}
+	if err := g.dispatchAsyncEventTurn(context.Background(), queue.AsyncEventTurnPayload{
+		EventID:    uuid.New().String(),
+		ChannelID:  "ch-4",
+		TurnNumber: 2,
+	}); err != nil {
+		t.Fatalf("dispatch permanent event: %v", err)
+	}
+
+	// Wait for all 4 turns to finish cleanly.
+	pool.Close()
+
+	jobs := fallback.snapshot()
+	if len(jobs) != 2 {
+		t.Fatalf("fallback jobs = %d (%+v), want exactly 2 (only transient failures)", len(jobs), jobs)
+	}
+	seen := make(map[queue.JobType]string, len(jobs))
+	for _, j := range jobs {
+		seen[j.jobType] = j.corrID
+	}
+	if seen[queue.JobCopilotTurn] != "corr-transient-copilot" {
+		t.Errorf("copilot fallback corrID = %q, want corr-transient-copilot", seen[queue.JobCopilotTurn])
+	}
+	if seen[queue.JobAsyncEventTurn] != "corr-transient-event" {
+		t.Errorf("event fallback corrID = %q, want corr-transient-event", seen[queue.JobAsyncEventTurn])
+	}
+}
+
+// TestCopilotTurnTimeoutUsesWorkerJobTimeout verifies that multi-step copilot
+// turns use Worker.JobTimeout when configured and fall back to deferredTimeout
+// when unset.
+func TestCopilotTurnTimeoutUsesWorkerJobTimeout(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.LiteLLM.RequestTimeout = 120 * time.Second
+	cfg.Worker.JobTimeout = 15 * time.Minute
+
+	g := &Gateway{cfg: cfg}
+	if got := g.copilotTurnTimeout(); got != 15*time.Minute {
+		t.Errorf("copilotTurnTimeout() with JobTimeout=15m = %v, want 15m", got)
+	}
+
+	cfg.Worker.JobTimeout = 0
+	if got, want := g.copilotTurnTimeout(), g.deferredTimeout(); got != want {
+		t.Errorf("copilotTurnTimeout() with JobTimeout=0 = %v, want %v", got, want)
 	}
 }

@@ -33,6 +33,11 @@ const (
 	// in-flight interactive turns to finish posting their Discord replies before
 	// cancelling their contexts during a rolling deploy or SIGTERM.
 	interactiveShutdownTimeout = 30 * time.Second
+
+	// interactiveFallbackEnqueueTimeout bounds the Redis fallback enqueue when
+	// an in-process interactive turn fails with a transient error, matching the
+	// worker's requeue/ack deadline so a slow Redis cannot stall shutdown.
+	interactiveFallbackEnqueueTimeout = 10 * time.Second
 )
 
 // interactiveTurnRunner executes interactive turns directly in-process.
@@ -85,6 +90,7 @@ func newInteractivePool(maxConcurrent int, sendTyping func(channelID string)) *i
 func (p *interactivePool) trySubmit(
 	reqCtx context.Context,
 	jobType queue.JobType,
+	fallbackPayload any,
 	channelID string,
 	timeout time.Duration,
 	logPrefix string,
@@ -148,6 +154,23 @@ func (p *interactivePool) trySubmit(
 		if err := fn(turnCtx); err != nil {
 			status = "error"
 			turnLog.Error("interactive turn failed", "turn", logPrefix, "err", err)
+			// Recover transient LiteLLM/Discord blips by handing the turn off to
+			// the Redis worker queue's existing retry loop. Permanent failures
+			// (invalid payload, missing campaign, bad role) are never enqueued.
+			if !queue.IsPermanent(err) {
+				if enq := g.interactiveFallbackQueue(); enq != nil {
+					fctx, fcancel := context.WithTimeout(
+						logging.WithCorrelationID(context.Background(), baseLog, corrID),
+						interactiveFallbackEnqueueTimeout,
+					)
+					if ferr := enq.Enqueue(fctx, jobType, fallbackPayload); ferr != nil {
+						turnLog.Error("fallback enqueue after transient interactive turn failure failed", "turn", logPrefix, "err", ferr)
+					} else {
+						turnLog.Warn("enqueued interactive turn to worker queue for retry after transient failure", "turn", logPrefix)
+					}
+					fcancel()
+				}
+			}
 		}
 	}()
 
@@ -259,13 +282,25 @@ func (g *Gateway) canRunInteractive() bool {
 	return g.interactive != nil && g.turns != nil
 }
 
+// copilotTurnTimeout sizes the deadline for multi-step /copilot tool-calling
+// turns (up to copilot.MaxToolSteps + 1 sequential LLM calls). It prefers
+// WORKER_JOB_TIMEOUT (default 15m) so multi-step loops don't prematurely time
+// out at a single-request LITELLM_REQUEST_TIMEOUT, falling back to
+// deferredTimeout() when Worker.JobTimeout is unset (e.g. unit tests).
+func (g *Gateway) copilotTurnTimeout() time.Duration {
+	if g.cfg != nil && g.cfg.Worker.JobTimeout > 0 {
+		return g.cfg.Worker.JobTimeout
+	}
+	return g.deferredTimeout()
+}
+
 // dispatchCopilotTurn runs a copilot_turn in-process on the gateway's bounded
 // pool with a typing heartbeat, returning immediately so Discord's event loop
 // never blocks. If the in-process runner is unavailable, saturated, or shutting
 // down, it falls back to enqueuing the job onto Redis for the worker.
 func (g *Gateway) dispatchCopilotTurn(ctx context.Context, p queue.CopilotTurnPayload) error {
 	if g.canRunInteractive() {
-		if g.turns.trySubmit(ctx, queue.JobCopilotTurn, p.ChannelID, g.deferredTimeout(), "copilot_turn", g, func(turnCtx context.Context) error {
+		if g.turns.trySubmit(ctx, queue.JobCopilotTurn, p, p.ChannelID, g.copilotTurnTimeout(), "copilot_turn", g, func(turnCtx context.Context) error {
 			return g.interactive.RunCopilotTurn(turnCtx, p)
 		}) {
 			return nil
@@ -284,7 +319,7 @@ func (g *Gateway) dispatchCopilotTurn(ctx context.Context, p queue.CopilotTurnPa
 // enqueuing the job onto Redis for the worker.
 func (g *Gateway) dispatchAsyncEventTurn(ctx context.Context, p queue.AsyncEventTurnPayload) error {
 	if g.canRunInteractive() {
-		if g.turns.trySubmit(ctx, queue.JobAsyncEventTurn, p.ChannelID, g.deferredTimeout(), "async_event_turn", g, func(turnCtx context.Context) error {
+		if g.turns.trySubmit(ctx, queue.JobAsyncEventTurn, p, p.ChannelID, g.deferredTimeout(), "async_event_turn", g, func(turnCtx context.Context) error {
 			return g.interactive.RunAsyncEventTurn(turnCtx, p)
 		}) {
 			return nil

@@ -41,8 +41,9 @@ const (
 	// or updated; a delete removes the embedding directly (no AI call needed).
 	JobEmbedCanon JobType = "embed_canon"
 	// JobAsyncEventTurn: resolve a between-session formula_scene narration or
-	// one turn of a turn-bounded persona_thread (#47). Always runs in the worker
-	// so the gateway never blocks on slow LLM calls.
+	// one turn of a turn-bounded persona_thread (#47). Runs in-process on the
+	// gateway's bounded interactive pool by default; Redis + worker serve as
+	// the overflow, transient-retry, and rolling-deploy fallback path.
 	JobAsyncEventTurn JobType = "async_event_turn"
 	// JobWorldTick: advance one off-screen campaign front/group (#50). Runs
 	// deterministically first and summarizes via LLM in the worker so the
@@ -53,7 +54,9 @@ const (
 	// publishing to Discord + optional outbound webhook idempotently per window.
 	JobGenerateBroadcast JobType = "generate_broadcast"
 	// JobCopilotTurn: execute one conversational /copilot tool-calling turn
-	// (#105) in the worker so the gateway never blocks on slow LLM tool loops.
+	// (#105). Runs in-process on the gateway's bounded interactive pool by
+	// default; Redis + worker serve as the overflow, transient-retry, and
+	// rolling-deploy fallback path.
 	JobCopilotTurn JobType = "copilot_turn"
 )
 
@@ -74,6 +77,22 @@ type Job struct {
 	// processing list (set by Dequeue). Ack/Requeue use it to LREM the precise
 	// element. Not serialized — it's transient in-process bookkeeping.
 	raw string `json:"-"`
+	// processingKey records the exact processing list Dequeue moved this job
+	// onto (general vs transcribe). Recording the actual list prevents a
+	// rolling-deploy leak where a legacy JobTranscribeSession dequeued from
+	// discord-dnd-bot:jobs lands on discord-dnd-bot:jobs:processing and would
+	// otherwise be acked against discord-dnd-bot:jobs:transcribe:processing.
+	processingKey string `json:"-"`
+}
+
+func (j *Job) ackProcessingKey() string {
+	if j != nil && j.processingKey != "" {
+		return j.processingKey
+	}
+	if j == nil {
+		return processingKey
+	}
+	return processingKeyFor(j.Type)
 }
 
 // TranscribeSessionPayload carries the session to process.
@@ -187,9 +206,10 @@ const (
 	transcribeProcessingKey = transcribeQueueKey + ":processing"
 
 	// dequeuePollSlice bounds each blocking BRPOPLPUSH slice when Dequeue waits
-	// across both the transcribe and general lists, so neither list can starve
-	// the other for more than half a second while still respecting ctx.Done().
-	dequeuePollSlice = 500 * time.Millisecond
+	// across both the transcribe and general lists. Redis BRPOPLPUSH takes
+	// whole seconds and go-redis/v9 warns and rounds up any non-zero timeout
+	// below 1s, so 1s is the minimum clean blocking slice.
+	dequeuePollSlice = time.Second
 )
 
 // ListKey returns the Redis list key used for general pending jobs.
@@ -338,7 +358,7 @@ func (q *Queue) Requeue(ctx context.Context, job *Job) error {
 	// Remove the in-flight copy first (best-effort; if this fails the reaper
 	// would eventually re-queue the same job, which retry logic tolerates).
 	if job.raw != "" {
-		if err := q.rdb.LRem(ctx, processingKeyFor(job.Type), 1, job.raw).Err(); err != nil {
+		if err := q.rdb.LRem(ctx, job.ackProcessingKey(), 1, job.raw).Err(); err != nil {
 			metrics.ComponentError("redis", "requeue_ack")
 		}
 	}
@@ -364,7 +384,7 @@ func (q *Queue) Ack(ctx context.Context, job *Job) error {
 	if job == nil || job.raw == "" {
 		return nil
 	}
-	if err := q.rdb.LRem(ctx, processingKeyFor(job.Type), 1, job.raw).Err(); err != nil {
+	if err := q.rdb.LRem(ctx, job.ackProcessingKey(), 1, job.raw).Err(); err != nil {
 		metrics.ComponentError("redis", "ack")
 		return err
 	}
@@ -405,15 +425,20 @@ func (q *Queue) Dequeue(ctx context.Context, timeout time.Duration) (*Job, error
 			return nil, err
 		}
 		rem := time.Until(deadline)
-		if rem <= 0 {
+		if rem < dequeuePollSlice {
+			// Avoid calling BRPopLPush with a sub-second timeout (go-redis/v9
+			// logs a warning and rounds up to 1s). Do one final non-blocking
+			// check on both lists before returning timeout.
+			if job, ok, err := q.tryPop(ctx, transcribeQueueKey, transcribeProcessingKey); ok || err != nil {
+				return job, err
+			}
+			if job, ok, err := q.tryPop(ctx, queueKey, processingKey); ok || err != nil {
+				return job, err
+			}
 			return nil, nil
 		}
-		slice := dequeuePollSlice
-		if rem < slice {
-			slice = rem
-		}
 		src, dst := pairs[idx][0], pairs[idx][1]
-		body, err := q.rdb.BRPopLPush(ctx, src, dst, slice).Result()
+		body, err := q.rdb.BRPopLPush(ctx, src, dst, dequeuePollSlice).Result()
 		if err == redis.Nil {
 			continue
 		}
@@ -453,6 +478,7 @@ func (q *Queue) decodeDequeued(ctx context.Context, procKey, body string) (*Job,
 		return nil, err
 	}
 	job.raw = body // remember the exact bytes so Ack/Requeue can LREM this element
+	job.processingKey = procKey
 	return &job, nil
 }
 

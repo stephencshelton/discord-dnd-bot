@@ -128,8 +128,9 @@ func TestRequeueIncrementsAttempt(t *testing.T) {
 // tests can verify queue routing, priority dequeue, requeue, ack, depth, and
 // orphan reaping under -race without a live Redis server.
 type fakeRedisBackend struct {
-	mu    sync.Mutex
-	lists map[string][]string
+	mu            sync.Mutex
+	lists         map[string][]string
+	brPopTimeouts []time.Duration
 }
 
 func newFakeRedisBackend() *fakeRedisBackend {
@@ -205,6 +206,9 @@ func (f *fakeRedisBackend) RPopLPush(ctx context.Context, source, destination st
 }
 
 func (f *fakeRedisBackend) BRPopLPush(ctx context.Context, source, destination string, timeout time.Duration) *redis.StringCmd {
+	f.mu.Lock()
+	f.brPopTimeouts = append(f.brPopTimeouts, timeout)
+	f.mu.Unlock()
 	deadline := time.Now().Add(timeout)
 	for {
 		f.mu.Lock()
@@ -417,5 +421,91 @@ func TestDequeueRespectsContextCancellation(t *testing.T) {
 	job, err := q.Dequeue(ctx, 2*time.Second)
 	if job != nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("Dequeue on cancelled ctx = (%v, %v), want (nil, context.Canceled)", job, err)
+	}
+}
+
+// TestDequeueAndAckLegacyTranscribeFromGeneralList verifies that a
+// JobTranscribeSession pushed onto the legacy general list during a rolling
+// deploy is removed from discord-dnd-bot:jobs:processing on Ack and Requeue
+// rather than leaking forever on the wrong processing list.
+func TestDequeueAndAckLegacyTranscribeFromGeneralList(t *testing.T) {
+	fake := newFakeRedisBackend()
+	q := newWithBackend(fake)
+	ctx := context.Background()
+
+	payload, err := json.Marshal(TranscribeSessionPayload{SessionID: "legacy-s1", GuildID: "g1"})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	body, err := json.Marshal(Job{Type: JobTranscribeSession, Payload: payload})
+	if err != nil {
+		t.Fatalf("marshal job: %v", err)
+	}
+
+	// Simulate an older gateway pushing JobTranscribeSession onto the legacy general list.
+	if err := fake.LPush(ctx, ListKey(), body).Err(); err != nil {
+		t.Fatalf("lpush legacy transcribe: %v", err)
+	}
+
+	job, err := q.Dequeue(ctx, 50*time.Millisecond)
+	if err != nil || job == nil {
+		t.Fatalf("dequeue = (%v, %v), want legacy transcribe job", job, err)
+	}
+	if job.Type != JobTranscribeSession {
+		t.Fatalf("job type = %q, want %q", job.Type, JobTranscribeSession)
+	}
+	if got := fake.listLen(ProcessingListKey()); got != 1 {
+		t.Fatalf("general processing len = %d, want 1", got)
+	}
+
+	if err := q.Ack(ctx, job); err != nil {
+		t.Fatalf("ack legacy transcribe: %v", err)
+	}
+	if got := fake.listLen(ProcessingListKey()); got != 0 {
+		t.Errorf("general processing len after ack = %d, want 0", got)
+	}
+	if depth, err := q.Depth(ctx); err != nil || depth != 0 {
+		t.Errorf("Depth after ack = (%d, %v), want (0, nil)", depth, err)
+	}
+
+	// Also verify Requeue removes from legacy general processing list and
+	// re-enqueues onto the dedicated transcribe pending list.
+	if err := fake.LPush(ctx, ListKey(), body).Err(); err != nil {
+		t.Fatalf("lpush legacy transcribe #2: %v", err)
+	}
+	job2, err := q.Dequeue(ctx, 50*time.Millisecond)
+	if err != nil || job2 == nil {
+		t.Fatalf("dequeue #2 = (%v, %v)", job2, err)
+	}
+	if err := q.Requeue(ctx, job2); err != nil {
+		t.Fatalf("requeue legacy transcribe: %v", err)
+	}
+	if got := fake.listLen(ProcessingListKey()); got != 0 {
+		t.Errorf("general processing len after requeue = %d, want 0", got)
+	}
+	if got := fake.listLen(TranscribeListKey()); got != 1 {
+		t.Errorf("transcribe pending len after requeue = %d, want 1", got)
+	}
+}
+
+// TestDequeueNeverCallsBRPopLPushSubSecond verifies that Dequeue never passes
+// a sub-second timeout to BRPopLPush (which go-redis/v9 warns on and rounds up
+// to 1s).
+func TestDequeueNeverCallsBRPopLPushSubSecond(t *testing.T) {
+	fake := newFakeRedisBackend()
+	q := newWithBackend(fake)
+	ctx := context.Background()
+
+	job, err := q.Dequeue(ctx, 250*time.Millisecond)
+	if err != nil || job != nil {
+		t.Fatalf("Dequeue(250ms) = (%v, %v), want (nil, nil)", job, err)
+	}
+	fake.mu.Lock()
+	timeouts := append([]time.Duration(nil), fake.brPopTimeouts...)
+	fake.mu.Unlock()
+	for _, d := range timeouts {
+		if d < time.Second {
+			t.Errorf("BRPopLPush called with sub-second timeout %v (want >= 1s)", d)
+		}
 	}
 }
