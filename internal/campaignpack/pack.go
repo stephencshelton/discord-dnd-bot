@@ -159,6 +159,11 @@ const (
 	// MaxPromptCriticFocusRunes bounds critic filter focus preferences so the
 	// editor's selectivity rules stay dominant.
 	MaxPromptCriticFocusRunes = 400
+
+	// MinInviteRollChancePercent and MaxInviteRollChancePercent bound the
+	// per-PC post-session invite roll probability percentage in [1, 100].
+	MinInviteRollChancePercent = 1
+	MaxInviteRollChancePercent = 100
 )
 
 // ApprovalMode controls whether a proposed campaign-state or action change
@@ -270,6 +275,15 @@ func (d DowntimeBudgetSpec) EffectiveLabel() string {
 	return strings.TrimSpace(d.MeterKey)
 }
 
+// InviteRollSpec configures optional post-session weighted random invite
+// rolls for dm_only events (#89). Each active PC rolls ChancePercent (1..100)
+// to receive one weighted suggestion; MaxPerSession caps total rolled invites
+// per session (0 means no extra cap beyond the party size).
+type InviteRollSpec struct {
+	ChancePercent int `json:"chance_percent"`
+	MaxPerSession int `json:"max_per_session,omitempty"`
+}
+
 // EventTypeSpec declares one reusable between-session async activity in a
 // campaign pack. Zero hardcoded setting flavor lives in the engine; campaigns
 // populate this map with their own activities, costs, formulas, and personas.
@@ -278,6 +292,7 @@ type EventTypeSpec struct {
 	Description    string            `json:"description,omitempty"`
 	Mode           EventMode         `json:"mode"`
 	Access         EventAccess       `json:"access,omitempty"`
+	InviteWeight   int               `json:"invite_weight,omitempty"`
 	PersonaKey     string            `json:"persona_key,omitempty"`
 	ClockKey       string            `json:"clock_key,omitempty"`
 	ClockCost      int64             `json:"clock_cost,omitempty"`
@@ -512,6 +527,7 @@ type Pack struct {
 	Broadcast        *BroadcastSpec           `json:"broadcast,omitempty"`
 	Prompts          *PromptTuning            `json:"prompts,omitempty"`
 	DowntimeBudget   *DowntimeBudgetSpec      `json:"downtime_budget,omitempty"`
+	InviteRoll       *InviteRollSpec          `json:"invite_roll,omitempty"`
 }
 
 // Default returns a valid empty v1 campaign pack.
@@ -675,6 +691,12 @@ func Validate(p *Pack) error {
 		}
 	}
 
+	if p.InviteRoll != nil {
+		if err := validateInviteRoll(p.InviteRoll); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 
@@ -810,6 +832,9 @@ func validateEventType(p *Pack, key string, e EventTypeSpec) error {
 	}
 	if !ValidEventAccess(e.Access) {
 		return fmt.Errorf("event %q: invalid access %q (want %q or %q)", key, e.Access, EventAccessPlayer, EventAccessDMOnly)
+	}
+	if e.InviteWeight < 0 {
+		return fmt.Errorf("event %q: invite_weight must be >= 0 (got %d)", key, e.InviteWeight)
 	}
 	if e.PersonaKey != "" {
 		if err := validateKey("event persona", e.PersonaKey); err != nil {
@@ -948,6 +973,17 @@ func validateDowntimeBudget(d *DowntimeBudgetSpec) error {
 	}
 	if d.MaxAmount > 0 && d.MaxAmount < d.RefillAmount {
 		return fmt.Errorf("downtime_budget: max_amount (%d) must be >= refill_amount (%d)", d.MaxAmount, d.RefillAmount)
+	}
+	return nil
+}
+
+func validateInviteRoll(ir *InviteRollSpec) error {
+	if ir.ChancePercent < MinInviteRollChancePercent || ir.ChancePercent > MaxInviteRollChancePercent {
+		return fmt.Errorf("invite_roll: chance_percent %d out of range [%d, %d]",
+			ir.ChancePercent, MinInviteRollChancePercent, MaxInviteRollChancePercent)
+	}
+	if ir.MaxPerSession < 0 {
+		return fmt.Errorf("invite_roll: max_per_session must be >= 0 (got %d)", ir.MaxPerSession)
 	}
 	return nil
 }

@@ -27,8 +27,24 @@ const (
 	// eventButtonPrefix namespaces component custom IDs for async event controls.
 	eventButtonPrefix = "ev"
 
+	// eventInviteButtonPrefix namespaces component custom IDs for DM review
+	// controls (Dispatch / Reject) on rolled post-session event invites (#89).
+	eventInviteButtonPrefix = "evinv"
+
 	// eventListLimit caps how many recent events /event list renders per reply.
 	eventListLimit = 10
+
+	// eventInviteListLimit caps how many pending event invites are fetched per
+	// review card refresh so the total pending count stays bounded.
+	eventInviteListLimit = 20
+
+	// maxPendingInvitesDisplayed caps how many pending invites render with
+	// individual Dispatch / Reject action rows on one Discord message (4 rows
+	// x 2 buttons = 8 buttons, staying strictly inside Discord's 5-row / 25-button limit).
+	maxPendingInvitesDisplayed = 4
+
+	// maxInviteButtonLabelRunes is Discord's button label character limit (80).
+	maxInviteButtonLabelRunes = 80
 
 	// maxThreadNameRunes is Discord's thread channel name limit (100 chars).
 	maxThreadNameRunes = 100
@@ -40,6 +56,8 @@ func (g *Gateway) handleEvent(ctx context.Context, ic *ictx) error {
 		return g.handleEventStart(ctx, ic)
 	case "invite":
 		return g.handleEventInvite(ctx, ic)
+	case "roll-invites":
+		return g.handleEventRollInvites(ctx, ic)
 	case "list":
 		return g.handleEventList(ctx, ic)
 	case "cancel":
@@ -158,14 +176,54 @@ func (g *Gateway) launchAsyncEvent(
 	note string,
 	target eventStartTarget,
 ) error {
-	log := logging.FromContext(ctx, g.logger())
 	if err := ic.ack(false); err != nil {
 		return err
 	}
 
+	ev, postChannel, created, userErrMsg, err := g.launchAsyncEventCore(
+		ctx, ic.guildID(), ic.channelID(), "interaction:"+ic.interactionID(),
+		camp, pack, typeKey, spec, note, target,
+	)
+	if err != nil {
+		return err
+	}
+	if userErrMsg != "" {
+		return ic.followup(userErrMsg)
+	}
+	if !created {
+		return ic.followup(fmt.Sprintf("Event `%s` is already running (`%s`).", spec.Label, ev.ID))
+	}
+
+	msg := formatEventStartConfirmation(spec, ev, postChannel, target)
+	if spec.Mode == campaignpack.EventModePersonaThread {
+		return ic.followupWithComponents(msg, eventActionRow(ev.ID))
+	}
+	return ic.followup(msg)
+}
+
+// launchAsyncEventCore executes the shared async event startup flow used by
+// /event start, /event invite, and the DM Dispatch button on rolled invites:
+// idempotent event creation, atomic cost charging, optional persona thread
+// creation + player mention, opening turn reservation, and worker enqueueing.
+//
+// Returns userErrMsg (non-empty) when startup was rejected for an actionable
+// player/campaign reason (e.g. insufficient meter/clock/currency), or err for
+// unexpected infrastructure failures.
+func (g *Gateway) launchAsyncEventCore(
+	ctx context.Context,
+	guildID, fallbackChannelID, idempotencyKey string,
+	camp *db.Campaign,
+	pack *campaignpack.Pack,
+	typeKey string,
+	spec campaignpack.EventTypeSpec,
+	note string,
+	target eventStartTarget,
+) (ev *db.AsyncEvent, postChannel string, created bool, userErrMsg string, err error) {
+	log := logging.FromContext(ctx, g.logger())
+
 	var charID *uuid.UUID
-	chars, err := g.store.ListPCs(ctx, camp.ID)
-	if err == nil {
+	chars, listErr := g.store.ListPCs(ctx, camp.ID)
+	if listErr == nil {
 		for _, ch := range chars {
 			if ch.DiscordUserID == target.userID {
 				id := ch.ID
@@ -182,11 +240,11 @@ func (g *Gateway) launchAsyncEvent(
 
 	targetChannel := strings.TrimSpace(pack.Channels.DowntimeChannelID)
 	if targetChannel == "" {
-		targetChannel = ic.channelID()
+		targetChannel = fallbackChannelID
 	}
 
 	now := time.Now().UTC()
-	ev, created, err := g.store.CreateAsyncEvent(ctx, db.AsyncEvent{
+	ev, created, err = g.store.CreateAsyncEvent(ctx, db.AsyncEvent{
 		CampaignID:     camp.ID,
 		CharacterID:    charID,
 		UserID:         target.userID,
@@ -197,23 +255,23 @@ func (g *Gateway) launchAsyncEvent(
 		TurnCount:      0,
 		MaxTurns:       spec.EffectiveMaxTurns(),
 		State:          map[string]any{},
-		IdempotencyKey: "interaction:" + ic.interactionID(),
+		IdempotencyKey: idempotencyKey,
 		ExpiresAt:      now.Add(asyncevents.DefaultExpiration),
 	})
 	if err != nil {
-		return fmt.Errorf("create async event: %w", err)
+		return nil, "", false, "", fmt.Errorf("create async event: %w", err)
 	}
 	if !created {
-		return ic.followup(fmt.Sprintf("Event `%s` is already running (`%s`).", spec.Label, ev.ID))
+		return ev, targetChannel, false, "", nil
 	}
 
 	if err := asyncevents.ChargeCosts(ctx, g.store, camp.ID, ev.ID, charID, target.userID, externalActorID, typeKey, spec); err != nil {
 		_, _, _ = g.store.TransitionAsyncEventStatus(ctx, ev.ID, ev.Status, string(asyncevents.StatusCancelled), ev.TurnCount, ev.State)
 		log.Warn("async event cost check failed", "event_id", ev.ID, "event_type", typeKey, "err", err)
-		return ic.followup(formatCostError(spec, err))
+		return nil, "", false, formatCostError(spec, err), nil
 	}
 
-	postChannel := targetChannel
+	postChannel = targetChannel
 	if spec.Mode == campaignpack.EventModePersonaThread && g.client != nil {
 		if tid, terr := g.createEventThread(targetChannel, spec.Label, target.displayName); terr == nil && tid != "" {
 			if serr := g.store.SetAsyncEventThread(ctx, ev.ID, tid); serr == nil {
@@ -237,14 +295,14 @@ func (g *Gateway) launchAsyncEvent(
 		}
 		_, _, _ = g.store.TransitionAsyncEventStatus(ctx, ev.ID, ev.Status, string(asyncevents.StatusCancelled), ev.TurnCount, ev.State)
 		if err != nil {
-			return fmt.Errorf("reserve opening turn: %w", err)
+			return nil, "", false, "", fmt.Errorf("reserve opening turn: %w", err)
 		}
-		return ic.followup("Could not start the event right now. Please try again.")
+		return nil, "", false, "Could not start the event right now. Please try again.", nil
 	}
 
 	if err := g.queue.Enqueue(ctx, queue.JobAsyncEventTurn, queue.AsyncEventTurnPayload{
 		EventID:    ev.ID.String(),
-		GuildID:    ic.guildID(),
+		GuildID:    guildID,
 		ChannelID:  postChannel,
 		TurnNumber: reserved.WorkerSeq,
 		Resolve:    reserved.ShouldClose,
@@ -253,14 +311,92 @@ func (g *Gateway) launchAsyncEvent(
 			log.Error("failed to refund async event costs after enqueue failure", "event_id", ev.ID, "err", rerr)
 		}
 		_, _, _ = g.store.TransitionAsyncEventStatus(ctx, ev.ID, reserved.Event.Status, string(asyncevents.StatusCancelled), reserved.Event.TurnCount, reserved.Event.State)
-		return fmt.Errorf("enqueue async_event_turn: %w", err)
+		return nil, "", false, "", fmt.Errorf("enqueue async_event_turn: %w", err)
 	}
 
-	msg := formatEventStartConfirmation(spec, ev, postChannel, target)
-	if spec.Mode == campaignpack.EventModePersonaThread {
-		return ic.followupWithComponents(msg, eventActionRow(ev.ID))
+	return ev, postChannel, true, "", nil
+}
+
+func (g *Gateway) handleEventRollInvites(ctx context.Context, ic *ictx) error {
+	if !ic.canManageGuild() {
+		return ic.reply("Only a server manager / DM can roll or review event invites.", true)
 	}
-	return ic.followup(msg)
+	if err := ic.ack(true); err != nil {
+		return err
+	}
+
+	camp, err := g.activeCampaign(ctx, ic.guildID())
+	if err != nil {
+		return err
+	}
+	if camp == nil {
+		return ic.followup("No active campaign in this server. Create or activate one with `/campaign`.")
+	}
+	pack, err := campaignpack.Parse(camp.Config)
+	if err != nil {
+		return fmt.Errorf("parse campaign pack: %w", err)
+	}
+	if !pack.ModuleEnabled("events") {
+		return ic.followup("Between-session async events are disabled for this campaign. Enable them with `/campaign-config toggle-module module:events enabled:true`.")
+	}
+
+	reroll := ic.optBool("reroll")
+	pending, err := g.store.ListPendingEventInvites(ctx, camp.ID, eventInviteListLimit)
+	if err != nil {
+		return fmt.Errorf("list pending event invites: %w", err)
+	}
+
+	var notice string
+	if len(pending) == 0 || reroll {
+		if pack.InviteRoll == nil {
+			if len(pending) == 0 {
+				return ic.followup("No pending event invites, and `invite_roll` is not configured in this campaign pack yet.")
+			}
+			notice = "Cannot reroll: `invite_roll` is not configured in this campaign pack."
+		} else {
+			pcs, perr := g.store.ListPCs(ctx, camp.ID)
+			if perr != nil {
+				return fmt.Errorf("list PCs for invite roll: %w", perr)
+			}
+			suggestions, rerr := asyncevents.RollInviteSuggestions(pack, pcs, "", nil)
+			if rerr != nil {
+				return fmt.Errorf("roll invite suggestions: %w", rerr)
+			}
+			createdCount := 0
+			for _, sug := range suggestions {
+				charID := sug.CharacterID
+				idemKey := fmt.Sprintf("manual:%s:%s", ic.interactionID(), sug.CharacterID)
+				_, created, cerr := g.store.CreateEventInvite(ctx, db.EventInvite{
+					CampaignID:     camp.ID,
+					EventTypeKey:   sug.EventTypeKey,
+					TargetUserID:   sug.TargetUserID,
+					CharacterID:    &charID,
+					CharacterName:  sug.CharacterName,
+					HookNote:       sug.HookNote,
+					Status:         db.EventInviteStatusPending,
+					IdempotencyKey: idemKey,
+				})
+				if cerr != nil {
+					return fmt.Errorf("persist rolled invite: %w", cerr)
+				}
+				if created {
+					createdCount++
+				}
+			}
+			pending, err = g.store.ListPendingEventInvites(ctx, camp.ID, eventInviteListLimit)
+			if err != nil {
+				return fmt.Errorf("reload pending event invites: %w", err)
+			}
+			if createdCount == 0 {
+				notice = "🎲 Rolled against active PCs — no new invites triggered this time."
+			} else {
+				notice = fmt.Sprintf("🎲 Rolled **%d** new invite suggestion(s).", createdCount)
+			}
+		}
+	}
+
+	embed, components := buildEventInviteReviewView(camp.Name, pack, pending, notice)
+	return ic.followupEmbedComponents(embed, components)
 }
 
 func formatEventStartConfirmation(spec campaignpack.EventTypeSpec, ev *db.AsyncEvent, postChannel string, target eventStartTarget) string {
@@ -715,4 +851,285 @@ func chunkLinesIntoFields(name string, lines []string) []discord.EmbedField {
 	}
 	flush()
 	return fields
+}
+
+// handleEventInviteButton handles DM Dispatch / Reject button clicks on the
+// ephemeral /event roll-invites review card (#89).
+func (g *Gateway) handleEventInviteButton(ctx context.Context, e *events.ComponentInteractionCreate, data discord.ButtonInteractionData) {
+	log := logging.FromContext(ctx, g.logger())
+	verb, inviteID, ok := parseEventInviteButtonCustomID(data.CustomID())
+	if !ok {
+		return
+	}
+	if !memberCanManageGuild(e.Member()) {
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: "Only a server manager / DM can dispatch or reject event invites.",
+			Flags:   discord.MessageFlagEphemeral,
+		})
+		return
+	}
+	inv, err := g.store.GetEventInvite(ctx, inviteID)
+	if err != nil {
+		log.Error("load event invite for button", "invite_id", inviteID, "err", err)
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: "Could not load that invite. Please try again.",
+			Flags:   discord.MessageFlagEphemeral,
+		})
+		return
+	}
+	if inv == nil {
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: "Invite not found.",
+			Flags:   discord.MessageFlagEphemeral,
+		})
+		return
+	}
+	camp, err := g.store.GetCampaign(ctx, inv.CampaignID)
+	if err != nil || camp == nil {
+		log.Error("load campaign for event invite", "invite_id", inviteID, "campaign_id", inv.CampaignID, "err", err)
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: "Could not load the campaign for that invite.",
+			Flags:   discord.MessageFlagEphemeral,
+		})
+		return
+	}
+	pack, err := campaignpack.Parse(camp.Config)
+	if err != nil {
+		log.Error("parse campaign pack for event invite", "invite_id", inviteID, "campaign_id", camp.ID, "err", err)
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: "Could not parse the campaign pack for that invite.",
+			Flags:   discord.MessageFlagEphemeral,
+		})
+		return
+	}
+
+	actorID := e.User().ID.String()
+
+	switch verb {
+	case "reject":
+		_, transitioned, terr := g.store.TransitionEventInviteStatus(
+			ctx, inv.ID, db.EventInviteStatusPending, db.EventInviteStatusRejected, actorID, nil,
+		)
+		if terr != nil {
+			log.Error("reject event invite failed", "invite_id", inv.ID, "err", terr)
+			_ = e.CreateMessage(discord.MessageCreate{
+				Content: "Failed to reject invite. Please try again.",
+				Flags:   discord.MessageFlagEphemeral,
+			})
+			return
+		}
+		notice := "ℹ️ That invite was already decided."
+		if transitioned {
+			notice = fmt.Sprintf("❌ Rejected `%s` invite for <@%s>.", inv.EventTypeKey, inv.TargetUserID)
+		}
+		pending, _ := g.store.ListPendingEventInvites(ctx, camp.ID, eventInviteListLimit)
+		embed, components := buildEventInviteReviewView(camp.Name, pack, pending, notice)
+		_ = e.UpdateMessage(discord.MessageUpdate{
+			Embeds:     &[]discord.Embed{embed},
+			Components: &components,
+		})
+
+	case "dispatch":
+		if !pack.ModuleEnabled("events") {
+			_ = e.CreateMessage(discord.MessageCreate{
+				Content: "Between-session async events are currently disabled for this campaign.",
+				Flags:   discord.MessageFlagEphemeral,
+			})
+			return
+		}
+		spec, exists := pack.Events[inv.EventTypeKey]
+		if !exists {
+			_ = e.CreateMessage(discord.MessageCreate{
+				Content: fmt.Sprintf("Event type `%s` is no longer configured in the campaign pack.", inv.EventTypeKey),
+				Flags:   discord.MessageFlagEphemeral,
+			})
+			return
+		}
+
+		// Defer the component update before launching (thread creation + DB + queue)
+		// so we never race Discord's 3-second component acknowledgment window.
+		if err := e.DeferUpdateMessage(); err != nil {
+			log.Warn("defer event invite dispatch update failed", "invite_id", inv.ID, "err", err)
+			return
+		}
+
+		updateCard := func(notice string) {
+			pending, _ := g.store.ListPendingEventInvites(ctx, camp.ID, eventInviteListLimit)
+			embed, components := buildEventInviteReviewView(camp.Name, pack, pending, notice)
+			if _, uerr := e.Client().Rest.UpdateInteractionResponse(
+				e.ApplicationID(), e.Token(),
+				discord.MessageUpdate{
+					Embeds:     &[]discord.Embed{embed},
+					Components: &components,
+				},
+			); uerr != nil {
+				log.Warn("update event invite card failed", "invite_id", inv.ID, "err", uerr)
+			}
+		}
+
+		// Atomically claim pending -> dispatched before launching so double-clicks
+		// can never double-dispatch the same invite.
+		_, claimed, terr := g.store.TransitionEventInviteStatus(
+			ctx, inv.ID, db.EventInviteStatusPending, db.EventInviteStatusDispatched, actorID, nil,
+		)
+		if terr != nil {
+			log.Error("claim event invite failed", "invite_id", inv.ID, "err", terr)
+			updateCard("⚠️ Failed to claim invite. Please try again.")
+			return
+		}
+		if !claimed {
+			updateCard("ℹ️ That invite was already dispatched or rejected.")
+			return
+		}
+
+		displayName := strings.TrimSpace(inv.CharacterName)
+		if displayName == "" {
+			displayName = "player"
+		}
+		target := eventStartTarget{
+			userID:      inv.TargetUserID,
+			displayName: displayName,
+			invitedByID: actorID,
+		}
+		ev, postChannel, _, userErrMsg, lerr := g.launchAsyncEventCore(
+			ctx,
+			componentGuildID(e),
+			e.Channel().ID().String(),
+			"invite:"+inv.ID.String(),
+			camp, pack, inv.EventTypeKey, spec, inv.HookNote, target,
+		)
+		if lerr != nil || userErrMsg != "" {
+			// Revert claim back to pending so the DM can retry after resolving the issue.
+			if _, _, rerr := g.store.TransitionEventInviteStatus(
+				ctx, inv.ID, db.EventInviteStatusDispatched, db.EventInviteStatusPending, "", nil,
+			); rerr != nil {
+				log.Error("revert event invite claim after launch failure", "invite_id", inv.ID, "err", rerr)
+			}
+			if userErrMsg != "" {
+				updateCard("⚠️ " + userErrMsg)
+				return
+			}
+			log.Error("dispatch event invite launch failed", "invite_id", inv.ID, "err", lerr)
+			updateCard("⚠️ Could not dispatch invite right now. Please try again.")
+			return
+		}
+
+		if ev != nil {
+			if serr := g.store.SetEventInviteDispatchedEvent(ctx, inv.ID, ev.ID); serr != nil {
+				log.Warn("record dispatched_event_id on event invite", "invite_id", inv.ID, "event_id", ev.ID, "err", serr)
+			}
+		}
+		updateCard(formatEventStartConfirmation(spec, ev, postChannel, target))
+	}
+}
+
+func parseEventInviteButtonCustomID(id string) (verb string, inviteID uuid.UUID, ok bool) {
+	parts := strings.Split(id, ":")
+	if len(parts) != 3 || parts[0] != eventInviteButtonPrefix {
+		return "", uuid.Nil, false
+	}
+	if parts[1] != "dispatch" && parts[1] != "reject" {
+		return "", uuid.Nil, false
+	}
+	parsed, err := uuid.Parse(parts[2])
+	if err != nil {
+		return "", uuid.Nil, false
+	}
+	return parts[1], parsed, true
+}
+
+// buildEventInviteReviewView builds the DM-only ephemeral embed and Dispatch /
+// Reject button rows for pending post-session event invites, bounded to
+// maxPendingInvitesDisplayed action rows (4 rows x 2 buttons = 8 buttons) so
+// every message stays within Discord's 5-row / 25-button and embed limits.
+func buildEventInviteReviewView(
+	campaignName string,
+	pack *campaignpack.Pack,
+	pending []db.EventInvite,
+	notice string,
+) (discord.Embed, []discord.LayoutComponent) {
+	const title = "🎲 Pending Event Invites"
+	var footer *discord.EmbedFooter
+	var footerLen int
+	if name := strings.TrimSpace(campaignName); name != "" {
+		footer = &discord.EmbedFooter{Text: name}
+		footerLen = len([]rune(name))
+	}
+
+	var descLines []string
+	if n := strings.TrimSpace(notice); n != "" {
+		descLines = append(descLines, n)
+	}
+	if len(pending) == 0 {
+		descLines = append(descLines, "All caught up — no pending event invites awaiting review.")
+		return discord.Embed{
+			Title:       title,
+			Description: discordfmt.Truncate(strings.Join(descLines, "\n\n"), discordfmt.EmbedDescriptionLimit),
+			Color:       colorIndigo,
+			Footer:      footer,
+		}, []discord.LayoutComponent{}
+	}
+
+	shown := pending
+	if len(shown) > maxPendingInvitesDisplayed {
+		shown = shown[:maxPendingInvitesDisplayed]
+		descLines = append(descLines, fmt.Sprintf("Showing **%d** of **%d** pending invites. Dispatch or reject below to review more.", len(shown), len(pending)))
+	}
+
+	fields := make([]discord.EmbedField, 0, len(shown))
+	components := make([]discord.LayoutComponent, 0, len(shown))
+	for i, inv := range shown {
+		label := inv.EventTypeKey
+		if pack != nil {
+			if spec, ok := pack.Events[inv.EventTypeKey]; ok && strings.TrimSpace(spec.Label) != "" {
+				label = spec.Label
+			}
+		}
+		targetText := fmt.Sprintf("<@%s>", inv.TargetUserID)
+		if cn := strings.TrimSpace(inv.CharacterName); cn != "" {
+			targetText = fmt.Sprintf("**%s** (<@%s>)", cn, inv.TargetUserID)
+		}
+		var val strings.Builder
+		fmt.Fprintf(&val, "Player: %s · Event: `%s`", targetText, inv.EventTypeKey)
+		if !inv.CreatedAt.IsZero() {
+			fmt.Fprintf(&val, " · <t:%d:R>", inv.CreatedAt.Unix())
+		}
+		if note := strings.TrimSpace(inv.HookNote); note != "" {
+			fmt.Fprintf(&val, "\n> %s", note)
+		}
+		fieldName := fmt.Sprintf("#%d — %s", i+1, label)
+		fields = append(fields, discord.EmbedField{
+			Name:   discordfmt.Truncate(fieldName, discordfmt.EmbedFieldNameLimit),
+			Value:  discordfmt.Truncate(val.String(), discordfmt.EmbedFieldValueLimit),
+			Inline: boolPtr(false),
+		})
+
+		who := strings.TrimSpace(inv.CharacterName)
+		if who == "" {
+			who = label
+		}
+		components = append(components, discord.NewActionRow(
+			discord.NewSuccessButton(
+				inviteButtonLabel(fmt.Sprintf("🎬 Dispatch #%d (%s)", i+1, who)),
+				fmt.Sprintf("%s:dispatch:%s", eventInviteButtonPrefix, inv.ID),
+			),
+			discord.NewDangerButton(
+				inviteButtonLabel(fmt.Sprintf("❌ Reject #%d", i+1)),
+				fmt.Sprintf("%s:reject:%s", eventInviteButtonPrefix, inv.ID),
+			),
+		))
+	}
+
+	desc := discordfmt.Truncate(strings.Join(descLines, "\n\n"), discordfmt.EmbedDescriptionLimit)
+	return discord.Embed{
+		Title:       title,
+		Description: desc,
+		Color:       colorIndigo,
+		Fields:      fitEmbedFields(len([]rune(title))+len([]rune(desc))+footerLen, fields),
+		Footer:      footer,
+	}, components
+}
+
+func inviteButtonLabel(s string) string {
+	return discordfmt.Truncate(s, maxInviteButtonLabelRunes)
 }

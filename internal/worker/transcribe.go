@@ -13,6 +13,7 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/google/uuid"
 
+	"github.com/stephencshelton/discord-dnd-bot/internal/asyncevents"
 	"github.com/stephencshelton/discord-dnd-bot/internal/audio"
 	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
@@ -134,12 +135,15 @@ func (w *Worker) handleTranscribeSession(ctx context.Context, raw json.RawMessag
 		return fmt.Errorf("save result: %w", err)
 	}
 
-	// 4a) Best-effort, idempotent post-session downtime budget refill for all
-	// campaign PCs when downtime_budget is configured in the campaign pack.
-	// Keyed by session ID so retries never double-refill, and strictly
-	// non-fatal so a refill error never fails an already-completed session.
+	// 4a) Best-effort, idempotent post-session downtime budget refill and
+	// weighted event invite roll for all campaign PCs when configured in the
+	// campaign pack. Keyed by session ID so retries never double-refill or
+	// duplicate invites, and strictly non-fatal so an error here never fails
+	// an already-completed session.
 	if cerr == nil && camp != nil {
-		refillDowntimeBudgets(ctx, w.store, camp, sessionID, logging.FromContext(ctx, w.log))
+		log := logging.FromContext(ctx, w.log)
+		refillDowntimeBudgets(ctx, w.store, camp, sessionID, log)
+		rollPostSessionInvites(ctx, w.store, camp, sessionID, notes, nil, log)
 	}
 
 	// 4b) Embed the full transcript for grounded /ask retrieval. The transcript
@@ -480,4 +484,84 @@ func refillDowntimeBudgets(ctx context.Context, store downtimeRefillStore, camp 
 		refilled++
 	}
 	return refilled
+}
+
+// postSessionInviteStore is the minimal persistence surface needed to roll and
+// persist post-session dm_only event invite candidates. Abstracting it allows
+// pure-Go unit tests of idempotency and best-effort error handling.
+type postSessionInviteStore interface {
+	ListPCs(ctx context.Context, campaignID uuid.UUID) ([]db.PlayerCharacter, error)
+	CreateEventInvite(ctx context.Context, inv db.EventInvite) (*db.EventInvite, bool, error)
+}
+
+// rollPostSessionInvites evaluates the campaign pack's invite_roll spec once
+// per completed session and persists pending invite candidates for DM review.
+// Every candidate uses a deterministic idempotency key derived from sessionID
+// and characterID so at-least-once job retries never duplicate rolled invites.
+// Failures are logged as warnings and never fail the completed session.
+func rollPostSessionInvites(
+	ctx context.Context,
+	store postSessionInviteStore,
+	camp *db.Campaign,
+	sessionID uuid.UUID,
+	notes string,
+	randInt func(int) (int, error),
+	log *slog.Logger,
+) int {
+	if store == nil || camp == nil {
+		return 0
+	}
+	pack, err := campaignpack.Parse(camp.Config)
+	if err != nil {
+		if log != nil {
+			log.Warn("parse campaign pack for post-session invite roll", "session", sessionID, "campaign", camp.ID, "err", err)
+		}
+		return 0
+	}
+	if !pack.ModuleEnabled("events") || pack.InviteRoll == nil {
+		return 0
+	}
+	pcs, err := store.ListPCs(ctx, camp.ID)
+	if err != nil {
+		if log != nil {
+			log.Warn("list PCs for post-session invite roll", "session", sessionID, "campaign", camp.ID, "err", err)
+		}
+		return 0
+	}
+	hookNote := asyncevents.ExtractInviteHookNote(extractHighlightReel(notes))
+	suggestions, err := asyncevents.RollInviteSuggestions(pack, pcs, hookNote, randInt)
+	if err != nil {
+		if log != nil {
+			log.Warn("roll post-session event invites failed", "session", sessionID, "campaign", camp.ID, "err", err)
+		}
+		return 0
+	}
+	createdCount := 0
+	for _, sug := range suggestions {
+		charID := sug.CharacterID
+		sid := sessionID
+		idemKey := fmt.Sprintf("session:%s:invite_roll:%s", sessionID, sug.CharacterID)
+		_, created, err := store.CreateEventInvite(ctx, db.EventInvite{
+			CampaignID:     camp.ID,
+			SessionID:      &sid,
+			EventTypeKey:   sug.EventTypeKey,
+			TargetUserID:   sug.TargetUserID,
+			CharacterID:    &charID,
+			CharacterName:  sug.CharacterName,
+			HookNote:       sug.HookNote,
+			Status:         db.EventInviteStatusPending,
+			IdempotencyKey: idemKey,
+		})
+		if err != nil {
+			if log != nil {
+				log.Warn("persist post-session event invite failed",
+					"session", sessionID, "campaign", camp.ID, "character", sug.CharacterID, "event", sug.EventTypeKey, "err", err)
+			}
+			continue
+		}
+		if created {
+			createdCount++
+		}
+	}
+	return createdCount
 }

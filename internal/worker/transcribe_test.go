@@ -158,3 +158,122 @@ func TestRefillDowntimeBudgetsIdempotentAndBestEffort(t *testing.T) {
 		t.Fatalf("empty pack should not invoke RefillCharacterTracker")
 	}
 }
+
+type fakePostSessionInviteStore struct {
+	pcs       []db.PlayerCharacter
+	listErr   error
+	failForID uuid.UUID
+	created   map[string]db.EventInvite
+	calls     []db.EventInvite
+}
+
+func (f *fakePostSessionInviteStore) ListPCs(_ context.Context, _ uuid.UUID) ([]db.PlayerCharacter, error) {
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	return f.pcs, nil
+}
+
+func (f *fakePostSessionInviteStore) CreateEventInvite(_ context.Context, inv db.EventInvite) (*db.EventInvite, bool, error) {
+	f.calls = append(f.calls, inv)
+	if inv.CharacterID != nil && *inv.CharacterID == f.failForID {
+		return nil, false, errors.New("simulated invite insert error")
+	}
+	if f.created == nil {
+		f.created = map[string]db.EventInvite{}
+	}
+	if existing, ok := f.created[inv.IdempotencyKey]; ok {
+		cp := existing
+		return &cp, false, nil
+	}
+	if inv.ID == uuid.Nil {
+		inv.ID = uuid.New()
+	}
+	f.created[inv.IdempotencyKey] = inv
+	cp := inv
+	return &cp, true, nil
+}
+
+// TestRollPostSessionInvitesIdempotentAndBestEffort verifies post-session
+// invite rolling extracts the Highlight Reel hook note, persists invites with
+// deterministic session+PC idempotency keys, survives per-PC persistence errors,
+// and is a clean no-op when events or invite_roll is disabled.
+func TestRollPostSessionInvitesIdempotentAndBestEffort(t *testing.T) {
+	campID := uuid.New()
+	sessID := uuid.New()
+	pc1 := uuid.New()
+	pc2 := uuid.New()
+
+	store := &fakePostSessionInviteStore{
+		pcs: []db.PlayerCharacter{
+			{ID: pc1, CampaignID: campID, Name: "Aria", DiscordUserID: "u1"},
+			{ID: pc2, CampaignID: campID, Name: "Borin", DiscordUserID: "u2"},
+		},
+	}
+
+	camp := &db.Campaign{
+		ID: campID,
+		Config: json.RawMessage(`{
+			"version": 1,
+			"modules": {"events": true},
+			"invite_roll": {"chance_percent": 100},
+			"events": {
+				"patron_summons": {
+					"label": "Patron Summons",
+					"mode": "persona_thread",
+					"access": "dm_only",
+					"invite_weight": 2
+				}
+			}
+		}`),
+	}
+	notes := "## Summary\nQuiet night.\n\n## Highlight Reel\n- Aria stole the guild ledger from the harbor vault.\n- Borin held the bridge.\n\n## Open Threads\nFollow the ledger."
+	zeroRand := func(int) (int, error) { return 0, nil }
+
+	if got := rollPostSessionInvites(context.Background(), store, camp, sessID, notes, zeroRand, nil); got != 2 {
+		t.Fatalf("first rollPostSessionInvites created = %d, want 2", got)
+	}
+	wantKey1 := "session:" + sessID.String() + ":invite_roll:" + pc1.String()
+	wantKey2 := "session:" + sessID.String() + ":invite_roll:" + pc2.String()
+	inv1, ok1 := store.created[wantKey1]
+	inv2, ok2 := store.created[wantKey2]
+	if !ok1 || !ok2 {
+		t.Fatalf("missing deterministic idempotency keys in store: %+v", store.created)
+	}
+	if inv1.HookNote != "Aria stole the guild ledger from the harbor vault." {
+		t.Errorf("inv1.HookNote = %q, want Highlight Reel excerpt", inv1.HookNote)
+	}
+	if inv2.EventTypeKey != "patron_summons" || inv2.Status != db.EventInviteStatusPending {
+		t.Errorf("inv2 = %+v, want pending patron_summons", inv2)
+	}
+
+	// Retry on the same session must not create duplicates.
+	if got := rollPostSessionInvites(context.Background(), store, camp, sessID, notes, zeroRand, nil); got != 0 {
+		t.Fatalf("retry rollPostSessionInvites created = %d, want 0 (idempotent)", got)
+	}
+
+	// Best-effort isolation: an insert error for pc1 must still persist pc2.
+	sess2 := uuid.New()
+	store.failForID = pc1
+	if got := rollPostSessionInvites(context.Background(), store, camp, sess2, notes, zeroRand, nil); got != 1 {
+		t.Fatalf("partial-error rollPostSessionInvites created = %d, want 1", got)
+	}
+
+	// Disabled events module is a clean no-op.
+	disabledCamp := &db.Campaign{
+		ID: campID,
+		Config: json.RawMessage(`{
+			"version": 1,
+			"modules": {"events": false},
+			"invite_roll": {"chance_percent": 100},
+			"events": {"patron_summons": {"label": "Patron", "mode": "formula_scene", "access": "dm_only", "invite_weight": 1}}
+		}`),
+	}
+	beforeCalls := len(store.calls)
+	if got := rollPostSessionInvites(context.Background(), store, disabledCamp, uuid.New(), notes, zeroRand, nil); got != 0 {
+		t.Fatalf("disabled-events rollPostSessionInvites = %d, want 0", got)
+	}
+	if len(store.calls) != beforeCalls {
+		t.Fatalf("disabled-events pack should not invoke CreateEventInvite")
+	}
+}

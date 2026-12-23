@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/disgoorg/disgo/discord"
 	"github.com/google/uuid"
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/asyncevents"
@@ -203,4 +204,119 @@ func TestFormatCostErrorMeterAndNoCharacter(t *testing.T) {
 	if !strings.Contains(noCharMsg, "/character add") || !strings.Contains(noCharMsg, "downtime_actions") {
 		t.Errorf("no character msg = %q, want /character add guidance", noCharMsg)
 	}
+}
+
+// TestParseEventInviteButtonCustomID verifies strict parsing of
+// evinv:<dispatch|reject>:<uuid> button IDs so malformed or unrelated IDs are
+// ignored safely.
+func TestParseEventInviteButtonCustomID(t *testing.T) {
+	id := uuid.New()
+	verb, gotID, ok := parseEventInviteButtonCustomID("evinv:dispatch:" + id.String())
+	if !ok || verb != "dispatch" || gotID != id {
+		t.Fatalf("parse dispatch = (%q, %v, %v), want (dispatch, %v, true)", verb, gotID, ok, id)
+	}
+	verb, gotID, ok = parseEventInviteButtonCustomID("evinv:reject:" + id.String())
+	if !ok || verb != "reject" || gotID != id {
+		t.Fatalf("parse reject = (%q, %v, %v), want (reject, %v, true)", verb, gotID, ok, id)
+	}
+	for _, bad := range []string{"", "evinv:unknown:" + id.String(), "evinv:dispatch:not-a-uuid", "ev:resolve:" + id.String()} {
+		if _, _, ok := parseEventInviteButtonCustomID(bad); ok {
+			t.Errorf("parseEventInviteButtonCustomID(%q) = true, want false", bad)
+		}
+	}
+}
+
+// TestBuildEventInviteReviewViewBoundsAndControls verifies the DM invite review
+// card renders empty and populated states cleanly, stays within Discord's
+// 5-action-row and embed limits, and emits valid Dispatch/Reject button IDs.
+func TestBuildEventInviteReviewViewBoundsAndControls(t *testing.T) {
+	pack := &campaignpack.Pack{
+		Version: campaignpack.SupportedVersion,
+		Events: map[string]campaignpack.EventTypeSpec{
+			"patron_summons": {
+				Label:        "Patron Summons",
+				Mode:         campaignpack.EventModePersonaThread,
+				Access:       campaignpack.EventAccessDMOnly,
+				InviteWeight: 2,
+			},
+		},
+	}
+
+	// Empty state returns zero components and an "All caught up" description.
+	emptyEmbed, emptyComps := buildEventInviteReviewView("Kyonin", pack, nil, "❌ Rejected invite.")
+	assertEmbedWithinDiscordLimits(t, emptyEmbed)
+	if len(emptyComps) != 0 {
+		t.Fatalf("empty review view components = %d, want 0", len(emptyComps))
+	}
+	if !strings.Contains(emptyEmbed.Description, "All caught up") {
+		t.Errorf("empty review description missing caught-up message: %q", emptyEmbed.Description)
+	}
+
+	// 6 pending invites must be capped at maxPendingInvitesDisplayed (4) rows.
+	now := time.Date(2026, 4, 2, 20, 0, 0, 0, time.UTC)
+	pending := make([]db.EventInvite, 6)
+	for i := range pending {
+		pending[i] = db.EventInvite{
+			ID:            uuid.New(),
+			EventTypeKey:  "patron_summons",
+			TargetUserID:  fmt.Sprintf("1000%d", i),
+			CharacterName: fmt.Sprintf("Hero %d %s", i+1, strings.Repeat("x", 60)),
+			HookNote:      "Negotiated with the harbor guildmaster.",
+			Status:        db.EventInviteStatusPending,
+			CreatedAt:     now,
+		}
+	}
+
+	embed, comps := buildEventInviteReviewView("Kyonin", pack, pending, "🎲 Rolled 6 new invite suggestion(s).")
+	assertEmbedWithinDiscordLimits(t, embed)
+	if len(comps) != maxPendingInvitesDisplayed {
+		t.Fatalf("review view action rows = %d, want %d", len(comps), maxPendingInvitesDisplayed)
+	}
+	if !strings.Contains(embed.Description, "Showing **4** of **6**") {
+		t.Errorf("review description should note capped count, got: %q", embed.Description)
+	}
+	for i, comp := range comps {
+		row, ok := comp.(discord.ActionRowComponent)
+		if !ok {
+			t.Fatalf("component[%d] is %T, want ActionRowComponent", i, comp)
+		}
+		if len(row.Components) != 2 {
+			t.Fatalf("row[%d] button count = %d, want 2 (Dispatch + Reject)", i, len(row.Components))
+		}
+		btnDispatch := row.Components[0].(discord.ButtonComponent)
+		btnReject := row.Components[1].(discord.ButtonComponent)
+		if len([]rune(btnDispatch.Label)) > maxInviteButtonLabelRunes {
+			t.Errorf("dispatch button label exceeds %d runes: %q", maxInviteButtonLabelRunes, btnDispatch.Label)
+		}
+		if verb, id, ok := parseEventInviteButtonCustomID(btnDispatch.CustomID); !ok || verb != "dispatch" || id != pending[i].ID {
+			t.Errorf("row[%d] dispatch custom ID = %q, want dispatch:%s", i, btnDispatch.CustomID, pending[i].ID)
+		}
+		if verb, id, ok := parseEventInviteButtonCustomID(btnReject.CustomID); !ok || verb != "reject" || id != pending[i].ID {
+			t.Errorf("row[%d] reject custom ID = %q, want reject:%s", i, btnReject.CustomID, pending[i].ID)
+		}
+	}
+}
+
+// TestEventRollInvitesRegisteredInCommandSpecs verifies /event roll-invites
+// with its optional boolean reroll parameter is registered in allCommandSpecs.
+func TestEventRollInvitesRegisteredInCommandSpecs(t *testing.T) {
+	for _, sp := range allCommandSpecs() {
+		if sp.def.Name != "event" {
+			continue
+		}
+		for _, opt := range sp.def.Options {
+			sub, ok := opt.(discord.ApplicationCommandOptionSubCommand)
+			if !ok || sub.Name != "roll-invites" {
+				continue
+			}
+			for _, subOpt := range sub.Options {
+				if bOpt, ok := subOpt.(discord.ApplicationCommandOptionBool); ok && bOpt.Name == "reroll" {
+					return
+				}
+			}
+			t.Fatal("/event roll-invites missing boolean option 'reroll'")
+		}
+		t.Fatal("/event missing subcommand 'roll-invites'")
+	}
+	t.Fatal("command 'event' not found in allCommandSpecs")
 }
