@@ -22,7 +22,7 @@ func (g *Gateway) handleHelp(_ context.Context, ic *ictx) error {
 	return ic.replyEmbedEphemeral(e)
 }
 
-const helpColor = 0x8b5cf6
+const helpColor = colorViolet
 
 // isSubcommand reports whether an option is a subcommand (or subcommand group).
 func isSubcommand(o discord.ApplicationCommandOption) bool {

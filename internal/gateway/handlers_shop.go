@@ -7,10 +7,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/snowflake/v2"
+	"github.com/google/uuid"
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
 	"github.com/stephencshelton/discord-dnd-bot/internal/catalog"
@@ -26,7 +28,7 @@ const (
 	shopComponentPrefix = "shop"
 
 	// shopEmbedColor is the warm amber accent used for storefront embeds.
-	shopEmbedColor = 0xf59e0b
+	shopEmbedColor = colorAmber
 
 	// shopHistoryLimit bounds how many recent orders /shop history renders.
 	shopHistoryLimit = 15
@@ -35,7 +37,7 @@ const (
 	// (fixed by Discord's API, not deployment tuning knobs).
 	maxShopButtonLabelRunes      = 80
 	maxShopSelectOptionRunes     = 100
-	maxShopEmbedTitleRunes       = 256
+	maxShopEmbedTitleRunes       = maxEmbedTitleRunes
 	maxShopCategoryCustomIDRunes = campaignpack.MaxCatalogCategoryLen // 64; keeps "shop:page:recipes:99:<cat>" <= 85 bytes
 )
 
@@ -77,8 +79,8 @@ func (g *Gateway) handleShopBuy(ctx context.Context, ic *ictx) error {
 		return ic.reply(errMsg, true)
 	}
 	key := strings.TrimSpace(ic.optString("item"))
-	msg, auditOrder := g.executePurchase(ctx, camp, pack, ic.userID(), key, "interaction:"+ic.interactionID())
-	if err := ic.reply(msg, true); err != nil {
+	embed, auditOrder := g.executePurchase(ctx, camp, pack, ic.userID(), key, "interaction:"+ic.interactionID())
+	if err := ic.replyEmbedEphemeral(embed); err != nil {
 		return err
 	}
 	if auditOrder != nil {
@@ -96,8 +98,8 @@ func (g *Gateway) handleShopCraft(ctx context.Context, ic *ictx) error {
 		return ic.reply(errMsg, true)
 	}
 	key := strings.TrimSpace(ic.optString("recipe"))
-	msg, auditOrder := g.executeCraft(ctx, camp, pack, ic.userID(), key, "interaction:"+ic.interactionID())
-	if err := ic.reply(msg, true); err != nil {
+	embed, auditOrder := g.executeCraft(ctx, camp, pack, ic.userID(), key, "interaction:"+ic.interactionID())
+	if err := ic.replyEmbedEphemeral(embed); err != nil {
 		return err
 	}
 	if auditOrder != nil {
@@ -118,7 +120,7 @@ func (g *Gateway) handleShopHistory(ctx context.Context, ic *ictx) error {
 	if err != nil {
 		return fmt.Errorf("list catalog orders: %w", err)
 	}
-	return ic.replyLong(formatShopHistory(orders), true)
+	return ic.replyEmbedEphemeral(buildShopHistoryEmbed(camp.Name, orders))
 }
 
 func (g *Gateway) handleShopButton(ctx context.Context, e *events.ComponentInteractionCreate, data discord.ButtonInteractionData) {
@@ -150,14 +152,14 @@ func (g *Gateway) handleShopButton(ctx context.Context, e *events.ComponentInter
 			Components: &comps,
 		})
 	case "buy":
-		msg, auditOrder := g.executePurchase(ctx, camp, pack, userID, arg1, "component:"+e.ID().String())
-		_ = e.CreateMessage(discord.MessageCreate{Content: msg, Flags: discord.MessageFlagEphemeral})
+		embed, auditOrder := g.executePurchase(ctx, camp, pack, userID, arg1, "component:"+e.ID().String())
+		_ = e.CreateMessage(discord.MessageCreate{Embeds: []discord.Embed{embed}, Flags: discord.MessageFlagEphemeral})
 		if auditOrder != nil {
 			g.postShopAuditNotice(pack, userID, "purchased", auditOrder)
 		}
 	case "craft":
-		msg, auditOrder := g.executeCraft(ctx, camp, pack, userID, arg1, "component:"+e.ID().String())
-		_ = e.CreateMessage(discord.MessageCreate{Content: msg, Flags: discord.MessageFlagEphemeral})
+		embed, auditOrder := g.executeCraft(ctx, camp, pack, userID, arg1, "component:"+e.ID().String())
+		_ = e.CreateMessage(discord.MessageCreate{Embeds: []discord.Embed{embed}, Flags: discord.MessageFlagEphemeral})
 		if auditOrder != nil {
 			g.postShopAuditNotice(pack, userID, "crafted", auditOrder)
 		}
@@ -253,11 +255,12 @@ func (g *Gateway) loadShopCampaign(ctx context.Context, guildID string) (*db.Cam
 	return camp, pack, "", nil
 }
 
-func (g *Gateway) executePurchase(ctx context.Context, camp *db.Campaign, pack *campaignpack.Pack, userID, key, idemKey string) (string, *db.CatalogOrder) {
+func (g *Gateway) executePurchase(ctx context.Context, camp *db.Campaign, pack *campaignpack.Pack, userID, key, idemKey string) (discord.Embed, *db.CatalogOrder) {
 	log := logging.FromContext(ctx, g.logger())
+	now := time.Now().UTC()
 	spec, ok := pack.Catalog.Items[key]
 	if !ok {
-		return fmt.Sprintf("Item `%s` was not found in the catalog.", key), nil
+		return buildShopOrderEmbed(catalog.OrderKindPurchase, camp.Name, key, nil, false, "", "", fmt.Sprintf("Item `%s` was not found in the catalog.", key), now), nil
 	}
 	mode := catalog.ApprovalMode(pack)
 	order, created, err := g.store.ExecuteCatalogOrder(ctx, db.CatalogOrderParams{
@@ -280,22 +283,22 @@ func (g *Gateway) executePurchase(ctx context.Context, camp *db.Campaign, pack *
 	})
 	if err != nil {
 		log.Warn("catalog purchase failed", "item_key", key, "user_id", userID, "err", err)
-		return formatCatalogOrderError(spec.Name, err), nil
+		return buildShopOrderEmbed(catalog.OrderKindPurchase, camp.Name, spec.Name, nil, false, mode, "", formatCatalogOrderError(spec.Name, err), now), nil
 	}
-	if !created {
-		return fmt.Sprintf("Order for **%s** was already processed (`%s`).", order.ItemName, order.ID), nil
+	balance := g.userAvailableBalanceSummary(ctx, camp.ID, userID)
+	embed := buildShopOrderEmbed(catalog.OrderKindPurchase, camp.Name, spec.Name, order, created, mode, balance, "", now)
+	if !created || mode == campaignpack.ApprovalModeDMReview {
+		return embed, nil
 	}
-	if mode == campaignpack.ApprovalModeDMReview {
-		return fmt.Sprintf("📝 Requested **%s** (x%d). Queued for DM approval in `/review-session`.", order.ItemName, order.Quantity), nil
-	}
-	return fmt.Sprintf("🛒 Purchased **%s** (x%d)! Queued for VTT sheet sync.", order.ItemName, order.Quantity), order
+	return embed, order
 }
 
-func (g *Gateway) executeCraft(ctx context.Context, camp *db.Campaign, pack *campaignpack.Pack, userID, key, idemKey string) (string, *db.CatalogOrder) {
+func (g *Gateway) executeCraft(ctx context.Context, camp *db.Campaign, pack *campaignpack.Pack, userID, key, idemKey string) (discord.Embed, *db.CatalogOrder) {
 	log := logging.FromContext(ctx, g.logger())
+	now := time.Now().UTC()
 	spec, ok := pack.Catalog.Recipes[key]
 	if !ok {
-		return fmt.Sprintf("Recipe `%s` was not found in the catalog.", key), nil
+		return buildShopOrderEmbed(catalog.OrderKindCraft, camp.Name, key, nil, false, "", "", fmt.Sprintf("Recipe `%s` was not found in the catalog.", key), now), nil
 	}
 	mode := catalog.ApprovalMode(pack)
 	order, created, err := g.store.ExecuteCatalogOrder(ctx, db.CatalogOrderParams{
@@ -319,15 +322,23 @@ func (g *Gateway) executeCraft(ctx context.Context, camp *db.Campaign, pack *cam
 	})
 	if err != nil {
 		log.Warn("catalog craft failed", "recipe_key", key, "user_id", userID, "err", err)
-		return formatCatalogOrderError(spec.Name, err), nil
+		return buildShopOrderEmbed(catalog.OrderKindCraft, camp.Name, spec.Name, nil, false, mode, "", formatCatalogOrderError(spec.Name, err), now), nil
 	}
-	if !created {
-		return fmt.Sprintf("Craft order for **%s** was already processed (`%s`).", order.ItemName, order.ID), nil
+	balance := g.userAvailableBalanceSummary(ctx, camp.ID, userID)
+	embed := buildShopOrderEmbed(catalog.OrderKindCraft, camp.Name, spec.Name, order, created, mode, balance, "", now)
+	if !created || mode == campaignpack.ApprovalModeDMReview {
+		return embed, nil
 	}
-	if mode == campaignpack.ApprovalModeDMReview {
-		return fmt.Sprintf("📝 Requested craft of **%s** (x%d). Queued for DM approval in `/review-session`.", order.ItemName, order.Quantity), nil
+	return embed, order
+}
+
+func (g *Gateway) userAvailableBalanceSummary(ctx context.Context, campaignID uuid.UUID, userID string) string {
+	snap, err := g.store.GetCharacterSnapshotByUser(ctx, campaignID, userID)
+	if err != nil || snap == nil {
+		return ""
 	}
-	return fmt.Sprintf("⚒️ Crafted **%s** (x%d)! Ingredients removed and item queued for VTT sheet sync.", order.ItemName, order.Quantity), order
+	debits, _ := g.store.PendingCurrencyDebitsByActor(ctx, campaignID, snap.ExternalActorID)
+	return strings.TrimSpace(formatAvailableBalances(snap, debits))
 }
 
 func (g *Gateway) buildShopPageView(
@@ -538,16 +549,177 @@ func formatEntryCosts(entry catalog.CatalogEntry) string {
 	return strings.Join(parts, " + ")
 }
 
-func formatShopHistory(orders []db.CatalogOrder) string {
+// buildShopOrderEmbed renders a /shop buy or /shop craft outcome as an amber
+// embed (or crimson on failure) with status badge, relative timestamp, cost
+// breakdown, and remaining balance.
+func buildShopOrderEmbed(
+	kind catalog.OrderKind,
+	campaignName, itemName string,
+	order *db.CatalogOrder,
+	created bool,
+	mode campaignpack.ApprovalMode,
+	balanceSummary, errMsg string,
+	now time.Time,
+) discord.Embed {
+	icon := "🛒"
+	verb := "Purchase"
+	if kind == catalog.OrderKindCraft {
+		icon = "⚒️"
+		verb = "Craft"
+	}
+	var footer *discord.EmbedFooter
+	var footerLen int
+	if name := strings.TrimSpace(campaignName); name != "" {
+		footer = &discord.EmbedFooter{Text: name}
+		footerLen = len([]rune(name))
+	}
+
+	if errMsg != "" {
+		title := discordfmt.Truncate(fmt.Sprintf("%s %s Failed", icon, verb), maxShopEmbedTitleRunes)
+		return discord.Embed{
+			Title:       title,
+			Description: discordfmt.Truncate(errMsg, discordfmt.EmbedDescriptionLimit),
+			Color:       colorCrimson,
+			Footer:      footer,
+		}
+	}
+
+	statusBadge := "✅ Queued for VTT sheet sync"
+	if !created {
+		statusBadge = "ℹ️ Already processed"
+	} else if mode == campaignpack.ApprovalModeDMReview {
+		statusBadge = "⏳ Pending DM approval (`/review-session`)"
+	} else if kind == catalog.OrderKindCraft {
+		statusBadge = "✅ Crafted — ingredients removed & queued for VTT sync"
+	}
+
+	displayName := itemName
+	qty := 1
+	itemKey := ""
+	when := now
+	var costParts []string
+	if order != nil {
+		if order.ItemName != "" {
+			displayName = order.ItemName
+		}
+		if order.Quantity > 0 {
+			qty = order.Quantity
+		}
+		itemKey = order.ItemKey
+		if !order.CreatedAt.IsZero() {
+			when = order.CreatedAt
+		}
+		if order.CurrencyCost > 0 {
+			costParts = append(costParts, fmt.Sprintf("%d `%s`", order.CurrencyCost, order.CurrencyKey))
+		}
+		if order.ClockCost > 0 {
+			costParts = append(costParts, fmt.Sprintf("%d `%s`", order.ClockCost, order.ClockKey))
+		}
+	}
+
+	title := discordfmt.Truncate(fmt.Sprintf("%s %s (x%d)", icon, displayName, qty), maxShopEmbedTitleRunes)
+	fields := []discord.EmbedField{
+		{Name: "Status", Value: statusBadge, Inline: boolPtr(true)},
+	}
+	if !when.IsZero() {
+		fields = append(fields, discord.EmbedField{
+			Name:   "Time",
+			Value:  fmt.Sprintf("<t:%d:R>", when.Unix()),
+			Inline: boolPtr(true),
+		})
+	}
+	if itemKey != "" {
+		fields = append(fields, discord.EmbedField{
+			Name:   "Key",
+			Value:  fmt.Sprintf("`%s`", itemKey),
+			Inline: boolPtr(true),
+		})
+	}
+	if len(costParts) > 0 {
+		fields = append(fields, discord.EmbedField{
+			Name:   "Cost",
+			Value:  strings.Join(costParts, " + "),
+			Inline: boolPtr(true),
+		})
+	}
+	if strings.TrimSpace(balanceSummary) != "" {
+		fields = append(fields, discord.EmbedField{
+			Name:   "Remaining Balance",
+			Value:  strings.TrimSpace(balanceSummary),
+			Inline: boolPtr(false),
+		})
+	}
+
+	return discord.Embed{
+		Title:  title,
+		Color:  shopEmbedColor,
+		Fields: fitEmbedFields(len([]rune(title))+footerLen, fields),
+		Footer: footer,
+	}
+}
+
+// buildShopHistoryEmbed renders a player's recent catalog orders as an amber
+// embed with status badges, cost details, and relative <t:UNIX:R> timestamps.
+func buildShopHistoryEmbed(campaignName string, orders []db.CatalogOrder) discord.Embed {
+	const title = "🧾 Recent Catalog Orders"
+	var footer *discord.EmbedFooter
+	var footerLen int
+	if name := strings.TrimSpace(campaignName); name != "" {
+		footer = &discord.EmbedFooter{Text: name}
+		footerLen = len([]rune(name))
+	}
 	if len(orders) == 0 {
-		return "You have no catalog purchases or crafts in this campaign yet."
+		return discord.Embed{
+			Title:       title,
+			Description: "You have no catalog purchases or crafts in this campaign yet.",
+			Color:       shopEmbedColor,
+			Footer:      footer,
+		}
 	}
-	var b strings.Builder
-	b.WriteString("**Your Recent Catalog Orders**\n")
+
+	fields := make([]discord.EmbedField, 0, len(orders))
 	for _, o := range orders {
-		fmt.Fprintf(&b, "• `%s` **%s** (x%d, `%s`) — `%s`\n", o.OrderKind, o.ItemName, o.Quantity, o.ItemKey, o.Status)
+		icon := "🛒"
+		if o.OrderKind == catalog.OrderKindCraft {
+			icon = "⚒️"
+		}
+		name := fmt.Sprintf("%s %s (x%d)", icon, o.ItemName, o.Quantity)
+		parts := []string{shopOrderStatusBadge(o.Status), fmt.Sprintf("`%s`", o.ItemKey)}
+		if o.CurrencyCost > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", o.CurrencyCost, o.CurrencyKey))
+		}
+		if o.ClockCost > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", o.ClockCost, o.ClockKey))
+		}
+		if !o.CreatedAt.IsZero() {
+			parts = append(parts, fmt.Sprintf("<t:%d:R>", o.CreatedAt.Unix()))
+		}
+		fields = append(fields, discord.EmbedField{
+			Name:   discordfmt.Truncate(name, discordfmt.EmbedFieldNameLimit),
+			Value:  strings.Join(parts, " · "),
+			Inline: boolPtr(false),
+		})
 	}
-	return strings.TrimSpace(b.String())
+
+	return discord.Embed{
+		Title:  title,
+		Color:  shopEmbedColor,
+		Fields: fitEmbedFields(len([]rune(title))+footerLen, fields),
+		Footer: footer,
+	}
+}
+
+func shopOrderStatusBadge(status string) string {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "completed", "fulfilled", "approved":
+		return "✅ `" + status + "`"
+	case "pending", "pending_approval", "queued":
+		return "⏳ `" + status + "`"
+	case "rejected", "failed", "cancelled", "canceled":
+		return "❌ `" + status + "`"
+	default:
+		return "`" + status + "`"
+	}
 }
 
 func formatCatalogOrderError(itemName string, err error) string {

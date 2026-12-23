@@ -9,9 +9,18 @@ import (
 	"time"
 
 	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/events"
+	"github.com/google/uuid"
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
 	"github.com/stephencshelton/discord-dnd-bot/internal/discordfmt"
+)
+
+const (
+	// shareComponentPrefix namespaces "Share to Channel" button custom IDs:
+	// "share:world:<uuid>", "share:char:<uuid>", and "share:prep".
+	shareComponentPrefix = "share"
+	sharePrepCustomID    = shareComponentPrefix + ":prep"
 )
 
 // Read-only detail views: /world show and /character show.
@@ -82,7 +91,11 @@ func (g *Gateway) handleWorldShow(ctx context.Context, ic *ictx, camp *db.Campai
 	}
 
 	embed, overflow := worldEntityEmbed(*entity)
-	return ic.replyEmbedLong(embed, overflow, true)
+	var comps []discord.LayoutComponent
+	if ic.guildID() != "" {
+		comps = shareButtonRow(shareWorldCustomID(entity.ID))
+	}
+	return ic.replyEmbedLongComponents(embed, overflow, comps, true)
 }
 
 // worldEntityEmbed renders a world entity as a detail card. It returns the embed
@@ -176,9 +189,9 @@ func worldKindColor(k db.WorldEntityKind) int {
 	case db.KindLocation:
 		return 0x10b981 // green
 	case db.KindFaction:
-		return 0xf59e0b // amber
+		return colorAmber
 	case db.KindQuest:
-		return 0x8b5cf6 // violet
+		return colorViolet
 	case db.KindHook:
 		return 0xec4899 // pink
 	default:
@@ -211,7 +224,11 @@ func (g *Gateway) handleCharacterShow(ctx context.Context, ic *ictx, camp *db.Ca
 	}
 
 	embed, overflow := characterEmbed(*pc)
-	return ic.replyEmbedLong(embed, overflow, true)
+	var comps []discord.LayoutComponent
+	if ic.guildID() != "" {
+		comps = shareButtonRow(shareCharCustomID(pc.ID))
+	}
+	return ic.replyEmbedLongComponents(embed, overflow, comps, true)
 }
 
 // characterEmbed renders a player character as a detail card, returning any
@@ -252,12 +269,155 @@ func characterEmbed(pc db.PlayerCharacter) (discord.Embed, string) {
 	embed := discord.Embed{
 		Title:       discordfmt.Truncate(title, 250),
 		Description: body,
-		Color:       0x22c55e,
+		Color:       colorGreen,
 		Fields:      fitEmbedFields(len([]rune(title))+len([]rune(body))+len([]rune(footerText)), fields),
 		Footer:      footer,
 		Timestamp:   ts,
 	}
 	return embed, overflow
+}
+
+func shareWorldCustomID(id uuid.UUID) string {
+	return fmt.Sprintf("%s:world:%s", shareComponentPrefix, id)
+}
+
+func shareCharCustomID(id uuid.UUID) string {
+	return fmt.Sprintf("%s:char:%s", shareComponentPrefix, id)
+}
+
+func shareButtonRow(customID string) []discord.LayoutComponent {
+	return []discord.LayoutComponent{
+		discord.NewActionRow(
+			discord.NewSecondaryButton("📢 Share to Channel", customID),
+		),
+	}
+}
+
+// parseShareCustomID strictly parses "share:prep", "share:world:<uuid>", or
+// "share:char:<uuid>" button custom IDs.
+func parseShareCustomID(id string) (kind string, targetID uuid.UUID, ok bool) {
+	if id == sharePrepCustomID {
+		return "prep", uuid.Nil, true
+	}
+	parts := strings.Split(id, ":")
+	if len(parts) != 3 || parts[0] != shareComponentPrefix {
+		return "", uuid.Nil, false
+	}
+	if parts[1] != "world" && parts[1] != "char" {
+		return "", uuid.Nil, false
+	}
+	parsed, err := uuid.Parse(parts[2])
+	if err != nil {
+		return "", uuid.Nil, false
+	}
+	return parts[1], parsed, true
+}
+
+// handleShareButton re-posts an ephemeral /world show, /character show, or
+// private /prep card publicly to the guild channel. Entity and character shares
+// re-fetch from the store and verify the record belongs to the guild's active
+// campaign so a crafted custom ID cannot leak cross-campaign canon.
+func (g *Gateway) handleShareButton(ctx context.Context, e *events.ComponentInteractionCreate, data discord.ButtonInteractionData) {
+	kind, targetID, ok := parseShareCustomID(data.CustomID())
+	if !ok {
+		return
+	}
+	if e.GuildID() == nil {
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: "Share to Channel is only available inside a server.",
+			Flags:   discord.MessageFlagEphemeral,
+		})
+		return
+	}
+	guildID := e.GuildID().String()
+
+	switch kind {
+	case "prep":
+		if len(e.Message.Embeds) == 0 {
+			_ = e.CreateMessage(discord.MessageCreate{
+				Content: "Nothing to share.",
+				Flags:   discord.MessageFlagEphemeral,
+			})
+			return
+		}
+		shared := e.Message.Embeds[0]
+		sharedBy := "Shared by " + componentDisplayName(e)
+		footerText := sharedBy
+		if shared.Footer != nil && strings.TrimSpace(shared.Footer.Text) != "" {
+			footerText = shared.Footer.Text + " · " + sharedBy
+		}
+		shared.Footer = &discord.EmbedFooter{Text: discordfmt.Truncate(footerText, maxEmbedFooterRunes)}
+		_ = e.CreateMessage(discord.MessageCreate{Embeds: []discord.Embed{shared}})
+
+	case "world":
+		camp, err := g.activeCampaign(ctx, guildID)
+		if err != nil {
+			_ = e.CreateMessage(discord.MessageCreate{
+				Content: err.Error(),
+				Flags:   discord.MessageFlagEphemeral,
+			})
+			return
+		}
+		entity, err := g.store.GetWorldEntityByID(ctx, targetID)
+		if err != nil || entity == nil {
+			_ = e.CreateMessage(discord.MessageCreate{
+				Content: "That world entry is no longer available.",
+				Flags:   discord.MessageFlagEphemeral,
+			})
+			return
+		}
+		if entity.CampaignID != camp.ID {
+			_ = e.CreateMessage(discord.MessageCreate{
+				Content: "That world entry does not belong to this server's active campaign.",
+				Flags:   discord.MessageFlagEphemeral,
+			})
+			return
+		}
+		embed, overflow := worldEntityEmbed(*entity)
+		g.postSharedEmbed(e, embed, overflow)
+
+	case "char":
+		camp, err := g.activeCampaign(ctx, guildID)
+		if err != nil {
+			_ = e.CreateMessage(discord.MessageCreate{
+				Content: err.Error(),
+				Flags:   discord.MessageFlagEphemeral,
+			})
+			return
+		}
+		pc, err := g.store.GetPCByID(ctx, targetID)
+		if err != nil || pc == nil {
+			_ = e.CreateMessage(discord.MessageCreate{
+				Content: "That character is no longer available.",
+				Flags:   discord.MessageFlagEphemeral,
+			})
+			return
+		}
+		if pc.CampaignID != camp.ID {
+			_ = e.CreateMessage(discord.MessageCreate{
+				Content: "That character does not belong to this server's active campaign.",
+				Flags:   discord.MessageFlagEphemeral,
+			})
+			return
+		}
+		embed, overflow := characterEmbed(*pc)
+		g.postSharedEmbed(e, embed, overflow)
+	}
+}
+
+func (g *Gateway) postSharedEmbed(e *events.ComponentInteractionCreate, embed discord.Embed, overflow string) {
+	if err := e.CreateMessage(discord.MessageCreate{Embeds: []discord.Embed{embed}}); err != nil {
+		return
+	}
+	if strings.TrimSpace(overflow) == "" {
+		return
+	}
+	for _, chunk := range boundChunks(discordfmt.ChunkMarkdown(overflow, discordfmt.ChunkLimit)) {
+		_, _ = e.Client().Rest.CreateFollowupMessage(
+			e.ApplicationID(), e.Token(),
+			discord.MessageCreate{Content: chunk},
+		)
+	}
 }
 
 // splitForShow returns the first budget characters of s (cut on a LINE boundary

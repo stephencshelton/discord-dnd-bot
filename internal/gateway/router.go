@@ -289,6 +289,14 @@ func (g *Gateway) registerDefaultRoutes() {
 		PrefixCustomID(dropComponentPrefix),
 		g.handleDropButton,
 	)
+	g.router.RegisterButton(
+		PrefixCustomID(rollComponentPrefix),
+		g.handleRollButton,
+	)
+	g.router.RegisterButton(
+		PrefixCustomID(shareComponentPrefix),
+		g.handleShareButton,
+	)
 	g.router.RegisterThreadMessage(g.handleEventThreadMessage)
 }
 

@@ -297,3 +297,55 @@ func TestSanitizeURLErrorAndUserMessage(t *testing.T) {
 		t.Errorf("expected HTTP status message, got: %s", got)
 	}
 }
+
+// TestBuildCampaignConfigEmbedStructuredFieldsAndLimits verifies
+// /campaign-config show renders an indigo embed with all 7 expected structured
+// fields and stays strictly inside Discord's 1024-char field and 6000-char
+// total caps even on large packs.
+func TestBuildCampaignConfigEmbedStructuredFieldsAndLimits(t *testing.T) {
+	pack := &campaignpack.Pack{
+		Version: campaignpack.SupportedVersion,
+		Modules: map[string]bool{"catalog": true, "events": false},
+		Channels: campaignpack.ChannelBindings{
+			BroadcastChannelID: "111",
+			DowntimeChannelID:  "222",
+			AuditLogChannelID:  "333",
+		},
+		ApprovalPolicies: map[string]campaignpack.ApprovalMode{"catalog_order": campaignpack.ApprovalModeDMReview},
+		Personas:         map[string]campaignpack.Persona{"herald": {Name: "Town Crier", Style: "booming"}},
+		Formulas:         map[string]string{"craft_dc": "10 + level"},
+		Prompts:          &campaignpack.PromptTuning{VoiceStyle: "Noir tone."},
+		Broadcast:        &campaignpack.BroadcastSpec{ScheduleIntervalHours: 24, Title: "Gazette"},
+	}
+
+	embed := buildCampaignConfigEmbed("Kyonin", pack)
+	if embed.Color != colorIndigo {
+		t.Errorf("campaign config embed color = 0x%x, want 0x%x", embed.Color, colorIndigo)
+	}
+	assertEmbedWithinDiscordLimits(t, embed)
+
+	gotFields := map[string]string{}
+	for _, f := range embed.Fields {
+		gotFields[f.Name] = f.Value
+	}
+	for _, wantName := range []string{"Modules", "Channel Bindings", "Approval Policies", "Personas", "Formulas", "Prompts", "Broadcast"} {
+		if _, ok := gotFields[wantName]; !ok {
+			t.Errorf("campaign config embed missing field %q", wantName)
+		}
+	}
+
+	// Stress test with oversized formulas and personas.
+	big := &campaignpack.Pack{
+		Version:  campaignpack.SupportedVersion,
+		Formulas: make(map[string]string, 40),
+		Personas: make(map[string]campaignpack.Persona, 40),
+	}
+	for i := 0; i < 40; i++ {
+		big.Formulas[strings.Repeat("f", 20)+string(rune('a'+i%26))+string(rune('0'+i/26))] = strings.Repeat("1d20 + ", 10) + "5"
+		big.Personas[strings.Repeat("p", 20)+string(rune('a'+i%26))+string(rune('0'+i/26))] = campaignpack.Persona{
+			Name:  "Persona " + strings.Repeat("X", 40),
+			Style: strings.Repeat("dramatic ", 15),
+		}
+	}
+	assertEmbedWithinDiscordLimits(t, buildCampaignConfigEmbed("Kyonin", big))
+}

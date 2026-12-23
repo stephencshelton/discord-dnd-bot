@@ -8,6 +8,25 @@ import (
 	"github.com/stephencshelton/discord-dnd-bot/internal/discordfmt"
 )
 
+// Domain color palette for Discord embeds so each command family has a
+// consistent, recognizable accent color across the bot instead of scattered
+// hex literals.
+const (
+	colorViolet  = 0x8b5cf6 // AI lore, recaps, help, quests
+	colorSky     = 0x0ea5e9 // AI ask, prep, campaign memory search
+	colorAmber   = 0xf59e0b // shop, crafting, factions, critical d20 rolls
+	colorTeal    = 0x14b8a6 // campaign clocks, character meters, trackers
+	colorIndigo  = 0x6366f1 // campaign config, async events, sealed drops
+	colorGreen   = 0x22c55e // dice rolls, player characters, success
+	colorCrimson = 0xef4444 // fumble d20 rolls, order errors/alerts
+
+	// maxEmbedTitleRunes and maxEmbedFooterRunes are Discord's embed title
+	// (256) and footer text (2048) limits, fixed by Discord's API rather than
+	// deployment knobs.
+	maxEmbedTitleRunes  = 256
+	maxEmbedFooterRunes = 2048
+)
+
 // Embed-rendering helpers that keep replies inside Discord's limits.
 //
 // Discord rejects an ENTIRE interaction with `50035 Invalid Form Body` if any
