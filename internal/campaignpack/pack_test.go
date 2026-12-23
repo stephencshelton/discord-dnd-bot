@@ -842,3 +842,72 @@ func TestInviteRollAndWeightValidation(t *testing.T) {
 		})
 	}
 }
+
+// TestPersonaAppearanceValidation verifies Persona.Appearance is optional
+// (backward-compatible), round-trips through Parse/Marshal, allows exact
+// MaxPersonaAppearanceLen runes, and rejects oversized descriptions.
+func TestPersonaAppearanceValidation(t *testing.T) {
+	// Empty appearance remains valid and is omitted on marshal.
+	withoutAppearance, err := Parse([]byte(`{
+		"personas": {
+			"host": {
+				"name": "Velvet",
+				"instructions": "Host the late-night broadcast."
+			}
+		}
+	}`))
+	if err != nil {
+		t.Fatalf("Parse without appearance failed: %v", err)
+	}
+	if withoutAppearance.Personas["host"].Appearance != "" {
+		t.Errorf("expected empty appearance, got %q", withoutAppearance.Personas["host"].Appearance)
+	}
+	rawOut, err := withoutAppearance.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal without appearance failed: %v", err)
+	}
+	if strings.Contains(string(rawOut), `"appearance"`) {
+		t.Errorf("empty appearance should be omitted from JSON, got: %s", string(rawOut))
+	}
+
+	// Valid appearance at exact rune limit (including multi-byte runes) passes and round-trips.
+	exactAppearance := strings.Repeat("é", MaxPersonaAppearanceLen)
+	exactPack := &Pack{
+		Version: SupportedVersion,
+		Personas: map[string]Persona{
+			"host": {
+				Name:         "Velvet",
+				Instructions: "Host the broadcast.",
+				Appearance:   exactAppearance,
+			},
+		},
+	}
+	marshaled, err := exactPack.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal exact MaxPersonaAppearanceLen failed: %v", err)
+	}
+	parsed, err := Parse(marshaled)
+	if err != nil {
+		t.Fatalf("Parse exact MaxPersonaAppearanceLen failed: %v", err)
+	}
+	if parsed.Personas["host"].Appearance != exactAppearance {
+		t.Errorf("round-tripped appearance mismatch (len=%d)", len(parsed.Personas["host"].Appearance))
+	}
+
+	// Over-limit appearance is rejected with a clear error.
+	tooLong := &Pack{
+		Version: SupportedVersion,
+		Personas: map[string]Persona{
+			"host": {
+				Name:         "Velvet",
+				Instructions: "Host the broadcast.",
+				Appearance:   strings.Repeat("x", MaxPersonaAppearanceLen+1),
+			},
+		},
+	}
+	if err := Validate(tooLong); err == nil {
+		t.Fatal("expected Validate to reject oversized persona appearance")
+	} else if !strings.Contains(err.Error(), "appearance") {
+		t.Errorf("error = %q, want mention of appearance", err.Error())
+	}
+}

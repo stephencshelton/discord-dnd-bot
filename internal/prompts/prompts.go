@@ -451,6 +451,33 @@ func ApplyTuning(baseSystem, voiceStyle, surfaceFocus string) string {
 	return b.String()
 }
 
+// Bounds for campaign visual references appended to /art prompts. Image models
+// weight early prompt tokens heavily and truncate overlong prompts, so visual
+// references are strictly bounded to keep the user's scene description dominant.
+const (
+	// MaxArtContextSubjects caps how many matched campaign subjects are injected
+	// into one /art prompt so an ensemble scene does not flood the image model
+	// with competing descriptions.
+	MaxArtContextSubjects = 6
+
+	// MaxArtSubjectDescRunes caps each matched subject's visual description so
+	// one verbose bio or appearance note cannot crowd out other subjects.
+	MaxArtSubjectDescRunes = 350
+
+	// MaxArtContextTotalRunes caps the combined length of the appended visual
+	// reference block so the user's scene prompt stays within model prompt limits.
+	MaxArtContextTotalRunes = 2000
+)
+
+// ArtSubjectReference carries one matched campaign subject's visual reference
+// (persona, player character, world entity, or event venue) for /art prompt
+// assembly.
+type ArtSubjectReference struct {
+	Name        string
+	Kind        string
+	Description string
+}
+
 // ArtPrompt refines a user's scene description into an image-generation prompt.
 func ArtPrompt(system, scene string) string {
 	return ArtPromptWithStyle(system, scene, "")
@@ -461,6 +488,15 @@ func ArtPrompt(system, scene string) string {
 // default system-based style hint (sanitized via fenceSafe); when empty, it
 // falls back to the built-in fantasy/cyberpunk style selection.
 func ArtPromptWithStyle(system, scene, artStyle string) string {
+	return ArtPromptWithContext(system, scene, artStyle, nil)
+}
+
+// ArtPromptWithContext refines a user's scene description into an
+// image-generation prompt and optionally appends a bounded visual-reference
+// block for matched campaign subjects (personas, player characters, world
+// entities, event venues). When subjects is empty (or contains no usable
+// entries), the output is byte-for-byte identical to ArtPromptWithStyle.
+func ArtPromptWithContext(system, userPrompt, artStyle string, subjects []ArtSubjectReference) string {
 	styleHint := strings.TrimSpace(artStyle)
 	if styleHint != "" {
 		styleHint = fenceSafe(styleHint)
@@ -470,7 +506,73 @@ func ArtPromptWithStyle(system, scene, artStyle string) string {
 			styleHint = "neon cyberpunk concept art, cinematic, high detail"
 		}
 	}
-	return fmt.Sprintf("%s. Style: %s. No text or watermarks.", scene, styleHint)
+	base := fmt.Sprintf("%s. Style: %s. No text or watermarks.", userPrompt, styleHint)
+	if len(subjects) == 0 {
+		return base
+	}
+
+	const header = "Visual reference for named subjects:"
+	var section strings.Builder
+	section.WriteString(header)
+	sectionRunes := utf8.RuneCountInString(header)
+	included := 0
+
+	for _, subj := range subjects {
+		if included >= MaxArtContextSubjects {
+			break
+		}
+		name := cleanArtInlineText(subj.Name)
+		desc := cleanArtInlineText(subj.Description)
+		if name == "" || desc == "" {
+			continue
+		}
+		desc = trimRunesEllipsis(desc, MaxArtSubjectDescRunes)
+		kind := cleanArtInlineText(subj.Kind)
+
+		var line string
+		if kind != "" {
+			line = fmt.Sprintf("\n- %s (%s): %s", name, kind, desc)
+		} else {
+			line = fmt.Sprintf("\n- %s: %s", name, desc)
+		}
+		lineRunes := utf8.RuneCountInString(line)
+		if sectionRunes+lineRunes > MaxArtContextTotalRunes {
+			break
+		}
+		section.WriteString(line)
+		sectionRunes += lineRunes
+		included++
+	}
+	if included == 0 {
+		return base
+	}
+	return base + "\n\n" + section.String()
+}
+
+// cleanArtInlineText collapses whitespace/newlines and neutralizes fence runs
+// so each visual reference renders on a single predictable bullet line.
+func cleanArtInlineText(s string) string {
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return ""
+	}
+	return fenceSafe(strings.Join(fields, " "))
+}
+
+// trimRunesEllipsis trims s to at most maxRunes runes, appending "…" when
+// truncated so the returned string never exceeds maxRunes runes.
+func trimRunesEllipsis(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	if maxRunes == 1 {
+		return "…"
+	}
+	return strings.TrimRight(string(r[:maxRunes-1]), " \t") + "…"
 }
 
 func nonEmpty(s, fallback string) string {

@@ -132,6 +132,11 @@ const (
 	// MaxPersonaStyleLen bounds the optional short style label on a persona.
 	MaxPersonaStyleLen = 200
 
+	// MaxPersonaAppearanceLen bounds a persona's optional visual appearance
+	// description injected into /art prompts so a single persona cannot crowd
+	// out the user's scene description or other matched subjects.
+	MaxPersonaAppearanceLen = 1000
+
 	// MaxEmbedColor is the maximum valid 24-bit RGB integer for Discord embeds.
 	MaxEmbedColor = 0xFFFFFF
 
@@ -192,6 +197,7 @@ type Persona struct {
 	Name         string `json:"name"`
 	Instructions string `json:"instructions"`
 	Style        string `json:"style,omitempty"`
+	Appearance   string `json:"appearance,omitempty"`
 	Color        int    `json:"color,omitempty"`
 }
 
@@ -795,6 +801,9 @@ func validatePersona(key string, p Persona) error {
 	}
 	if n := utf8.RuneCountInString(p.Style); n > MaxPersonaStyleLen {
 		return fmt.Errorf("persona %q: style exceeds max length (%d > %d)", key, n, MaxPersonaStyleLen)
+	}
+	if n := utf8.RuneCountInString(p.Appearance); n > MaxPersonaAppearanceLen {
+		return fmt.Errorf("persona %q: appearance exceeds max length (%d > %d)", key, n, MaxPersonaAppearanceLen)
 	}
 	if p.Color < 0 || p.Color > MaxEmbedColor {
 		return fmt.Errorf("persona %q: color %d out of range [0, %d]", key, p.Color, MaxEmbedColor)
