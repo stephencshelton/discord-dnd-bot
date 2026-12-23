@@ -13,7 +13,10 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/disgoorg/disgo/discord"
+
 	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
+	"github.com/stephencshelton/discord-dnd-bot/internal/discordfmt"
 	"github.com/stephencshelton/discord-dnd-bot/internal/logging"
 )
 
@@ -77,7 +80,7 @@ func (g *Gateway) campaignConfigShow(ctx context.Context, ic *ictx, guildID stri
 		logging.FromContext(ctx, g.log).Error("campaign-config show: parse stored config", "campaign", c.ID, "err", err)
 		return ic.reply("The stored campaign config could not be parsed. Re-import a valid JSON pack with `/campaign-config import`.", true)
 	}
-	return ic.replyLong(formatCampaignConfigSummary(c.Name, pack), true)
+	return ic.replyEmbedEphemeral(buildCampaignConfigEmbed(c.Name, pack))
 }
 
 func (g *Gateway) campaignConfigImport(ctx context.Context, ic *ictx, guildID string) error {
@@ -333,6 +336,141 @@ func fetchAttachment(ctx context.Context, client *http.Client, rawURL string, ma
 		return nil, errAttachmentEmpty
 	}
 	return data, nil
+}
+
+// buildCampaignConfigEmbed renders a campaign's configuration pack as a
+// structured indigo embed with bounded fields (Modules, Channel Bindings,
+// Approval Policies, Personas, Formulas, Prompts, Broadcast).
+func buildCampaignConfigEmbed(campaignName string, pack *campaignpack.Pack) discord.Embed {
+	if pack == nil {
+		pack = campaignpack.Default()
+	}
+
+	title := discordfmt.Truncate("⚙️ Campaign Config — "+campaignName, maxEmbedTitleRunes)
+	footerText := fmt.Sprintf("Schema v%d", pack.Version)
+
+	var modLines []string
+	if len(pack.Modules) == 0 {
+		modLines = append(modLines, "*(all optional modules off)*")
+	} else {
+		for _, k := range sortedMapKeys(pack.Modules) {
+			state := "off"
+			if pack.Modules[k] {
+				state = "on"
+			}
+			modLines = append(modLines, fmt.Sprintf("• `%s`: **%s**", k, state))
+		}
+	}
+
+	var chLines []string
+	if pack.Channels.BroadcastChannelID != "" {
+		chLines = append(chLines, fmt.Sprintf("• Broadcast: <#%s>", pack.Channels.BroadcastChannelID))
+	}
+	if pack.Channels.DowntimeChannelID != "" {
+		chLines = append(chLines, fmt.Sprintf("• Downtime: <#%s>", pack.Channels.DowntimeChannelID))
+	}
+	if pack.Channels.AuditLogChannelID != "" {
+		chLines = append(chLines, fmt.Sprintf("• Audit log: <#%s>", pack.Channels.AuditLogChannelID))
+	}
+	if len(chLines) == 0 {
+		chLines = append(chLines, "*(none bound)*")
+	}
+
+	var approvalLines []string
+	if len(pack.ApprovalPolicies) == 0 {
+		approvalLines = append(approvalLines, "*(default: `dm_review`)*")
+	} else {
+		for _, k := range sortedMapKeys(pack.ApprovalPolicies) {
+			approvalLines = append(approvalLines, fmt.Sprintf("• `%s`: `%s`", k, pack.ApprovalPolicies[k]))
+		}
+	}
+
+	var personaLines []string
+	if len(pack.Personas) == 0 {
+		personaLines = append(personaLines, "*(none configured)*")
+	} else {
+		for _, k := range sortedMapKeys(pack.Personas) {
+			p := pack.Personas[k]
+			line := fmt.Sprintf("• `%s` — **%s**", k, p.Name)
+			if p.Style != "" {
+				line += " *(" + p.Style + ")*"
+			}
+			personaLines = append(personaLines, listLine(line))
+		}
+	}
+
+	var formulaLines []string
+	if len(pack.Formulas) == 0 {
+		formulaLines = append(formulaLines, "*(none configured)*")
+	} else {
+		for _, k := range sortedMapKeys(pack.Formulas) {
+			formulaLines = append(formulaLines, fmt.Sprintf("• `%s` = `%s`", k, pack.Formulas[k]))
+		}
+	}
+
+	var promptLines []string
+	if pack.Prompts != nil && !pack.Prompts.IsEmpty() {
+		promptFields := []struct {
+			name string
+			val  string
+		}{
+			{"voice_style", pack.Prompts.VoiceStyle},
+			{"art_style", pack.Prompts.ArtStyle},
+			{"notes_focus", pack.Prompts.NotesFocus},
+			{"prep_focus", pack.Prompts.PrepFocus},
+			{"recap_tone", pack.Prompts.RecapTone},
+			{"extract_focus", pack.Prompts.ExtractFocus},
+			{"critic_focus", pack.Prompts.CriticFocus},
+		}
+		for _, f := range promptFields {
+			trimmed := strings.TrimSpace(f.val)
+			if trimmed == "" {
+				continue
+			}
+			n := utf8.RuneCountInString(trimmed)
+			promptLines = append(promptLines, fmt.Sprintf("• `%s` (%d runes): %s", f.name, n, formatPromptTuningPreview(trimmed)))
+		}
+	}
+	if len(promptLines) == 0 {
+		promptLines = append(promptLines, "*(default prompts)*")
+	}
+
+	var broadcastLines []string
+	if pack.Broadcast == nil {
+		broadcastLines = append(broadcastLines, "*(not configured)*")
+	} else {
+		cadence := "manual only"
+		if pack.Broadcast.ScheduleIntervalHours > 0 {
+			cadence = fmt.Sprintf("every %dh", pack.Broadcast.ScheduleIntervalHours)
+		}
+		broadcastLines = append(broadcastLines, fmt.Sprintf("• Schedule: **%s**", cadence))
+		if pack.Broadcast.Title != "" {
+			broadcastLines = append(broadcastLines, fmt.Sprintf("• Title: **%s**", pack.Broadcast.Title))
+		}
+		if pack.Broadcast.PersonaKey != "" {
+			broadcastLines = append(broadcastLines, fmt.Sprintf("• Persona: `%s`", pack.Broadcast.PersonaKey))
+		}
+		if pack.Broadcast.IncludeFronts {
+			broadcastLines = append(broadcastLines, "• Includes fronts: **yes**")
+		}
+	}
+
+	fields := []discord.EmbedField{
+		{Name: "Modules", Value: strings.Join(modLines, "\n"), Inline: boolPtr(true)},
+		{Name: "Channel Bindings", Value: strings.Join(chLines, "\n"), Inline: boolPtr(true)},
+		{Name: "Approval Policies", Value: strings.Join(approvalLines, "\n"), Inline: boolPtr(true)},
+		{Name: "Personas", Value: strings.Join(personaLines, "\n"), Inline: boolPtr(false)},
+		{Name: "Formulas", Value: strings.Join(formulaLines, "\n"), Inline: boolPtr(false)},
+		{Name: "Prompts", Value: strings.Join(promptLines, "\n"), Inline: boolPtr(false)},
+		{Name: "Broadcast", Value: strings.Join(broadcastLines, "\n"), Inline: boolPtr(false)},
+	}
+
+	return discord.Embed{
+		Title:  title,
+		Color:  colorIndigo,
+		Fields: fitEmbedFields(len([]rune(title))+len([]rune(footerText)), fields),
+		Footer: &discord.EmbedFooter{Text: footerText},
+	}
 }
 
 // formatCampaignConfigSummary renders a deterministic, human-readable Markdown

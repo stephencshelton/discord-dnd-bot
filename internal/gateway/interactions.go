@@ -293,17 +293,19 @@ func (ic *ictx) replyEmbedComponents(embed discord.Embed, components []discord.L
 	})
 }
 
-// replyEmbedLong sends an embed plus any content that didn't fit inside it,
-// continued as follow-up messages.
+// replyEmbedLongComponents sends an embed with optional interactive components
+// (e.g. "Share to Channel") plus any overflow content continued as follow-up
+// messages with the same visibility.
 //
 // Used by the detail views (/world show, /character show): a record's description
 // grows every time a /review-session proposal is approved (approval APPENDS), so
 // it can outgrow an embed. Discarding the tail would defeat the purpose of a
 // "show the whole entry" command, so the remainder is posted rather than cut.
-func (ic *ictx) replyEmbedLong(embed discord.Embed, overflow string, ephemeral bool) error {
+func (ic *ictx) replyEmbedLongComponents(embed discord.Embed, overflow string, components []discord.LayoutComponent, ephemeral bool) error {
 	if err := ic.e.CreateMessage(discord.MessageCreate{
-		Embeds: []discord.Embed{embed},
-		Flags:  ephemeralFlags(ephemeral),
+		Embeds:     []discord.Embed{embed},
+		Components: components,
+		Flags:      ephemeralFlags(ephemeral),
 	}); err != nil {
 		return err
 	}
@@ -356,24 +358,9 @@ func (ic *ictx) followupWithComponents(content string, components []discord.Layo
 	return err
 }
 
-// followupLong edits the deferred response with text that may exceed Discord's
-// 2000-char message limit, continuing into additional follow-up messages instead
-// of throwing the remainder away.
-//
-// Previously these replies were hard-cut at 2000 runes mid-word, which reads as a
-// failed generation rather than a trimmed one — the same symptom as a model
-// running out of tokens. Splitting on Markdown line boundaries also keeps each
-// piece rendering correctly and lets Discord soft-wrap it.
-//
-// A pathological reply is still bounded: at most maxFollowupMessages parts are
-// sent and the last one is marked as trimmed.
-func (ic *ictx) followupLong(content string) error {
-	return ic.followupLongWithVisibility(content, false)
-}
-
-// followupLongEphemeral is the ephemeral counterpart to followupLong for
-// handlers that deferred with ephemeral=true, ensuring overflow chunks stay
-// ephemeral instead of posting publicly in the channel.
+// followupLongEphemeral edits the deferred response with text that may exceed
+// Discord's 2000-char message limit, continuing into ephemeral follow-up
+// messages instead of throwing the remainder away or leaking publicly.
 func (ic *ictx) followupLongEphemeral(content string) error {
 	return ic.followupLongWithVisibility(content, true)
 }
@@ -397,30 +384,57 @@ func (ic *ictx) followupLongWithVisibility(content string, ephemeral bool) error
 // a runaway generation can't flood a channel.
 const maxFollowupMessages = 4
 
-// followupEmbed edits the deferred response with an embed.
-func (ic *ictx) followupEmbed(embed discord.Embed) error {
+// followupEmbedComponents edits the deferred response with an embed and
+// optional interactive components.
+func (ic *ictx) followupEmbedComponents(embed discord.Embed, components []discord.LayoutComponent) error {
 	embeds := []discord.Embed{embed}
+	upd := discord.MessageUpdate{Embeds: &embeds}
+	if components != nil {
+		upd.Components = &components
+	}
 	_, err := ic.e.Client().Rest.UpdateInteractionResponse(
 		ic.e.ApplicationID(), ic.e.Token(),
-		discord.MessageUpdate{Embeds: &embeds},
+		upd,
 	)
 	return err
 }
 
 // followupEmbedLong edits the deferred response with an embed and posts any
-// overflow as follow-up messages: the deferred-response counterpart of
-// replyEmbedLong. AI replies rendered as embeds (/prep, /recap) used to be cut
-// at the 4096-character description limit, which threw away the end of the
-// reply AND the "cut off" marker appended there, so an incomplete prep sheet
-// looked complete. These paths ack non-ephemerally, so the overflow is public.
+// overflow as public follow-up messages: the deferred-response counterpart of
+// replyEmbedLong. AI replies rendered as embeds (/prep, /recap, /ask, /lore)
+// used to be cut at the 4096-character description limit, which threw away the
+// end of the reply AND the "cut off" marker appended there.
 func (ic *ictx) followupEmbedLong(embed discord.Embed, overflow string) error {
-	if err := ic.followupEmbed(embed); err != nil {
+	return ic.followupEmbedLongWithOptions(embed, overflow, nil, false)
+}
+
+// followupEmbedLongWithOptions edits the deferred response with an embed and
+// optional components, and posts any overflow follow-ups with the requested
+// ephemeral visibility so private deferred replies (e.g. `/prep private:true`)
+// never leak overflow chunks publicly.
+func (ic *ictx) followupEmbedLongWithOptions(embed discord.Embed, overflow string, components []discord.LayoutComponent, ephemeral bool) error {
+	if err := ic.followupEmbedComponents(embed, components); err != nil {
 		return err
 	}
 	if strings.TrimSpace(overflow) == "" {
 		return nil
 	}
-	return ic.sendFollowups(boundChunks(discordfmt.ChunkMarkdown(overflow, discordfmt.ChunkLimit)), false)
+	return ic.sendFollowups(boundChunks(discordfmt.ChunkMarkdown(overflow, discordfmt.ChunkLimit)), ephemeral)
+}
+
+// componentDisplayName returns the best display name for the user who clicked
+// a button or select menu: guild nick > global name > username, falling back to
+// "someone".
+func componentDisplayName(e *events.ComponentInteractionCreate) string {
+	if m := e.Member(); m != nil {
+		if name := m.EffectiveName(); name != "" {
+			return name
+		}
+	}
+	if name := e.User().EffectiveName(); name != "" {
+		return name
+	}
+	return "someone"
 }
 
 // replyError reports a generic error to the user; details are logged by the

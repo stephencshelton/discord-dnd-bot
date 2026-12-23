@@ -331,3 +331,34 @@ func TestShowEmbedFootersNeverEmitTimestampMarkup(t *testing.T) {
 		t.Errorf("characterEmbed Timestamp = %v, want %v", charEmbed.Timestamp, updated)
 	}
 }
+
+// TestParseShareCustomID guards strict parsing of share:world:<uuid>,
+// share:char:<uuid>, and share:prep button custom IDs so malformed or
+// unrelated component IDs are safely ignored.
+func TestParseShareCustomID(t *testing.T) {
+	id := uuid.New()
+	kind, gotID, ok := parseShareCustomID(shareWorldCustomID(id))
+	if !ok || kind != "world" || gotID != id {
+		t.Fatalf("parse world = (%q, %v, %v), want (world, %v, true)", kind, gotID, ok, id)
+	}
+	kind, gotID, ok = parseShareCustomID(shareCharCustomID(id))
+	if !ok || kind != "char" || gotID != id {
+		t.Fatalf("parse char = (%q, %v, %v), want (char, %v, true)", kind, gotID, ok, id)
+	}
+	kind, gotID, ok = parseShareCustomID(sharePrepCustomID)
+	if !ok || kind != "prep" || gotID != uuid.Nil {
+		t.Fatalf("parse prep = (%q, %v, %v), want (prep, nil, true)", kind, gotID, ok)
+	}
+	for _, bad := range []string{
+		"",
+		"share:unknown:" + id.String(),
+		"share:world:not-a-uuid",
+		"share:char:",
+		"share:prep:" + id.String(),
+		"roll:reroll:1d20",
+	} {
+		if _, _, ok := parseShareCustomID(bad); ok {
+			t.Errorf("parseShareCustomID(%q) = true, want false", bad)
+		}
+	}
+}

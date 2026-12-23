@@ -26,7 +26,7 @@ const (
 
 	// defaultDropEmbedColor is the indigo accent used when a drop has no
 	// campaign-pack persona color configured.
-	defaultDropEmbedColor = 0x6366f1
+	defaultDropEmbedColor = colorIndigo
 
 	// dropListLimit caps how many pending drops /drops list fetches at once.
 	dropListLimit = 10

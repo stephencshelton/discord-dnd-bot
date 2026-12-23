@@ -72,7 +72,8 @@ func (g *Gateway) handleLore(ctx context.Context, ic *ictx) error {
 	if err != nil {
 		return err
 	}
-	return ic.followupLong(markTruncated(answer, truncated))
+	e, overflow := buildLoreEmbed(camp.Name, prompt, answer, truncated)
+	return ic.followupEmbedLong(e, overflow)
 }
 
 // handleRecap generates a "previously on" from recent session notes.
@@ -118,7 +119,7 @@ func (g *Gateway) handleRecap(ctx context.Context, ic *ictx) error {
 	e := discord.Embed{
 		Title:       "Previously, on " + camp.Name + "...",
 		Description: desc,
-		Color:       0x8b5cf6,
+		Color:       colorViolet,
 	}
 	return ic.followupEmbedLong(e, overflow)
 }
@@ -188,7 +189,8 @@ func (g *Gateway) handleAsk(ctx context.Context, ic *ictx) error {
 	if err != nil {
 		return err
 	}
-	return ic.followupLong(markTruncated(answer, truncated))
+	e, overflow := buildAskEmbed(camp.Name, question, answer, truncated, len(passages))
+	return ic.followupEmbedLong(e, overflow)
 }
 
 // handlePrep assembles a concrete, actionable pre-session briefing for the
@@ -208,8 +210,10 @@ func (g *Gateway) handlePrep(ctx context.Context, ic *ictx) error {
 		return ic.reply(err.Error(), true)
 	}
 
+	private := ic.optBool("private")
+
 	// ackLong, not ack: the model call can outlast interactionTimeout.
-	ctx, cancel, err := ic.ackLong(ctx, false, g.deferredTimeout())
+	ctx, cancel, err := ic.ackLong(ctx, private, g.deferredTimeout())
 	if err != nil {
 		return err
 	}
@@ -289,11 +293,58 @@ func (g *Gateway) handlePrep(ctx context.Context, ic *ictx) error {
 
 	desc, overflow := embedReply(briefing, truncated)
 	e := discord.Embed{
-		Title:       "🗺️ Session prep — " + camp.Name,
+		Title:       discordfmt.Truncate("🗺️ Session prep — "+camp.Name, maxEmbedTitleRunes),
 		Description: desc,
-		Color:       0x0ea5e9,
+		Color:       colorSky,
+		Footer:      &discord.EmbedFooter{Text: camp.Name},
 	}
-	return ic.followupEmbedLong(e, overflow)
+	var comps []discord.LayoutComponent
+	if private && ic.guildID() != "" && strings.TrimSpace(overflow) == "" {
+		comps = shareButtonRow(sharePrepCustomID)
+	}
+	return ic.followupEmbedLongWithOptions(e, overflow, comps, private)
+}
+
+// buildAskEmbed renders a /ask RAG answer as a sky-accented embed with the
+// retrieved source count in the footer, splitting any overflow past Discord's
+// 4096-char description cap into follow-up messages.
+func buildAskEmbed(campName, question, answer string, truncated bool, sourceCount int) (discord.Embed, string) {
+	desc, overflow := embedReply(answer, truncated)
+	title := "🔎 Campaign Q&A"
+	if q := strings.TrimSpace(question); q != "" {
+		title = discordfmt.Truncate("🔎 "+q, maxEmbedTitleRunes)
+	}
+	footerText := fmt.Sprintf("grounded in %d source%s", sourceCount, plural(sourceCount, "", "s"))
+	if strings.TrimSpace(campName) != "" {
+		footerText = campName + " · " + footerText
+	}
+	return discord.Embed{
+		Title:       title,
+		Description: desc,
+		Color:       colorSky,
+		Footer:      &discord.EmbedFooter{Text: footerText},
+	}, overflow
+}
+
+// buildLoreEmbed renders a /lore worldbuilding answer as a violet-accented
+// embed with the campaign name in the footer, splitting any overflow past
+// Discord's 4096-char description cap into follow-up messages.
+func buildLoreEmbed(campName, prompt, answer string, truncated bool) (discord.Embed, string) {
+	desc, overflow := embedReply(answer, truncated)
+	title := "📖 Lore"
+	if p := strings.TrimSpace(prompt); p != "" {
+		title = discordfmt.Truncate("📖 "+p, maxEmbedTitleRunes)
+	}
+	var footer *discord.EmbedFooter
+	if strings.TrimSpace(campName) != "" {
+		footer = &discord.EmbedFooter{Text: campName}
+	}
+	return discord.Embed{
+		Title:       title,
+		Description: desc,
+		Color:       colorViolet,
+		Footer:      footer,
+	}, overflow
 }
 
 // campaignPromptTuning parses optional PromptTuning from camp.Config. A nil

@@ -56,7 +56,7 @@ func searchResultsEmbed(results []db.SessionSearchResult) discord.Embed {
 	const title = "Campaign memory"
 	return discord.Embed{
 		Title:  title,
-		Color:  0x0ea5e9,
+		Color:  colorSky,
 		Fields: fitEmbedFields(len(title), fields),
 	}
 }

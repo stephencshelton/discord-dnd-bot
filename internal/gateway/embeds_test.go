@@ -185,3 +185,39 @@ func TestBoundChunksStaysWithinLimitAndIsGeneric(t *testing.T) {
 		t.Errorf("trim notice must be generic and not hardcode `kind`: %q", last)
 	}
 }
+
+// assertEmbedWithinDiscordLimits verifies an embed obeys every Discord API
+// length/count cap (256 title/field name, 4096 description, 1024 field value,
+// 25 fields, 6000 aggregate runes) so no builder can trigger HTTP 400 50035.
+func assertEmbedWithinDiscordLimits(t *testing.T, e discord.Embed) {
+	t.Helper()
+	titleLen := len([]rune(e.Title))
+	if titleLen > maxEmbedTitleRunes {
+		t.Errorf("embed title = %d runes, want <= %d", titleLen, maxEmbedTitleRunes)
+	}
+	descLen := len([]rune(e.Description))
+	if descLen > discordfmt.EmbedDescriptionLimit {
+		t.Errorf("embed description = %d runes, want <= %d", descLen, discordfmt.EmbedDescriptionLimit)
+	}
+	if len(e.Fields) > discordfmt.MaxEmbedFields {
+		t.Errorf("embed fields = %d, want <= %d", len(e.Fields), discordfmt.MaxEmbedFields)
+	}
+	total := titleLen + descLen
+	if e.Footer != nil {
+		total += len([]rune(e.Footer.Text))
+	}
+	for i, f := range e.Fields {
+		nl := len([]rune(f.Name))
+		vl := len([]rune(f.Value))
+		if nl == 0 || nl > discordfmt.EmbedFieldNameLimit {
+			t.Errorf("field[%d].Name = %d runes, want 1..%d", i, nl, discordfmt.EmbedFieldNameLimit)
+		}
+		if vl == 0 || vl > discordfmt.EmbedFieldValueLimit {
+			t.Errorf("field[%d].Value = %d runes, want 1..%d", i, vl, discordfmt.EmbedFieldValueLimit)
+		}
+		total += nl + vl
+	}
+	if total > discordfmt.EmbedTotalLimit {
+		t.Errorf("embed total = %d runes, want <= %d", total, discordfmt.EmbedTotalLimit)
+	}
+}

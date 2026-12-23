@@ -314,6 +314,7 @@ func allCommandSpecs() []commandSpec {
 			Options: []discord.ApplicationCommandOption{
 				discord.ApplicationCommandOptionString{Name: "dice", Description: "Dice notation (default 1d20)"},
 				discord.ApplicationCommandOptionString{Name: "reason", Description: "What's this roll for? (optional)"},
+				discord.ApplicationCommandOptionBool{Name: "secret", Description: "Hide the roll result from other players (ephemeral)"},
 			},
 		}},
 
@@ -333,6 +334,9 @@ func allCommandSpecs() []commandSpec {
 		{dm: true, def: discord.SlashCommandCreate{
 			Name:        "prep",
 			Description: "Get a 'where we left off & what's next' briefing to start the next session",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionBool{Name: "private", Description: "Only show the prep briefing to you (ephemeral)"},
+			},
 		}},
 
 		{dm: true, def: discord.SlashCommandCreate{

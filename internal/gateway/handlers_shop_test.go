@@ -4,9 +4,12 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
+	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
 	"github.com/stephencshelton/discord-dnd-bot/internal/catalog"
+	"github.com/stephencshelton/discord-dnd-bot/internal/db"
 	"github.com/stephencshelton/discord-dnd-bot/internal/discordfmt"
 	"github.com/stephencshelton/discord-dnd-bot/internal/trackers"
 	"github.com/stephencshelton/discord-dnd-bot/internal/vtt"
@@ -90,5 +93,61 @@ func TestFormatCatalogOrderErrorMapsSentinels(t *testing.T) {
 		if !strings.Contains(got, tc.want) {
 			t.Errorf("formatCatalogOrderError(%v) = %q, want substring %q", tc.err, got, tc.want)
 		}
+	}
+}
+
+// TestBuildShopOrderAndHistoryEmbeds verifies /shop buy, /shop craft, and
+// /shop history render amber embeds with <t:UNIX:R> timestamps, status badges,
+// remaining balance, and stay within Discord embed limits.
+func TestBuildShopOrderAndHistoryEmbeds(t *testing.T) {
+	ts := time.Date(2026, 4, 2, 19, 30, 0, 0, time.UTC)
+	order := &db.CatalogOrder{
+		OrderKind:    catalog.OrderKindPurchase,
+		ItemKey:      "healing_potion",
+		ItemName:     "Healing Potion",
+		Quantity:     1,
+		CurrencyKey:  "gp",
+		CurrencyCost: 50,
+		Status:       "completed",
+		CreatedAt:    ts,
+	}
+
+	buyEmbed := buildShopOrderEmbed(catalog.OrderKindPurchase, "Kyonin", "Healing Potion", order, true, campaignpack.ApprovalModeAuto, "**Throck's Available Balance:** 150 gp", "", ts)
+	if buyEmbed.Color != colorAmber {
+		t.Errorf("buy embed color = 0x%x, want 0x%x", buyEmbed.Color, colorAmber)
+	}
+	assertEmbedWithinDiscordLimits(t, buyEmbed)
+	var buyJoined strings.Builder
+	for _, f := range buyEmbed.Fields {
+		buyJoined.WriteString(f.Name + ":" + f.Value + "\n")
+	}
+	wantTS := fmt.Sprintf("<t:%d:R>", ts.Unix())
+	for _, want := range []string{"✅", wantTS, "150 gp"} {
+		if !strings.Contains(buyJoined.String(), want) {
+			t.Errorf("buy embed missing %q:\n%s", want, buyJoined.String())
+		}
+	}
+
+	// History embed with many orders stays inside Discord's 25-field/6000-char limits.
+	orders := make([]db.CatalogOrder, 0, 30)
+	for i := 0; i < 30; i++ {
+		orders = append(orders, db.CatalogOrder{
+			OrderKind:    catalog.OrderKindCraft,
+			ItemKey:      fmt.Sprintf("item_%02d", i),
+			ItemName:     fmt.Sprintf("Crafted Blade %02d", i),
+			Quantity:     1,
+			CurrencyKey:  "gp",
+			CurrencyCost: 25,
+			Status:       "pending_approval",
+			CreatedAt:    ts,
+		})
+	}
+	histEmbed := buildShopHistoryEmbed("Kyonin", orders)
+	if histEmbed.Color != colorAmber {
+		t.Errorf("history embed color = 0x%x, want 0x%x", histEmbed.Color, colorAmber)
+	}
+	assertEmbedWithinDiscordLimits(t, histEmbed)
+	if len(histEmbed.Fields) == 0 || !strings.Contains(histEmbed.Fields[0].Value, wantTS) || !strings.Contains(histEmbed.Fields[0].Value, "⏳") {
+		t.Errorf("history embed first field missing timestamp or status badge: %+v", histEmbed.Fields[0])
 	}
 }

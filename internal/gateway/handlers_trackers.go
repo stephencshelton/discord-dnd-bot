@@ -4,11 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"sort"
 	"strings"
+	"time"
 
+	"github.com/disgoorg/disgo/discord"
 	"github.com/google/uuid"
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
+	"github.com/stephencshelton/discord-dnd-bot/internal/discordfmt"
 	"github.com/stephencshelton/discord-dnd-bot/internal/logging"
 	"github.com/stephencshelton/discord-dnd-bot/internal/trackers"
 )
@@ -56,7 +61,8 @@ func (g *Gateway) clockStatus(ctx context.Context, ic *ictx, guildID string) err
 	// Reply ephemerally whenever DM-only clocks are included so a DM running
 	// /clock status in a shared channel cannot accidentally leak hidden clocks.
 	ephemeral := includeDMOnly && hasDMOnlyClocks(clocks)
-	return ic.replyLong(trackers.FormatClockStatus(clocks, includeDMOnly), ephemeral)
+	embed := buildClockStatusEmbed(c.Name, clocks, includeDMOnly, time.Now().UTC())
+	return ic.replyEmbedComponents(embed, nil, ephemeral)
 }
 
 func (g *Gateway) clockSet(ctx context.Context, ic *ictx, guildID string) error {
@@ -236,7 +242,7 @@ func (g *Gateway) meterShow(ctx context.Context, ic *ictx, guildID string) error
 	if err != nil {
 		return err
 	}
-	return ic.replyLong(trackers.FormatMeterSummary(items, charNames), false)
+	return ic.replyEmbed(buildMeterShowEmbed(c.Name, items, charNames, time.Now().UTC()))
 }
 
 func (g *Gateway) meterAdjust(ctx context.Context, ic *ictx, guildID string) error {
@@ -323,4 +329,226 @@ func hasDMOnlyClocks(clocks []trackers.Clock) bool {
 		}
 	}
 	return false
+}
+
+// buildClockStatusEmbed renders campaign clocks as a teal embed with one
+// inline field per clock and a Unicode progress bar, filtering out dm_only
+// clocks unless includeDMOnly is true and bounding fields via fitEmbedFields.
+func buildClockStatusEmbed(campaignName string, clocks []trackers.Clock, includeDMOnly bool, now time.Time) discord.Embed {
+	var visible []trackers.Clock
+	for _, c := range clocks {
+		if c.Visibility == trackers.VisibilityDMOnly && !includeDMOnly {
+			continue
+		}
+		visible = append(visible, c)
+	}
+	sort.Slice(visible, func(i, j int) bool {
+		return visible[i].Key < visible[j].Key
+	})
+
+	const title = "⏱️ Campaign Clocks"
+	var footer *discord.EmbedFooter
+	var footerLen int
+	if name := strings.TrimSpace(campaignName); name != "" {
+		footer = &discord.EmbedFooter{Text: name}
+		footerLen = len([]rune(name))
+	}
+	var ts *time.Time
+	if !now.IsZero() {
+		u := now.UTC()
+		ts = &u
+	}
+
+	if len(visible) == 0 {
+		return discord.Embed{
+			Title:       title,
+			Description: "No clocks are currently tracked for this campaign.",
+			Color:       colorTeal,
+			Footer:      footer,
+			Timestamp:   ts,
+		}
+	}
+
+	fields := make([]discord.EmbedField, 0, len(visible))
+	for _, c := range visible {
+		unit := strings.TrimSpace(c.Unit)
+		if unit == "" {
+			unit = trackers.DefaultClockUnit
+		}
+		fieldName := strings.TrimSpace(c.Label)
+		if fieldName == "" {
+			fieldName = strings.TrimSpace(c.Key)
+		}
+		if fieldName == "" {
+			fieldName = "—"
+		}
+		if c.Visibility == trackers.VisibilityDMOnly {
+			fieldName += " 🔒"
+		}
+		var meta []string
+		meta = append(meta, "`"+c.Key+"`")
+		if c.Direction == trackers.DirectionCountUp {
+			meta = append(meta, "count up")
+		} else {
+			meta = append(meta, "count down")
+		}
+		if !c.HardCapped {
+			meta = append(meta, "uncapped")
+		}
+		if c.Visibility == trackers.VisibilityDMOnly {
+			meta = append(meta, "DM only")
+		}
+
+		var val string
+		if c.MaxValue > 0 {
+			bar := renderClockBar(c.CurrentValue, c.MaxValue)
+			val = fmt.Sprintf("`%s` **%d/%d** %s\n%s", bar, c.CurrentValue, c.MaxValue, unit, strings.Join(meta, " · "))
+		} else {
+			val = fmt.Sprintf("**%d** %s\n%s", c.CurrentValue, unit, strings.Join(meta, " · "))
+		}
+		fields = append(fields, discord.EmbedField{
+			Name:   discordfmt.Truncate(fieldName, discordfmt.EmbedFieldNameLimit),
+			Value:  val,
+			Inline: boolPtr(true),
+		})
+	}
+
+	return discord.Embed{
+		Title:     title,
+		Color:     colorTeal,
+		Fields:    fitEmbedFields(len([]rune(title))+footerLen, fields),
+		Footer:    footer,
+		Timestamp: ts,
+	}
+}
+
+// buildMeterShowEmbed renders character meters as a teal embed grouped into
+// one inline field per character, bounded via fitEmbedFields.
+func buildMeterShowEmbed(campaignName string, items []trackers.CharacterTracker, charNames map[uuid.UUID]string, now time.Time) discord.Embed {
+	const title = "📊 Character Meters"
+	var footer *discord.EmbedFooter
+	var footerLen int
+	if name := strings.TrimSpace(campaignName); name != "" {
+		footer = &discord.EmbedFooter{Text: name}
+		footerLen = len([]rune(name))
+	}
+	var ts *time.Time
+	if !now.IsZero() {
+		u := now.UTC()
+		ts = &u
+	}
+
+	if len(items) == 0 {
+		return discord.Embed{
+			Title:       title,
+			Description: "No character meters are currently tracked.",
+			Color:       colorTeal,
+			Footer:      footer,
+			Timestamp:   ts,
+		}
+	}
+
+	nameFor := func(id uuid.UUID) string {
+		if charNames != nil {
+			if n := strings.TrimSpace(charNames[id]); n != "" {
+				return n
+			}
+		}
+		return id.String()
+	}
+
+	sorted := make([]trackers.CharacterTracker, len(items))
+	copy(sorted, items)
+	sort.Slice(sorted, func(i, j int) bool {
+		ni := strings.ToLower(nameFor(sorted[i].CharacterID))
+		nj := strings.ToLower(nameFor(sorted[j].CharacterID))
+		if ni != nj {
+			return ni < nj
+		}
+		if sorted[i].CharacterID != sorted[j].CharacterID {
+			return sorted[i].CharacterID.String() < sorted[j].CharacterID.String()
+		}
+		return sorted[i].Key < sorted[j].Key
+	})
+
+	var fields []discord.EmbedField
+	var currentChar uuid.UUID
+	var lines []string
+	flush := func() {
+		if len(lines) == 0 {
+			return
+		}
+		fields = append(fields, discord.EmbedField{
+			Name:   discordfmt.Truncate(nameFor(currentChar), discordfmt.EmbedFieldNameLimit),
+			Value:  strings.Join(lines, "\n"),
+			Inline: boolPtr(true),
+		})
+		lines = nil
+	}
+
+	for idx, item := range sorted {
+		if idx == 0 {
+			currentChar = item.CharacterID
+		} else if item.CharacterID != currentChar {
+			flush()
+			currentChar = item.CharacterID
+		}
+		line := fmt.Sprintf("• %s (`%s`): **%d**", item.Label, item.Key, item.Value)
+		if bounds := formatMeterBounds(item.MinValue, item.MaxValue); bounds != "" {
+			line += " " + bounds
+		}
+		if vttKey := strings.TrimSpace(item.VTTMeterKey); vttKey != "" {
+			line += fmt.Sprintf(" (VTT: `%s`)", vttKey)
+		}
+		lines = append(lines, line)
+	}
+	flush()
+
+	return discord.Embed{
+		Title:     title,
+		Color:     colorTeal,
+		Fields:    fitEmbedFields(len([]rune(title))+footerLen, fields),
+		Footer:    footer,
+		Timestamp: ts,
+	}
+}
+
+func formatMeterBounds(minVal, maxVal *int64) string {
+	switch {
+	case minVal != nil && maxVal != nil:
+		return fmt.Sprintf("[%d..%d]", *minVal, *maxVal)
+	case minVal != nil:
+		return fmt.Sprintf("[min %d]", *minVal)
+	case maxVal != nil:
+		return fmt.Sprintf("[max %d]", *maxVal)
+	default:
+		return ""
+	}
+}
+
+func renderClockBar(current, maxVal int64) string {
+	if maxVal <= 0 {
+		return strings.Repeat("░", trackers.ProgressBarWidth)
+	}
+	clamped := current
+	if clamped < 0 {
+		clamped = 0
+	}
+	if clamped > maxVal {
+		clamped = maxVal
+	}
+	var filled int
+	if clamped == maxVal {
+		filled = trackers.ProgressBarWidth
+	} else {
+		ratio := float64(clamped) / float64(maxVal)
+		filled = int(math.Round(ratio * float64(trackers.ProgressBarWidth)))
+		if filled < 0 {
+			filled = 0
+		}
+		if filled > trackers.ProgressBarWidth {
+			filled = trackers.ProgressBarWidth
+		}
+	}
+	return strings.Repeat("█", filled) + strings.Repeat("░", trackers.ProgressBarWidth-filled)
 }

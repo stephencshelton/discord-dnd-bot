@@ -16,6 +16,7 @@ import (
 	"github.com/stephencshelton/discord-dnd-bot/internal/asyncevents"
 	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
+	"github.com/stephencshelton/discord-dnd-bot/internal/discordfmt"
 	"github.com/stephencshelton/discord-dnd-bot/internal/logging"
 	"github.com/stephencshelton/discord-dnd-bot/internal/queue"
 	"github.com/stephencshelton/discord-dnd-bot/internal/trackers"
@@ -191,7 +192,7 @@ func (g *Gateway) handleEventList(ctx context.Context, ic *ictx) error {
 	if err != nil {
 		return fmt.Errorf("list async events: %w", err)
 	}
-	return ic.replyLong(formatEventList(pack, recent), true)
+	return ic.replyEmbedEphemeral(buildEventListEmbed(camp.Name, pack, recent))
 }
 
 func (g *Gateway) handleEventCancel(ctx context.Context, ic *ictx) error {
@@ -435,19 +436,36 @@ func formatUnknownEventType(got string, defs map[string]campaignpack.EventTypeSp
 	return fmt.Sprintf("Unknown event type `%s`. Available event types: %s.", got, strings.Join(keys, ", "))
 }
 
-func formatEventList(pack *campaignpack.Pack, recent []db.AsyncEvent) string {
-	var b strings.Builder
-	b.WriteString("**Configured Event Types**\n")
+// buildEventListEmbed renders configured between-session event types and the
+// player's recent events as an indigo embed with relative <t:UNIX:R> timestamps
+// and clickable <#thread_id> links where present.
+func buildEventListEmbed(campaignName string, pack *campaignpack.Pack, recent []db.AsyncEvent) discord.Embed {
+	const title = "🎭 Between-Session Events"
+	var footer *discord.EmbedFooter
+	var footerLen int
+	if name := strings.TrimSpace(campaignName); name != "" {
+		footer = &discord.EmbedFooter{Text: name}
+		footerLen = len([]rune(name))
+	}
+
+	var fields []discord.EmbedField
+
 	if pack == nil || len(pack.Events) == 0 {
-		b.WriteString("• *(none configured in campaign pack)*\n")
+		fields = append(fields, discord.EmbedField{
+			Name:   "Configured Event Types",
+			Value:  "*(none configured in campaign pack)*",
+			Inline: boolPtr(false),
+		})
 	} else {
 		keys := make([]string, 0, len(pack.Events))
 		for k := range pack.Events {
 			keys = append(keys, k)
 		}
 		slices.Sort(keys)
+		var lines []string
 		for _, k := range keys {
 			spec := pack.Events[k]
+			var b strings.Builder
 			fmt.Fprintf(&b, "• `%s` — **%s** (`%s`", k, spec.Label, spec.Mode)
 			if spec.ClockCost > 0 {
 				fmt.Fprintf(&b, ", cost %d %s", spec.ClockCost, spec.ClockKey)
@@ -459,16 +477,94 @@ func formatEventList(pack *campaignpack.Pack, recent []db.AsyncEvent) string {
 			if spec.Description != "" {
 				fmt.Fprintf(&b, ": %s", spec.Description)
 			}
-			b.WriteString("\n")
+			lines = append(lines, b.String())
 		}
+		fields = append(fields, chunkLinesIntoFields("Configured Event Types", lines)...)
 	}
-	b.WriteString("\n**Your Recent Events**\n")
+
 	if len(recent) == 0 {
-		b.WriteString("• *(none yet)*")
-		return b.String()
+		fields = append(fields, discord.EmbedField{
+			Name:   "Your Recent Events",
+			Value:  "*(none yet)*",
+			Inline: boolPtr(false),
+		})
+	} else {
+		lines := make([]string, 0, len(recent))
+		for _, ev := range recent {
+			var parts []string
+			parts = append(parts, fmt.Sprintf("%s `%s`", eventStatusBadge(ev.Status), ev.EventTypeKey))
+			parts = append(parts, fmt.Sprintf("turns %d/%d", ev.TurnCount, ev.MaxTurns))
+			if !ev.CreatedAt.IsZero() {
+				parts = append(parts, fmt.Sprintf("<t:%d:R>", ev.CreatedAt.Unix()))
+			}
+			if strings.TrimSpace(ev.ThreadID) != "" {
+				parts = append(parts, fmt.Sprintf("<#%s>", strings.TrimSpace(ev.ThreadID)))
+			}
+			parts = append(parts, fmt.Sprintf("`%s`", ev.ID))
+			lines = append(lines, "• "+strings.Join(parts, " · "))
+		}
+		fields = append(fields, chunkLinesIntoFields("Your Recent Events", lines)...)
 	}
-	for _, ev := range recent {
-		fmt.Fprintf(&b, "• `%s` — `%s` (`%s`, turns %d/%d)\n", ev.ID, ev.EventTypeKey, ev.Status, ev.TurnCount, ev.MaxTurns)
+
+	return discord.Embed{
+		Title:  title,
+		Color:  colorIndigo,
+		Fields: fitEmbedFields(len([]rune(title))+footerLen, fields),
+		Footer: footer,
 	}
-	return strings.TrimSpace(b.String())
+}
+
+func eventStatusBadge(status string) string {
+	switch asyncevents.Status(strings.ToLower(strings.TrimSpace(status))) {
+	case asyncevents.StatusCompleted:
+		return "✅"
+	case asyncevents.StatusActive, asyncevents.StatusPending, asyncevents.StatusResolving:
+		return "⏳"
+	case asyncevents.StatusCancelled, asyncevents.StatusExpired:
+		return "❌"
+	default:
+		return "•"
+	}
+}
+
+// chunkLinesIntoFields splits lines across one or more non-inline embed fields
+// so each field stays within Discord's 1024-char field value limit before
+// fitEmbedFields enforces the 25-field and 6000-char aggregate caps.
+func chunkLinesIntoFields(name string, lines []string) []discord.EmbedField {
+	var fields []discord.EmbedField
+	var cur []string
+	curLen := 0
+	flush := func() {
+		if len(cur) == 0 {
+			return
+		}
+		fieldName := name
+		if len(fields) > 0 {
+			fieldName = name + " (cont.)"
+		}
+		fields = append(fields, discord.EmbedField{
+			Name:   discordfmt.Truncate(fieldName, discordfmt.EmbedFieldNameLimit),
+			Value:  strings.Join(cur, "\n"),
+			Inline: boolPtr(false),
+		})
+		cur = nil
+		curLen = 0
+	}
+
+	for _, line := range lines {
+		line = discordfmt.Truncate(line, discordfmt.EmbedFieldValueLimit)
+		lineLen := len([]rune(line))
+		sep := 0
+		if len(cur) > 0 {
+			sep = 1
+		}
+		if len(cur) > 0 && curLen+sep+lineLen > discordfmt.EmbedFieldValueLimit {
+			flush()
+			sep = 0
+		}
+		cur = append(cur, line)
+		curLen += sep + lineLen
+	}
+	flush()
+	return fields
 }

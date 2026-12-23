@@ -1,10 +1,13 @@
 package gateway
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/disgoorg/disgo/discord"
+	"github.com/google/uuid"
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/trackers"
 )
@@ -117,4 +120,87 @@ func TestFormatClockValue(t *testing.T) {
 	if got := formatClockValue(openEnded); got != "**3** days" {
 		t.Errorf("open-ended formatClockValue = %q, want %q", got, "**3** days")
 	}
+}
+
+// TestBuildClockStatusEmbedVisibilityAndLimits verifies /clock status renders a
+// teal embed with inline fields, Unicode progress bars, campaign footer,
+// timestamp, dm_only filtering, and strict Discord embed limit compliance.
+func TestBuildClockStatusEmbedVisibilityAndLimits(t *testing.T) {
+	now := time.Date(2026, 4, 2, 20, 0, 0, 0, time.UTC)
+	clocks := []trackers.Clock{
+		{Key: "siege", Label: "Siege Timer", CurrentValue: 3, MaxValue: 6, Unit: "days", Direction: trackers.DirectionCountDown, HardCapped: true, Visibility: trackers.VisibilityPublic},
+		{Key: "secret", Label: "Lich Ritual", CurrentValue: 2, MaxValue: 4, Unit: "segments", Direction: trackers.DirectionCountUp, HardCapped: true, Visibility: trackers.VisibilityDMOnly},
+	}
+
+	pubEmbed := buildClockStatusEmbed("Kyonin", clocks, false, now)
+	if pubEmbed.Color != colorTeal {
+		t.Errorf("clock embed color = 0x%x, want 0x%x", pubEmbed.Color, colorTeal)
+	}
+	if pubEmbed.Footer == nil || pubEmbed.Footer.Text != "Kyonin" {
+		t.Errorf("clock embed footer = %+v, want Kyonin", pubEmbed.Footer)
+	}
+	if pubEmbed.Timestamp == nil || !pubEmbed.Timestamp.Equal(now) {
+		t.Errorf("clock embed timestamp = %v, want %v", pubEmbed.Timestamp, now)
+	}
+	if len(pubEmbed.Fields) != 1 {
+		t.Fatalf("public clock embed fields = %d, want 1 (dm_only must be hidden)", len(pubEmbed.Fields))
+	}
+	if !strings.Contains(pubEmbed.Fields[0].Value, "█████░░░░░") {
+		t.Errorf("clock field missing Unicode progress bar: %q", pubEmbed.Fields[0].Value)
+	}
+	assertEmbedWithinDiscordLimits(t, pubEmbed)
+
+	dmEmbed := buildClockStatusEmbed("Kyonin", clocks, true, now)
+	if len(dmEmbed.Fields) != 2 {
+		t.Fatalf("DM clock embed fields = %d, want 2", len(dmEmbed.Fields))
+	}
+	assertEmbedWithinDiscordLimits(t, dmEmbed)
+
+	// Overflow stress test: 35 clocks must stay within Discord's 25-field cap.
+	many := make([]trackers.Clock, 0, 35)
+	for i := 0; i < 35; i++ {
+		many = append(many, trackers.Clock{
+			Key: fmt.Sprintf("clk_%02d", i), Label: fmt.Sprintf("Clock %02d", i),
+			CurrentValue: 1, MaxValue: 4, Direction: trackers.DirectionCountDown,
+			HardCapped: true, Visibility: trackers.VisibilityPublic,
+		})
+	}
+	assertEmbedWithinDiscordLimits(t, buildClockStatusEmbed("Kyonin", many, false, now))
+}
+
+// TestBuildMeterShowEmbedGroupsByCharacterAndRespectsLimits verifies /meter
+// show renders a teal embed with one inline field per character and obeys all
+// Discord embed limits even with many characters/meters.
+func TestBuildMeterShowEmbedGroupsByCharacterAndRespectsLimits(t *testing.T) {
+	now := time.Date(2026, 4, 2, 20, 0, 0, 0, time.UTC)
+	c1, c2 := uuid.New(), uuid.New()
+	minV, maxV := int64(0), int64(10)
+	items := []trackers.CharacterTracker{
+		{CharacterID: c1, Key: "stress", Label: "Stress", Value: 4, MinValue: &minV, MaxValue: &maxV},
+		{CharacterID: c1, Key: "luck", Label: "Luck", Value: 2},
+		{CharacterID: c2, Key: "ammo", Label: "Arrows", Value: 15},
+	}
+	names := map[uuid.UUID]string{c1: "Lyra", c2: "Throck"}
+
+	embed := buildMeterShowEmbed("Kyonin", items, names, now)
+	if embed.Color != colorTeal {
+		t.Errorf("meter embed color = 0x%x, want 0x%x", embed.Color, colorTeal)
+	}
+	if len(embed.Fields) != 2 {
+		t.Fatalf("meter embed fields = %d, want 2 (one per character)", len(embed.Fields))
+	}
+	if embed.Fields[0].Name != "Lyra" || !strings.Contains(embed.Fields[0].Value, "[0..10]") {
+		t.Errorf("unexpected first character field: %+v", embed.Fields[0])
+	}
+	assertEmbedWithinDiscordLimits(t, embed)
+
+	// Many characters stress test.
+	var many []trackers.CharacterTracker
+	manyNames := make(map[uuid.UUID]string, 30)
+	for i := 0; i < 30; i++ {
+		id := uuid.New()
+		manyNames[id] = fmt.Sprintf("Char %02d", i)
+		many = append(many, trackers.CharacterTracker{CharacterID: id, Key: "hp", Label: "HP", Value: 20})
+	}
+	assertEmbedWithinDiscordLimits(t, buildMeterShowEmbed("Kyonin", many, manyNames, now))
 }
