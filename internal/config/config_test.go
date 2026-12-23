@@ -73,11 +73,12 @@ func TestLiteLLMModelResolvers(t *testing.T) {
 	t.Run("falls back to ChatModel when task models are empty", func(t *testing.T) {
 		c := LiteLLMConfig{ChatModel: "dnd-chat"}
 		for name, got := range map[string]string{
-			"Notes": c.Notes(),
-			"Recap": c.Recap(),
-			"Lore":  c.Lore(),
-			"Ask":   c.Ask(),
-			"State": c.State(),
+			"Notes":   c.Notes(),
+			"Recap":   c.Recap(),
+			"Lore":    c.Lore(),
+			"Ask":     c.Ask(),
+			"State":   c.State(),
+			"Copilot": c.CopilotModelRoute(),
 		} {
 			if got != "dnd-chat" {
 				t.Errorf("%s() = %q, want fallback %q", name, got, "dnd-chat")
@@ -87,19 +88,21 @@ func TestLiteLLMModelResolvers(t *testing.T) {
 
 	t.Run("task-specific models override the default", func(t *testing.T) {
 		c := LiteLLMConfig{
-			ChatModel:  "dnd-chat",
-			NotesModel: "dnd-notes",
-			RecapModel: "dnd-recap",
-			LoreModel:  "dnd-lore",
-			AskModel:   "dnd-ask",
-			StateModel: "dnd-state",
+			ChatModel:    "dnd-chat",
+			NotesModel:   "dnd-notes",
+			RecapModel:   "dnd-recap",
+			LoreModel:    "dnd-lore",
+			AskModel:     "dnd-ask",
+			StateModel:   "dnd-state",
+			CopilotModel: "dnd-copilot",
 		}
 		cases := map[string]struct{ got, want string }{
-			"Notes": {c.Notes(), "dnd-notes"},
-			"Recap": {c.Recap(), "dnd-recap"},
-			"Lore":  {c.Lore(), "dnd-lore"},
-			"Ask":   {c.Ask(), "dnd-ask"},
-			"State": {c.State(), "dnd-state"},
+			"Notes":   {c.Notes(), "dnd-notes"},
+			"Recap":   {c.Recap(), "dnd-recap"},
+			"Lore":    {c.Lore(), "dnd-lore"},
+			"Ask":     {c.Ask(), "dnd-ask"},
+			"State":   {c.State(), "dnd-state"},
+			"Copilot": {c.CopilotModelRoute(), "dnd-copilot"},
 		}
 		for name, tc := range cases {
 			if tc.got != tc.want {
@@ -109,9 +112,12 @@ func TestLiteLLMModelResolvers(t *testing.T) {
 	})
 
 	t.Run("whitespace-only task models fall back", func(t *testing.T) {
-		c := LiteLLMConfig{ChatModel: "dnd-chat", NotesModel: "   "}
+		c := LiteLLMConfig{ChatModel: "dnd-chat", NotesModel: "   ", CopilotModel: "  \t "}
 		if got := c.Notes(); got != "dnd-chat" {
 			t.Errorf("Notes() = %q, want fallback %q", got, "dnd-chat")
+		}
+		if got := c.CopilotModelRoute(); got != "dnd-chat" {
+			t.Errorf("CopilotModelRoute() = %q, want fallback %q", got, "dnd-chat")
 		}
 	})
 }
@@ -123,26 +129,28 @@ func TestLiteLLMTokenBudgets(t *testing.T) {
 	// Every resolver must fall back to a positive default when unset or negative.
 	var zero LiteLLMConfig
 	neg := LiteLLMConfig{
-		NotesMaxTokens:  -1,
-		StateMaxTokens:  -1,
-		CriticMaxTokens: -1,
-		LoreMaxTokens:   -1,
-		AskMaxTokens:    -1,
-		RecapMaxTokens:  -1,
-		PrepMaxTokens:   -1,
-		ChatMaxTokens:   -1,
+		NotesMaxTokens:   -1,
+		StateMaxTokens:   -1,
+		CriticMaxTokens:  -1,
+		LoreMaxTokens:    -1,
+		AskMaxTokens:     -1,
+		RecapMaxTokens:   -1,
+		PrepMaxTokens:    -1,
+		ChatMaxTokens:    -1,
+		CopilotMaxTokens: -1,
 	}
 	defaults := map[string]struct {
 		got, want int
 	}{
-		"Notes":  {zero.NotesTokens(), defaultNotesMaxTokens},
-		"State":  {zero.StateTokens(), defaultStateMaxTokens},
-		"Critic": {zero.CriticTokens(), defaultCriticMaxTokens},
-		"Lore":   {zero.LoreTokens(), defaultLoreMaxTokens},
-		"Ask":    {zero.AskTokens(), defaultAskMaxTokens},
-		"Recap":  {zero.RecapTokens(), defaultRecapMaxTokens},
-		"Prep":   {zero.PrepTokens(), defaultPrepMaxTokens},
-		"Chat":   {zero.ChatTokens(), defaultChatMaxTokens},
+		"Notes":   {zero.NotesTokens(), defaultNotesMaxTokens},
+		"State":   {zero.StateTokens(), defaultStateMaxTokens},
+		"Critic":  {zero.CriticTokens(), defaultCriticMaxTokens},
+		"Lore":    {zero.LoreTokens(), defaultLoreMaxTokens},
+		"Ask":     {zero.AskTokens(), defaultAskMaxTokens},
+		"Recap":   {zero.RecapTokens(), defaultRecapMaxTokens},
+		"Prep":    {zero.PrepTokens(), defaultPrepMaxTokens},
+		"Chat":    {zero.ChatTokens(), defaultChatMaxTokens},
+		"Copilot": {zero.CopilotTokens(), defaultCopilotMaxTokens},
 	}
 	for name, tc := range defaults {
 		if tc.got != tc.want {
@@ -155,14 +163,15 @@ func TestLiteLLMTokenBudgets(t *testing.T) {
 	negatives := map[string]struct {
 		got, want int
 	}{
-		"Notes":  {neg.NotesTokens(), defaultNotesMaxTokens},
-		"State":  {neg.StateTokens(), defaultStateMaxTokens},
-		"Critic": {neg.CriticTokens(), defaultCriticMaxTokens},
-		"Lore":   {neg.LoreTokens(), defaultLoreMaxTokens},
-		"Ask":    {neg.AskTokens(), defaultAskMaxTokens},
-		"Recap":  {neg.RecapTokens(), defaultRecapMaxTokens},
-		"Prep":   {neg.PrepTokens(), defaultPrepMaxTokens},
-		"Chat":   {neg.ChatTokens(), defaultChatMaxTokens},
+		"Notes":   {neg.NotesTokens(), defaultNotesMaxTokens},
+		"State":   {neg.StateTokens(), defaultStateMaxTokens},
+		"Critic":  {neg.CriticTokens(), defaultCriticMaxTokens},
+		"Lore":    {neg.LoreTokens(), defaultLoreMaxTokens},
+		"Ask":     {neg.AskTokens(), defaultAskMaxTokens},
+		"Recap":   {neg.RecapTokens(), defaultRecapMaxTokens},
+		"Prep":    {neg.PrepTokens(), defaultPrepMaxTokens},
+		"Chat":    {neg.ChatTokens(), defaultChatMaxTokens},
+		"Copilot": {neg.CopilotTokens(), defaultCopilotMaxTokens},
 	}
 	for name, tc := range negatives {
 		if tc.got != tc.want {
@@ -172,26 +181,28 @@ func TestLiteLLMTokenBudgets(t *testing.T) {
 
 	// A configured positive value must be honoured verbatim.
 	set := LiteLLMConfig{
-		NotesMaxTokens:  1,
-		StateMaxTokens:  2,
-		CriticMaxTokens: 3,
-		LoreMaxTokens:   4,
-		AskMaxTokens:    5,
-		RecapMaxTokens:  6,
-		PrepMaxTokens:   7,
-		ChatMaxTokens:   8,
+		NotesMaxTokens:   1,
+		StateMaxTokens:   2,
+		CriticMaxTokens:  3,
+		LoreMaxTokens:    4,
+		AskMaxTokens:     5,
+		RecapMaxTokens:   6,
+		PrepMaxTokens:    7,
+		ChatMaxTokens:    8,
+		CopilotMaxTokens: 9,
 	}
 	overrides := map[string]struct {
 		got, want int
 	}{
-		"Notes":  {set.NotesTokens(), 1},
-		"State":  {set.StateTokens(), 2},
-		"Critic": {set.CriticTokens(), 3},
-		"Lore":   {set.LoreTokens(), 4},
-		"Ask":    {set.AskTokens(), 5},
-		"Recap":  {set.RecapTokens(), 6},
-		"Prep":   {set.PrepTokens(), 7},
-		"Chat":   {set.ChatTokens(), 8},
+		"Notes":   {set.NotesTokens(), 1},
+		"State":   {set.StateTokens(), 2},
+		"Critic":  {set.CriticTokens(), 3},
+		"Lore":    {set.LoreTokens(), 4},
+		"Ask":     {set.AskTokens(), 5},
+		"Recap":   {set.RecapTokens(), 6},
+		"Prep":    {set.PrepTokens(), 7},
+		"Chat":    {set.ChatTokens(), 8},
+		"Copilot": {set.CopilotTokens(), 9},
 	}
 	for name, tc := range overrides {
 		if tc.got != tc.want {
@@ -218,12 +229,13 @@ func TestLiteLLMTokenBudgets(t *testing.T) {
 // size plus the thinking headroom.
 func TestInteractiveBudgetsLeaveRoomToThink(t *testing.T) {
 	for name, tc := range map[string]struct{ budget, visible int }{
-		"Prep":   {defaultPrepMaxTokens, 2 * embedReplyTokens},
-		"Recap":  {defaultRecapMaxTokens, embedReplyTokens},
-		"Lore":   {defaultLoreMaxTokens, messageReplyTokens},
-		"Ask":    {defaultAskMaxTokens, messageReplyTokens},
-		"Chat":   {defaultChatMaxTokens, chatReplyTokens},
-		"Critic": {defaultCriticMaxTokens, criticReplyTokens},
+		"Prep":    {defaultPrepMaxTokens, 2 * embedReplyTokens},
+		"Recap":   {defaultRecapMaxTokens, embedReplyTokens},
+		"Lore":    {defaultLoreMaxTokens, messageReplyTokens},
+		"Ask":     {defaultAskMaxTokens, messageReplyTokens},
+		"Chat":    {defaultChatMaxTokens, chatReplyTokens},
+		"Critic":  {defaultCriticMaxTokens, criticReplyTokens},
+		"Copilot": {defaultCopilotMaxTokens, copilotReplyTokens},
 	} {
 		if tc.budget < tc.visible+thinkingHeadroomTokens {
 			t.Errorf("%s budget %d leaves less than %d tokens to think beyond its %d visible",
@@ -242,14 +254,15 @@ func TestTokenBudgetTagsMatchDefaults(t *testing.T) {
 		t.Fatalf("process defaults: %v", err)
 	}
 	for name, tc := range map[string]struct{ tag, def int }{
-		"Notes":  {c.NotesMaxTokens, defaultNotesMaxTokens},
-		"State":  {c.StateMaxTokens, defaultStateMaxTokens},
-		"Critic": {c.CriticMaxTokens, defaultCriticMaxTokens},
-		"Lore":   {c.LoreMaxTokens, defaultLoreMaxTokens},
-		"Ask":    {c.AskMaxTokens, defaultAskMaxTokens},
-		"Recap":  {c.RecapMaxTokens, defaultRecapMaxTokens},
-		"Prep":   {c.PrepMaxTokens, defaultPrepMaxTokens},
-		"Chat":   {c.ChatMaxTokens, defaultChatMaxTokens},
+		"Notes":   {c.NotesMaxTokens, defaultNotesMaxTokens},
+		"State":   {c.StateMaxTokens, defaultStateMaxTokens},
+		"Critic":  {c.CriticMaxTokens, defaultCriticMaxTokens},
+		"Lore":    {c.LoreMaxTokens, defaultLoreMaxTokens},
+		"Ask":     {c.AskMaxTokens, defaultAskMaxTokens},
+		"Recap":   {c.RecapMaxTokens, defaultRecapMaxTokens},
+		"Prep":    {c.PrepMaxTokens, defaultPrepMaxTokens},
+		"Chat":    {c.ChatMaxTokens, defaultChatMaxTokens},
+		"Copilot": {c.CopilotMaxTokens, defaultCopilotMaxTokens},
 	} {
 		if tc.tag != tc.def {
 			t.Errorf("%s: envconfig default %d != resolver default %d", name, tc.tag, tc.def)

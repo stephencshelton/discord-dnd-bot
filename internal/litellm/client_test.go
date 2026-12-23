@@ -2,6 +2,7 @@ package litellm
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -380,5 +381,121 @@ func TestTranscribeBaseURLOverride(t *testing.T) {
 	}
 	if atomic.LoadInt32(&sttHits) != 1 || atomic.LoadInt32(&mainHits) != 1 {
 		t.Errorf("hits stt=%d main=%d, want 1 and 1", sttHits, mainHits)
+	}
+}
+
+// TestChatOmitsToolFields guards backward compatibility: existing Chat callers
+// must emit the exact same JSON wire format without tools, tool_choice,
+// tool_calls, tool_call_id, or name fields.
+func TestChatOmitsToolFields(t *testing.T) {
+	var captured string
+	c, srv := newTestClient(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		captured = string(b)
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}`))
+	})
+	defer srv.Close()
+
+	_, err := c.Chat(context.Background(), "dnd-chat", []Message{{Role: "user", Content: "hello"}}, 100)
+	if err != nil {
+		t.Fatalf("Chat error: %v", err)
+	}
+	want := `{"model":"dnd-chat","messages":[{"role":"user","content":"hello"}],"temperature":0.7,"max_tokens":100}`
+	if captured != want {
+		t.Errorf("Chat payload = %s\nwant exact = %s", captured, want)
+	}
+}
+
+// TestChatWithToolsRoundTripsThoughtSignature verifies that ChatWithTools
+// accepts tool-only responses with empty content and preserves opaque provider
+// metadata (extra_content and provider_specific_fields such as Gemini 3.1 Pro's
+// thought_signature) verbatim across a multi-step tool loop.
+func TestChatWithToolsRoundTripsThoughtSignature(t *testing.T) {
+	var step int32
+	var step2Body []byte
+	c, srv := newTestClient(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&step, 1)
+		body, _ := io.ReadAll(r.Body)
+		if n == 1 {
+			if !strings.Contains(string(body), `"tools":[`) || !strings.Contains(string(body), `"tool_choice":"auto"`) {
+				t.Errorf("step 1 missing tools/tool_choice: %s", body)
+			}
+			_, _ = w.Write([]byte(`{
+				"choices":[{
+					"message":{
+						"role":"assistant",
+						"content":"",
+						"tool_calls":[{
+							"id":"call_abc",
+							"type":"function",
+							"function":{"name":"get_my_overview","arguments":"{}"},
+							"extra_content":{"google":{"thought_signature":"sig-extra-123"}},
+							"provider_specific_fields":{"thought_signature":"sig-psf-456"}
+						}]
+					},
+					"finish_reason":"tool_calls"
+				}]
+			}`))
+			return
+		}
+		step2Body = body
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"All set!"},"finish_reason":"stop"}]}`))
+	})
+	defer srv.Close()
+
+	tools := []Tool{{
+		Type: "function",
+		Function: ToolFunction{
+			Name:        "get_my_overview",
+			Description: "Inspect player overview",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{}}`),
+		},
+	}}
+
+	msgs := []Message{{Role: "user", Content: "Show my overview"}}
+	res1, err := c.ChatWithTools(context.Background(), "dnd-copilot", msgs, tools, 6000)
+	if err != nil {
+		t.Fatalf("step 1 ChatWithTools error: %v", err)
+	}
+	if res1.Content != "" {
+		t.Errorf("step 1 content = %q, want empty", res1.Content)
+	}
+	if res1.Truncated {
+		t.Error("finish_reason=tool_calls must not be flagged as Truncated")
+	}
+	if len(res1.ToolCalls) != 1 {
+		t.Fatalf("step 1 tool_calls len = %d, want 1", len(res1.ToolCalls))
+	}
+	tc := res1.ToolCalls[0]
+	if tc.ID != "call_abc" || tc.Function.Name != "get_my_overview" || tc.Function.Arguments != "{}" {
+		t.Errorf("unexpected tool call: %+v", tc)
+	}
+	if !strings.Contains(string(tc.ExtraContent), "sig-extra-123") {
+		t.Errorf("extra_content lost: %s", tc.ExtraContent)
+	}
+	if !strings.Contains(string(tc.ProviderSpecificFields), "sig-psf-456") {
+		t.Errorf("provider_specific_fields lost: %s", tc.ProviderSpecificFields)
+	}
+
+	// Step 2: echo the assistant tool_calls message plus the tool result back to LiteLLM.
+	msgs = append(msgs,
+		Message{Role: "assistant", Content: res1.Content, ToolCalls: res1.ToolCalls},
+		Message{Role: "tool", ToolCallID: tc.ID, Name: tc.Function.Name, Content: `{"ok":true}`},
+	)
+	res2, err := c.ChatWithTools(context.Background(), "dnd-copilot", msgs, tools, 6000)
+	if err != nil {
+		t.Fatalf("step 2 ChatWithTools error: %v", err)
+	}
+	if res2.Content != "All set!" || len(res2.ToolCalls) != 0 {
+		t.Errorf("step 2 unexpected result: %+v", res2)
+	}
+	if !strings.Contains(string(step2Body), `"thought_signature":"sig-extra-123"`) {
+		t.Errorf("step 2 dropped extra_content thought_signature: %s", step2Body)
+	}
+	if !strings.Contains(string(step2Body), `"thought_signature":"sig-psf-456"`) {
+		t.Errorf("step 2 dropped provider_specific_fields thought_signature: %s", step2Body)
+	}
+	if !strings.Contains(string(step2Body), `"tool_call_id":"call_abc"`) {
+		t.Errorf("step 2 missing tool_call_id: %s", step2Body)
 	}
 }

@@ -115,6 +115,7 @@ Configuration is loaded from environment variables. The same configuration is us
 | `LITELLM_LORE_MODEL` | No | falls back to chat | Model for `/lore` |
 | `LITELLM_ASK_MODEL` | No | falls back to chat | Model for grounded `/ask` |
 | `LITELLM_STATE_MODEL` | No | falls back to chat | Model for post-session campaign-state extraction (`/review-session` proposals) |
+| `LITELLM_COPILOT_MODEL` | No | falls back to chat | Dedicated tool-calling model for `/copilot` (both DM and player modes) |
 | `LITELLM_TRANSCRIBE_MODEL` | No | `voice-transcribe` | LiteLLM transcription route |
 | `LITELLM_IMAGE_MODEL` | No | `dnd-image` | LiteLLM image route |
 | `LITELLM_EMBED_MODEL` | No | `dnd-embed` | LiteLLM embeddings route (grounded `/ask` retrieval) |
@@ -129,6 +130,7 @@ Configuration is loaded from environment variables. The same configuration is us
 | `LITELLM_RECAP_MAX_TOKENS` | No | `4200` | Budget for `/recap`, including thinking (embed description, 4096 chars, overflow continues into follow-up messages) |
 | `LITELLM_PREP_MAX_TOKENS` | No | `5400` | Budget for `/prep`, including thinking (embed description plus follow-up messages; five sections, the longest interactive reply). The largest interactive budget, so the one most likely to brush `LITELLM_REQUEST_TIMEOUT` on a slow route |
 | `LITELLM_CHAT_MAX_TOKENS` | No | `3800` | Budget for the conversational @mention / DM reply, including thinking |
+| `LITELLM_COPILOT_MAX_TOKENS` | No | `6000` | Budget for each `/copilot` tool-calling turn, including thinking headroom, structured tool-call JSON (up to 5 plan actions), and the final Discord reply (must finish inside `LITELLM_REQUEST_TIMEOUT`) |
 | `AUDIO_SILENCE_TRIM` | No | `true` | Drop near-silent frames before upload to cut billed minutes |
 | `AUDIO_SILENCE_RMS_THRESHOLD` | No | `350` | Per-frame RMS (0–32767) treated as silence |
 | `AUDIO_TRANSCRIBE_SEGMENT_MINUTES` | No | `3` | Split each speaker's track into ≤ this many minutes per WAV segment (downmixed to mono) when transcribing, bounding worker and STT memory (`0` = whole track in one request) |

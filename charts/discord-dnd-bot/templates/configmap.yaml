@@ -57,6 +57,9 @@ data:
   {{- with .Values.config.litellm.stateModel }}
   LITELLM_STATE_MODEL: {{ . | quote }}
   {{- end }}
+  {{- with .Values.config.litellm.copilotModel }}
+  LITELLM_COPILOT_MODEL: {{ . | quote }}
+  {{- end }}
   LITELLM_TRANSCRIBE_MODEL: {{ .Values.config.litellm.transcribeModel | quote }}
   LITELLM_IMAGE_MODEL: {{ .Values.config.litellm.imageModel | quote }}
   LITELLM_EMBED_MODEL: {{ .Values.config.litellm.embedModel | quote }}
@@ -86,6 +89,9 @@ data:
   {{- end }}
   {{- with .Values.config.litellm.chatMaxTokens }}
   LITELLM_CHAT_MAX_TOKENS: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.litellm.copilotMaxTokens }}
+  LITELLM_COPILOT_MAX_TOKENS: {{ . | quote }}
   {{- end }}
 
   AUDIO_SILENCE_TRIM: {{ .Values.config.audio.silenceTrim | quote }}
