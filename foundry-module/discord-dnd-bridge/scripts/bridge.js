@@ -111,6 +111,9 @@ export async function syncOnce() {
       game.settings.get(MODULE_ID, "discordUserMap")
     );
 
+    const resolveUuid = async (uuid) =>
+      typeof globalThis.fromUuid === "function" ? globalThis.fromUuid(uuid) : null;
+
     // 1. Claim and apply pending outbox mutations before pushing snapshots.
     const { mutations = [] } = await bridgeFetch(
       `/outbox/pending?limit=${CLAIM_LIMIT}`,
@@ -127,7 +130,11 @@ export async function syncOnce() {
         if (!actor) {
           throw new Error(`Actor ${m.external_actor_id} not found in active world`);
         }
-        await applyMutation(actor, m, { defaultItemType, knownStatusIds });
+        await applyMutation(actor, m, {
+          defaultItemType,
+          knownStatusIds,
+          resolveUuid,
+        });
       } catch (err) {
         applyErr = err;
       }

@@ -110,10 +110,18 @@ Atomically claims up to `limit` (default `50`, range `1..200`) `pending` mutatio
 | `kind` | Key fields / `payload` |
 | --- | --- |
 | `adjust_currency` | `currency_key` (string), `currency_delta` (non-zero int64) |
-| `grant_item` | `payload.name` (required), optional `quantity`, `metadata` |
+| `grant_item` | `payload.name` (or Compendium UUID in `payload.item_ref`), optional `quantity`, `metadata` (including optional `metadata.compendium_uuid`) |
 | `remove_item` | `payload.name` (required), optional `quantity` |
 | `adjust_meter` | `payload.meter` (required), `payload.delta` (int64) |
-| `apply_status` | `payload.status` (required), optional `duration` / `remove` |
+| `apply_status` | `payload.status` (status ID, label, or Compendium UUID), optional `active` (`true`/`false`), `remove` (bool), `duration`, `metadata.compendium_uuid` |
+
+#### Foundry Compendium UUID Resolution (`grant_item` & `apply_status`)
+
+Foundry VTT clients may resolve any Compendium UUID (a non-empty string starting with `"Compendium."`) via `fromUuid(uuid)` without hardcoding RPG-system pack names:
+
+- **`grant_item`:** Accepts a Compendium `Item` UUID in `payload.item_ref` or as an explicit override in `payload.metadata.compendium_uuid` (while keeping `payload.name` human-readable). The client clones the resolved `Item` via `toObject()`, strips `_id`, stamps `compendiumSource` provenance (`_stats.compendiumSource` and `flags["discord-dnd-bridge"].compendiumSource`), applies `quantity` (or increments `system.quantity` when an identical stackable item is already embedded), and embeds it on the actor.
+- **`apply_status`:** Accepts a Compendium `ActiveEffect` UUID in `payload.status` or `payload.metadata.compendium_uuid`. On apply (`active: true` / default), the client clones the resolved `ActiveEffect` via `toObject()`, strips `_id`, stamps `compendiumSource`, and embeds it idempotently (skipping creation if an equivalent effect is already on `actor.effects`). On remove (`active: false` or `remove: true`), the client deletes matching embedded `ActiveEffect` documents (by `compendiumSource`, `flags.core.sourceId`, or resolved document name) and treats missing effects as a no-op.
+- **Graceful fallback:** If `fromUuid` is unavailable, returns `null`, throws, or resolves to an unexpected document type (e.g. an `Actor` for `grant_item` or an `Item` for `apply_status`), the client logs a warning and falls back to generic item creation (`defaultItemType`) or `toggleStatusEffect` / module status flags so the outbox mutation still succeeds.
 
 #### Response (`200 OK`)
 

@@ -36,8 +36,116 @@ const RESERVED_METER_KEYS = new Set([
   "flags",
 ]);
 
+const COMPENDIUM_UUID_PREFIX = "Compendium.";
+
 function isPlainObject(v) {
   return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+/**
+ * Returns true when ref is a non-empty Foundry Compendium document UUID
+ * (e.g. "Compendium.pack.items.Item.abc123").
+ *
+ * @param {unknown} ref
+ * @returns {boolean}
+ */
+export function isCompendiumUuid(ref) {
+  if (typeof ref !== "string") return false;
+  const trimmed = ref.trim();
+  return (
+    trimmed.length > COMPENDIUM_UUID_PREFIX.length &&
+    trimmed.startsWith(COMPENDIUM_UUID_PREFIX)
+  );
+}
+
+function getCompendiumUuid(primaryRef, payload) {
+  if (isCompendiumUuid(primaryRef)) {
+    return primaryRef.trim();
+  }
+  const metaUuid = isPlainObject(payload?.metadata)
+    ? payload.metadata.compendium_uuid
+    : undefined;
+  if (isCompendiumUuid(metaUuid)) {
+    return metaUuid.trim();
+  }
+  return "";
+}
+
+function isFoundryDocumentOfType(doc, expectedDocumentName) {
+  if (!doc || typeof doc !== "object") return false;
+  if (typeof doc.documentName === "string" && doc.documentName !== "") {
+    return doc.documentName === expectedDocumentName;
+  }
+  return typeof doc.toObject === "function";
+}
+
+function cloneCompendiumDocumentData(doc, compendiumUuid) {
+  const raw = typeof doc.toObject === "function" ? doc.toObject() : doc;
+  // Deep-clone so stamping provenance or quantity never mutates the source
+  // compendium document or a caller-owned test fixture.
+  const cloned =
+    typeof structuredClone === "function"
+      ? structuredClone(raw)
+      : JSON.parse(JSON.stringify(raw));
+  delete cloned._id;
+
+  // Stamp both Foundry's _stats.compendiumSource and our module flag so
+  // subsequent stackable grants and status removals recognize the document
+  // across Foundry v12-v14 without relying on system-specific fields.
+  cloned._stats = {
+    ...(isPlainObject(cloned._stats) ? cloned._stats : {}),
+    compendiumSource: compendiumUuid,
+  };
+  const existingFlags = isPlainObject(cloned.flags) ? cloned.flags : {};
+  const existingModFlags = isPlainObject(existingFlags[MODULE_ID])
+    ? existingFlags[MODULE_ID]
+    : {};
+  cloned.flags = {
+    ...existingFlags,
+    [MODULE_ID]: {
+      ...existingModFlags,
+      compendiumSource: compendiumUuid,
+    },
+  };
+  return cloned;
+}
+
+function getDocumentCompendiumSource(doc) {
+  const candidates = [
+    doc?._stats?.compendiumSource,
+    getModuleFlags(doc).compendiumSource,
+    doc?.flags?.core?.sourceId,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim() !== "") {
+      return candidate.trim();
+    }
+  }
+  return "";
+}
+
+function applyItemQuantity(itemData, quantity) {
+  const system = isPlainObject(itemData.system) ? { ...itemData.system } : {};
+  if (isPlainObject(system.quantity) && isFiniteNumber(system.quantity.value)) {
+    system.quantity = { ...system.quantity, value: quantity };
+  } else {
+    system.quantity = quantity;
+  }
+  itemData.system = system;
+}
+
+function emitWarn(opts, message, err) {
+  const warnFn =
+    typeof opts?.warn === "function"
+      ? opts.warn
+      : typeof opts?.logger?.warn === "function"
+        ? opts.logger.warn.bind(opts.logger)
+        : console.warn.bind(console);
+  if (err !== undefined) {
+    warnFn(message, err);
+  } else {
+    warnFn(message);
+  }
 }
 
 function isFiniteNumber(v) {
@@ -279,6 +387,7 @@ function parsePositiveQuantity(raw, defaultValue = 1) {
  * @param {object} [opts]
  * @param {string} [opts.defaultItemType]
  * @param {Iterable<string>} [opts.knownStatusIds]
+ * @param {{ uuid: string, doc: object }} [opts.resolvedCompendium]
  * @returns {object}
  */
 export function planMutation(actorLike, mutation, opts = {}) {
@@ -302,12 +411,16 @@ export function planMutation(actorLike, mutation, opts = {}) {
 
   const system = isPlainObject(actorLike.system) ? actorLike.system : {};
   const items = toArray(actorLike.items);
+  const effects = toArray(actorLike.effects);
   const payload = isPlainObject(mutation.payload) ? mutation.payload : {};
   const defaultItemType =
     typeof opts.defaultItemType === "string" && opts.defaultItemType.trim() !== ""
       ? opts.defaultItemType.trim()
       : "item";
   const knownStatusIds = new Set(toArray(opts.knownStatusIds).map(String));
+  const resolvedCompendium = isPlainObject(opts.resolvedCompendium)
+    ? opts.resolvedCompendium
+    : null;
 
   const actorUpdate = {
     [`flags.${MODULE_ID}.appliedIdempotencyKeys`]: appendIdempotencyKey(
@@ -318,6 +431,8 @@ export function planMutation(actorLike, mutation, opts = {}) {
   const itemCreates = [];
   const itemUpdates = [];
   const itemDeletes = [];
+  const effectCreates = [];
+  const effectDeletes = [];
   let statusToggle = null;
 
   switch (mutation.kind) {
@@ -389,11 +504,55 @@ export function planMutation(actorLike, mutation, opts = {}) {
     }
 
     case "grant_item": {
-      const itemName = String(payload.name ?? "").trim();
+      const compendiumUuid = getCompendiumUuid(payload.item_ref, payload);
+      const rawName = String(payload.name ?? "").trim();
+      const itemName = rawName || compendiumUuid;
       if (itemName === "") {
         throw new Error("payload.name is required for grant_item");
       }
       const quantity = parsePositiveQuantity(payload.quantity, 1);
+
+      if (
+        compendiumUuid !== "" &&
+        resolvedCompendium &&
+        resolvedCompendium.uuid === compendiumUuid &&
+        resolvedCompendium.doc
+      ) {
+        const itemData = cloneCompendiumDocumentData(
+          resolvedCompendium.doc,
+          compendiumUuid
+        );
+        const resolvedName = String(itemData.name ?? "").trim() || itemName;
+        itemData.name = resolvedName;
+
+        const lowerResolvedName = resolvedName.toLowerCase();
+        const existing =
+          items.find(
+            (it) =>
+              getItemCurrencyKey(it) === "" &&
+              getDocumentCompendiumSource(it) === compendiumUuid &&
+              hasNumericItemQuantity(it)
+          ) ||
+          items.find(
+            (it) =>
+              getItemCurrencyKey(it) === "" &&
+              String(it?.name ?? "").trim().toLowerCase() === lowerResolvedName &&
+              hasNumericItemQuantity(it)
+          );
+
+        if (existing) {
+          const nextQty = toInt(existing.system.quantity) + quantity;
+          itemUpdates.push({
+            _id: String(existing.id ?? existing._id),
+            "system.quantity": nextQty,
+          });
+        } else {
+          applyItemQuantity(itemData, quantity);
+          itemCreates.push(itemData);
+        }
+        break;
+      }
+
       const lowerName = itemName.toLowerCase();
       const existing = items.find(
         (it) =>
@@ -500,11 +659,94 @@ export function planMutation(actorLike, mutation, opts = {}) {
     }
 
     case "apply_status": {
-      const status = String(payload.status ?? "").trim();
+      const compendiumUuid = getCompendiumUuid(payload.status, payload);
+      const rawStatus = String(payload.status ?? "").trim();
+      const status = rawStatus || compendiumUuid;
       if (status === "") {
         throw new Error("payload.status is required for apply_status");
       }
-      const remove = Boolean(payload.remove);
+      // Support both protocol payload.remove (boolean) and explicit active: false.
+      const remove = Boolean(payload.remove) || payload.active === false;
+
+      if (compendiumUuid !== "" && remove) {
+        let resolvedName = "";
+        if (
+          resolvedCompendium &&
+          resolvedCompendium.uuid === compendiumUuid &&
+          resolvedCompendium.doc
+        ) {
+          const rawDoc =
+            typeof resolvedCompendium.doc.toObject === "function"
+              ? resolvedCompendium.doc.toObject()
+              : resolvedCompendium.doc;
+          resolvedName = String(resolvedCompendium.doc.name ?? rawDoc?.name ?? "")
+            .trim()
+            .toLowerCase();
+        }
+
+        const matchedIds = new Set();
+        for (const ef of effects) {
+          const efId = String(ef?.id ?? ef?._id ?? "").trim();
+          if (efId === "") continue;
+          const source = getDocumentCompendiumSource(ef);
+          const efName = String(ef?.name ?? "").trim().toLowerCase();
+          if (
+            source === compendiumUuid ||
+            (resolvedName !== "" && efName === resolvedName)
+          ) {
+            matchedIds.add(efId);
+          }
+        }
+        for (const id of matchedIds) {
+          effectDeletes.push(id);
+        }
+
+        // Also clean any fallback status flag if the effect was previously
+        // applied while its compendium pack was unavailable.
+        const currentFlagStatuses = toArray(moduleFlags.statuses)
+          .map((s) => String(s ?? "").trim())
+          .filter((s) => s !== "");
+        if (
+          currentFlagStatuses.includes(status) ||
+          currentFlagStatuses.includes(compendiumUuid)
+        ) {
+          const nextStatuses = currentFlagStatuses.filter(
+            (s) => s !== status && s !== compendiumUuid
+          );
+          actorUpdate[`flags.${MODULE_ID}.statuses`] = nextStatuses;
+        }
+        break;
+      }
+
+      if (
+        compendiumUuid !== "" &&
+        !remove &&
+        resolvedCompendium &&
+        resolvedCompendium.uuid === compendiumUuid &&
+        resolvedCompendium.doc
+      ) {
+        const effectData = cloneCompendiumDocumentData(
+          resolvedCompendium.doc,
+          compendiumUuid
+        );
+        const effectNameLower = String(effectData.name ?? "").trim().toLowerCase();
+        const alreadyPresent = effects.some((ef) => {
+          if (getDocumentCompendiumSource(ef) === compendiumUuid) return true;
+          if (
+            effectNameLower !== "" &&
+            String(ef?.name ?? "").trim().toLowerCase() === effectNameLower
+          ) {
+            return true;
+          }
+          return false;
+        });
+
+        if (!alreadyPresent) {
+          effectCreates.push(effectData);
+        }
+        break;
+      }
+
       if (typeof actorLike.toggleStatusEffect === "function" && knownStatusIds.has(status)) {
         statusToggle = { status, active: !remove };
       } else {
@@ -532,22 +774,113 @@ export function planMutation(actorLike, mutation, opts = {}) {
     itemCreates,
     itemUpdates,
     itemDeletes,
+    effectCreates,
+    effectDeletes,
     statusToggle,
   };
 }
 
 /**
  * Applies a protocol mutation to a Foundry Actor (or compatible mock).
- * Embedded item / status operations run before recording the idempotency key
- * in actor flags so a failed operation is never marked as applied.
+ * Embedded item / effect / status operations run before recording the
+ * idempotency key in actor flags so a failed operation is never marked as
+ * applied.
  *
  * @param {object} actor
  * @param {object} mutation
  * @param {object} [opts]
+ * @param {string} [opts.defaultItemType]
+ * @param {Iterable<string>} [opts.knownStatusIds]
+ * @param {(uuid: string) => Promise<object|null>|object|null} [opts.resolveUuid]
+ * @param {(message: string, err?: unknown) => void} [opts.warn]
  * @returns {Promise<{ skipped: boolean, reason?: string, plan?: object }>}
  */
 export async function applyMutation(actor, mutation, opts = {}) {
-  const plan = planMutation(actor, mutation, opts);
+  if (!actor) {
+    throw new Error("actor is required");
+  }
+  if (!isPlainObject(mutation)) {
+    throw new Error("mutation must be an object");
+  }
+
+  const idempotencyKey = String(mutation.idempotency_key ?? "").trim();
+  if (idempotencyKey === "") {
+    throw new Error("mutation.idempotency_key is required");
+  }
+
+  // Short-circuit duplicate idempotency keys before attempting any async
+  // compendium lookups so replayed outbox deliveries stay side-effect free.
+  const appliedKeys = toArray(getModuleFlags(actor).appliedIdempotencyKeys);
+  if (appliedKeys.includes(idempotencyKey)) {
+    return { skipped: true, reason: "already_applied" };
+  }
+
+  let resolvedCompendium = opts.resolvedCompendium ?? null;
+  const payload = isPlainObject(mutation.payload) ? mutation.payload : {};
+
+  if (!resolvedCompendium && typeof opts.resolveUuid === "function") {
+    if (mutation.kind === "grant_item") {
+      const compendiumUuid = getCompendiumUuid(payload.item_ref, payload);
+      if (compendiumUuid !== "") {
+        try {
+          const doc = await opts.resolveUuid(compendiumUuid);
+          if (!doc) {
+            emitWarn(
+              opts,
+              `[${MODULE_ID}] Compendium item ${compendiumUuid} could not be resolved; falling back to generic item.`
+            );
+          } else if (!isFoundryDocumentOfType(doc, "Item")) {
+            emitWarn(
+              opts,
+              `[${MODULE_ID}] Compendium UUID ${compendiumUuid} resolved to ${String(doc.documentName ?? "unknown")} instead of Item; falling back to generic item.`
+            );
+          } else {
+            resolvedCompendium = { uuid: compendiumUuid, doc };
+          }
+        } catch (err) {
+          emitWarn(
+            opts,
+            `[${MODULE_ID}] Failed to resolve compendium item ${compendiumUuid}; falling back to generic item.`,
+            err
+          );
+        }
+      }
+    } else if (mutation.kind === "apply_status") {
+      const compendiumUuid = getCompendiumUuid(payload.status, payload);
+      if (compendiumUuid !== "") {
+        const remove = Boolean(payload.remove) || payload.active === false;
+        try {
+          const doc = await opts.resolveUuid(compendiumUuid);
+          if (!doc) {
+            if (!remove) {
+              emitWarn(
+                opts,
+                `[${MODULE_ID}] Compendium ActiveEffect ${compendiumUuid} could not be resolved; falling back to status toggle/flag.`
+              );
+            }
+          } else if (!isFoundryDocumentOfType(doc, "ActiveEffect")) {
+            emitWarn(
+              opts,
+              `[${MODULE_ID}] Compendium UUID ${compendiumUuid} resolved to ${String(doc.documentName ?? "unknown")} instead of ActiveEffect; falling back to status toggle/flag.`
+            );
+          } else {
+            resolvedCompendium = { uuid: compendiumUuid, doc };
+          }
+        } catch (err) {
+          emitWarn(
+            opts,
+            `[${MODULE_ID}] Failed to resolve compendium ActiveEffect ${compendiumUuid}; falling back to status toggle/flag.`,
+            err
+          );
+        }
+      }
+    }
+  }
+
+  const plan = planMutation(actor, mutation, {
+    ...opts,
+    resolvedCompendium,
+  });
   if (plan.skipped) {
     return { skipped: true, reason: plan.reason };
   }
@@ -560,6 +893,12 @@ export async function applyMutation(actor, mutation, opts = {}) {
   }
   if (plan.itemDeletes.length > 0) {
     await actor.deleteEmbeddedDocuments("Item", plan.itemDeletes);
+  }
+  if (plan.effectCreates.length > 0) {
+    await actor.createEmbeddedDocuments("ActiveEffect", plan.effectCreates);
+  }
+  if (plan.effectDeletes.length > 0) {
+    await actor.deleteEmbeddedDocuments("ActiveEffect", plan.effectDeletes);
   }
   if (plan.statusToggle) {
     await actor.toggleStatusEffect(plan.statusToggle.status, {
