@@ -244,3 +244,85 @@ func TestActorLinkPrimaryResolutionAndDemotion(t *testing.T) {
 		t.Errorf("primary link count = %d, want 1", primaries)
 	}
 }
+
+// TestProjectSnapshotFallsBackToItemRefWhenNameOmitted verifies that
+// grant_item and remove_item mutations carrying item_ref without a name
+// (e.g. from async event rewards) are still reflected in projected inventory
+// and pending item change lists.
+func TestProjectSnapshotFallsBackToItemRefWhenNameOmitted(t *testing.T) {
+	snap := &SheetSnapshot{
+		ExternalActorID: "actor-1",
+		Name:            "Seoni",
+		Inventory: []InventoryItem{
+			{Name: "Compendium.pf2e.equipment-srd.Item.scroll", Quantity: 2},
+		},
+	}
+	proj := ProjectSnapshot(snap, []Mutation{
+		{
+			Kind:    MutationGrantItem,
+			Payload: map[string]any{"item_ref": "Compendium.pf2e.equipment-srd.Item.wand", "quantity": 1},
+			Status:  StatusPending,
+		},
+		{
+			Kind:    MutationRemoveItem,
+			Payload: map[string]any{"item_ref": "Compendium.pf2e.equipment-srd.Item.scroll", "quantity": 1},
+			Status:  StatusDispatched,
+		},
+	})
+	if proj.PendingSyncCount != 2 {
+		t.Fatalf("PendingSyncCount = %d, want 2", proj.PendingSyncCount)
+	}
+	if len(proj.PendingItemAdditions) != 1 || proj.PendingItemAdditions[0].Name != "Compendium.pf2e.equipment-srd.Item.wand" {
+		t.Errorf("PendingItemAdditions = %+v, want item_ref fallback name", proj.PendingItemAdditions)
+	}
+	if len(proj.PendingItemRemovals) != 1 || proj.PendingItemRemovals[0].Name != "Compendium.pf2e.equipment-srd.Item.scroll" {
+		t.Errorf("PendingItemRemovals = %+v, want item_ref fallback name", proj.PendingItemRemovals)
+	}
+	invByName := make(map[string]int64, len(proj.Inventory))
+	for _, it := range proj.Inventory {
+		invByName[it.Name] = it.Quantity
+	}
+	if invByName["Compendium.pf2e.equipment-srd.Item.wand"] != 1 || invByName["Compendium.pf2e.equipment-srd.Item.scroll"] != 1 {
+		t.Errorf("proj.Inventory = %+v, want wand=1 and scroll=1", proj.Inventory)
+	}
+}
+
+// TestExplicitActorLinkExcludesLegacyFallback verifies that once an actor is
+// explicitly linked to a Discord user in vtt_actor_links, the previously linked
+// legacy discord_user_id on vtt_character_snapshots can no longer resolve it.
+func TestExplicitActorLinkExcludesLegacyFallback(t *testing.T) {
+	ctx := context.Background()
+	st := newMemStore()
+	campID := uuid.New()
+
+	_, err := st.UpsertCharacterSnapshot(ctx, SheetSnapshot{
+		CampaignID:      campID,
+		ExternalActorID: "actor-1",
+		DiscordUserID:   "legacy-user",
+		Name:            "Amiri",
+	})
+	if err != nil {
+		t.Fatalf("UpsertCharacterSnapshot: %v", err)
+	}
+
+	// Reassign actor-1 to new-user via explicit vtt_actor_links.
+	if _, err := st.UpsertVTTActorLink(ctx, ActorLink{
+		CampaignID:      campID,
+		ExternalActorID: "actor-1",
+		DiscordUserID:   "new-user",
+		IsPrimary:       true,
+	}); err != nil {
+		t.Fatalf("UpsertVTTActorLink: %v", err)
+	}
+
+	// new-user resolves actor-1.
+	gotNew, err := st.GetCharacterSnapshotByUser(ctx, campID, "new-user")
+	if err != nil || gotNew.ExternalActorID != "actor-1" {
+		t.Fatalf("GetCharacterSnapshotByUser(new-user) = (%v, %v), want actor-1", gotNew, err)
+	}
+
+	// legacy-user must NOT resolve actor-1 via legacy fallback.
+	if gotLegacy, err := st.GetCharacterSnapshotByUser(ctx, campID, "legacy-user"); err != ErrNotFound {
+		t.Fatalf("GetCharacterSnapshotByUser(legacy-user) = (%v, %v), want ErrNotFound", gotLegacy, err)
+	}
+}

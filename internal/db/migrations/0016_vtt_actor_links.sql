@@ -26,3 +26,7 @@ CREATE TABLE IF NOT EXISTS vtt_actor_links (
 
 CREATE INDEX IF NOT EXISTS idx_vtt_actor_links_campaign_user_primary
     ON vtt_actor_links(campaign_id, discord_user_id, is_primary DESC, updated_at DESC);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_vtt_actor_links_one_primary
+    ON vtt_actor_links(campaign_id, discord_user_id)
+    WHERE is_primary;

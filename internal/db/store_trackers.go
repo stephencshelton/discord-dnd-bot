@@ -1065,6 +1065,11 @@ func enqueueTrackerVTTMeterForUserTx(
 			`SELECT external_actor_id
 			 FROM vtt_character_snapshots
 			 WHERE campaign_id = $1 AND discord_user_id = $2
+			   AND NOT EXISTS (
+			     SELECT 1 FROM vtt_actor_links l
+			     WHERE l.campaign_id = vtt_character_snapshots.campaign_id
+			       AND l.external_actor_id = vtt_character_snapshots.external_actor_id
+			   )
 			 ORDER BY synced_at DESC
 			 LIMIT 1`,
 			campaignID, discordUserID).Scan(&externalActorID)

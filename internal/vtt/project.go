@@ -154,12 +154,15 @@ func ProjectSnapshot(snap *SheetSnapshot, pendingMutations []Mutation) *Projecte
 			}
 
 		case MutationGrantItem:
+			ref := payloadString(m.Payload, "item_ref")
 			name := payloadString(m.Payload, "name")
+			if name == "" {
+				name = ref
+			}
 			if name == "" {
 				continue
 			}
 			qty := payloadPositiveInt64(m.Payload, "quantity", 1)
-			ref := payloadString(m.Payload, "item_ref")
 			additions = append(additions, PendingItemChange{
 				Name:    name,
 				Delta:   qty,
@@ -168,12 +171,15 @@ func ProjectSnapshot(snap *SheetSnapshot, pendingMutations []Mutation) *Projecte
 			inventory = applyProjectedItemGrant(inventory, name, qty)
 
 		case MutationRemoveItem:
+			ref := payloadString(m.Payload, "item_ref")
 			name := payloadString(m.Payload, "name")
+			if name == "" {
+				name = ref
+			}
 			if name == "" {
 				continue
 			}
 			qty := payloadPositiveInt64(m.Payload, "quantity", 1)
-			ref := payloadString(m.Payload, "item_ref")
 			removals = append(removals, PendingItemChange{
 				Name:    name,
 				Delta:   -qty,

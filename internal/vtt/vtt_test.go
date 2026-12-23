@@ -87,6 +87,8 @@ func (m *memStore) UpsertCharacterSnapshot(_ context.Context, snap SheetSnapshot
 	if err := ValidateSnapshot(snap); err != nil {
 		return nil, err
 	}
+	snap.DiscordUserID = strings.TrimSpace(snap.DiscordUserID)
+	snap.ActorType = strings.TrimSpace(snap.ActorType)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	k := snapshotKey(snap.CampaignID, snap.ExternalActorID)
@@ -151,6 +153,9 @@ func (m *memStore) GetCharacterSnapshotByUser(_ context.Context, campaignID uuid
 	var best *SheetSnapshot
 	for _, snap := range m.snapshots {
 		if snap.CampaignID == campaignID && snap.DiscordUserID == discordUserID {
+			if _, explicitlyLinked := m.links[snapshotKey(campaignID, snap.ExternalActorID)]; explicitlyLinked {
+				continue
+			}
 			if best == nil || snap.SyncedAt.After(best.SyncedAt) {
 				best = snap
 			}

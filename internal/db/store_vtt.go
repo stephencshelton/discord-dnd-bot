@@ -163,6 +163,8 @@ func (s *Store) UpsertCharacterSnapshot(ctx context.Context, snap vtt.SheetSnaps
 	if err := vtt.ValidateSnapshot(snap); err != nil {
 		return nil, err
 	}
+	snap.DiscordUserID = strings.TrimSpace(snap.DiscordUserID)
+	snap.ActorType = strings.TrimSpace(snap.ActorType)
 	systemJSON, err := json.Marshal(snap.SystemDataPayload())
 	if err != nil {
 		return nil, fmt.Errorf("marshal snapshot system_data: %w", err)
@@ -229,6 +231,11 @@ func (s *Store) GetCharacterSnapshotByUser(ctx context.Context, campaignID uuid.
 		`SELECT `+vttSnapshotCols+`
 		 FROM vtt_character_snapshots
 		 WHERE campaign_id = $1 AND discord_user_id = $2
+		   AND NOT EXISTS (
+		     SELECT 1 FROM vtt_actor_links l
+		     WHERE l.campaign_id = vtt_character_snapshots.campaign_id
+		       AND l.external_actor_id = vtt_character_snapshots.external_actor_id
+		   )
 		 ORDER BY synced_at DESC
 		 LIMIT 1`,
 		campaignID, discordUserID))
