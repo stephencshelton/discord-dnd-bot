@@ -20,11 +20,13 @@ import (
 )
 
 type fakeCopilotStore struct {
-	session *db.CopilotSession
-	camp    *db.Campaign
-	turns   []db.CopilotTurn
-	clocks  []trackers.Clock
-	pcs     []db.PlayerCharacter
+	session      *db.CopilotSession
+	camp         *db.Campaign
+	turns        []db.CopilotTurn
+	clocks       []trackers.Clock
+	pcs          []db.PlayerCharacter
+	vttActors    []vtt.ActorWithLink
+	bridgeTokens []vtt.BridgeToken
 
 	recordedTurns []db.CopilotTurn
 }
@@ -74,6 +76,14 @@ func (f *fakeCopilotStore) GetCharacterSnapshotByUser(_ context.Context, _ uuid.
 
 func (f *fakeCopilotStore) ListCharacterSnapshots(_ context.Context, _ uuid.UUID) ([]vtt.SheetSnapshot, error) {
 	return nil, nil
+}
+
+func (f *fakeCopilotStore) ListVTTActorsWithLinks(_ context.Context, _ uuid.UUID) ([]vtt.ActorWithLink, error) {
+	return f.vttActors, nil
+}
+
+func (f *fakeCopilotStore) ListBridgeTokens(_ context.Context, _ uuid.UUID) ([]vtt.BridgeToken, error) {
+	return f.bridgeTokens, nil
 }
 
 func (f *fakeCopilotStore) ListPendingOutboxByActor(_ context.Context, _ uuid.UUID, _ string) ([]vtt.Mutation, error) {
@@ -732,5 +742,109 @@ func TestHandleCopilotTurnProposePlanAttachesActionPlanCard(t *testing.T) {
 	}
 	if cancelBtn.CustomID != "copilot:cancel:"+gotPlans[0].ID.String() {
 		t.Errorf("cancelBtn.CustomID = %q, want copilot:cancel:%s", cancelBtn.CustomID, gotPlans[0].ID)
+	}
+}
+
+// TestHandleCopilotTurnDMVTTLinkingWorkflow verifies the end-to-end worker loop
+// for DM Copilot VTT actor linking and bridge token minting: calling
+// list_vtt_actors, staging a plan with link_vtt_actor + manage_vtt_token, and
+// rendering the interactive Action Plan Card.
+func TestHandleCopilotTurnDMVTTLinkingWorkflow(t *testing.T) {
+	campID := uuid.New()
+	sessID := uuid.New()
+	st := &fakeCopilotStore{
+		session: &db.CopilotSession{
+			ID:         sessID,
+			CampaignID: campID,
+			GuildID:    "guild-1",
+			ChannelID:  "thread-vtt",
+			UserID:     "dm-1",
+			Role:       db.CopilotRoleDM,
+			Status:     db.CopilotSessionActive,
+			TurnSeq:    1,
+		},
+		camp: &db.Campaign{
+			ID:      campID,
+			GuildID: "guild-1",
+			Name:    "Spore War",
+			System:  "Pathfinder 2e",
+			Config:  json.RawMessage(`{"version":1}`),
+		},
+		pcs: []db.PlayerCharacter{
+			{ID: uuid.New(), CampaignID: campID, Name: "Throk Bloodrend", DiscordUserID: "player-1"},
+		},
+		vttActors: []vtt.ActorWithLink{
+			{Snapshot: vtt.SheetSnapshot{CampaignID: campID, ExternalActorID: "actor-throk", Name: "Throk Bloodrend", ActorType: "character"}},
+		},
+		turns: []db.CopilotTurn{
+			{SessionID: sessID, TurnSeq: 1, Role: db.CopilotTurnRoleUser, Content: "Link Throk and create a bridge token"},
+		},
+	}
+
+	ai := &fakeCopilotAI{
+		responses: []litellm.ChatResult{
+			{
+				FinishReason: "tool_calls",
+				ToolCalls: []litellm.ToolCall{
+					{
+						ID:       "call_list_actors",
+						Type:     "function",
+						Function: litellm.ToolCallFunction{Name: "list_vtt_actors", Arguments: `{}`},
+					},
+				},
+			},
+			{
+				FinishReason: "tool_calls",
+				ToolCalls: []litellm.ToolCall{
+					{
+						ID:   "call_propose_vtt",
+						Type: "function",
+						Function: litellm.ToolCallFunction{
+							Name: "propose_plan",
+							Arguments: `{
+								"summary": "Link Throk Bloodrend and mint Foundry bridge token",
+								"actions": [
+									{"kind": "link_vtt_actor", "params": {"external_actor_id": "actor-throk", "discord_user_id": "player-1", "is_primary": true}},
+									{"kind": "manage_vtt_token", "params": {"operation": "create", "label": "spore-war-eks"}}
+								]
+							}`,
+						},
+					},
+				},
+			},
+			{
+				FinishReason: "stop",
+				Content:      "Ready to link Throk Bloodrend and mint the bridge token — click Approve & Run below.",
+			},
+		},
+	}
+
+	var gotPlans []stagedCopilotPlan
+	raw, _ := json.Marshal(queue.CopilotTurnPayload{
+		SessionID: sessID,
+		GuildID:   "guild-1",
+		ChannelID: "thread-vtt",
+		UserID:    "dm-1",
+		TurnSeq:   1,
+	})
+
+	w := newCopilotTestWorker()
+	if err := w.handleCopilotTurnWithDeps(context.Background(), st, ai, func(_ string, _ string, plans []stagedCopilotPlan) error {
+		gotPlans = plans
+		return nil
+	}, raw); err != nil {
+		t.Fatalf("handleCopilotTurnWithDeps error: %v", err)
+	}
+	if len(gotPlans) != 1 {
+		t.Fatalf("stagedPlans count = %d, want 1", len(gotPlans))
+	}
+	embed, _ := buildCopilotPlanCard(gotPlans[0])
+	for _, want := range []string{
+		"1. Link VTT actor `actor-throk` to <@player-1> (primary)",
+		"2. Mint VTT bridge token **spore-war-eks** (delivered privately)",
+	} {
+		if !strings.Contains(embed.Description, want) {
+			t.Errorf("embed.Description missing %q:\n%s", want, embed.Description)
+		}
 	}
 }

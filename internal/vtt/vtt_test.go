@@ -83,6 +83,18 @@ func (m *memStore) LookupActiveBridgeToken(_ context.Context, tokenHash string) 
 	return &cp, nil
 }
 
+func (m *memStore) ListBridgeTokens(_ context.Context, campaignID uuid.UUID) ([]BridgeToken, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []BridgeToken
+	for _, tok := range m.tokens {
+		if tok.CampaignID == campaignID {
+			out = append(out, *tok)
+		}
+	}
+	return out, nil
+}
+
 func (m *memStore) UpsertCharacterSnapshot(_ context.Context, snap SheetSnapshot) (*SheetSnapshot, error) {
 	if err := ValidateSnapshot(snap); err != nil {
 		return nil, err

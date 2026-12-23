@@ -13,6 +13,7 @@ type Store interface {
 	CreateBridgeToken(ctx context.Context, campaignID uuid.UUID, label, tokenHash string) (*BridgeToken, error)
 	RevokeBridgeToken(ctx context.Context, campaignID, tokenID uuid.UUID) error
 	LookupActiveBridgeToken(ctx context.Context, tokenHash string) (*BridgeToken, error)
+	ListBridgeTokens(ctx context.Context, campaignID uuid.UUID) ([]BridgeToken, error)
 
 	// Character sheet snapshots and actor links.
 	UpsertCharacterSnapshot(ctx context.Context, snap SheetSnapshot) (*SheetSnapshot, error)

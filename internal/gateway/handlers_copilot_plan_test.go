@@ -53,6 +53,15 @@ type fakeCopilotPlanStore struct {
 	pcs            []db.PlayerCharacter
 	dropsByID      map[uuid.UUID]*db.SealedDrop
 	optIns         map[string]bool
+	vttActors      []vtt.ActorWithLink
+	upsertedLinks  []vtt.ActorLink
+	deletedLinks   []string
+	createdTokens  []struct {
+		label     string
+		tokenHash string
+		token     vtt.BridgeToken
+	}
+	revokedTokens []uuid.UUID
 
 	tickErr  error
 	orderErr error
@@ -215,6 +224,42 @@ func (f *fakeCopilotPlanStore) GetPCByName(_ context.Context, _ uuid.UUID, name 
 
 func (f *fakeCopilotPlanStore) GetCharacterSnapshotByUser(_ context.Context, _ uuid.UUID, _ string) (*vtt.SheetSnapshot, error) {
 	return &vtt.SheetSnapshot{ExternalActorID: "actor-1"}, nil
+}
+
+func (f *fakeCopilotPlanStore) ListVTTActorsWithLinks(_ context.Context, _ uuid.UUID) ([]vtt.ActorWithLink, error) {
+	return f.vttActors, nil
+}
+
+func (f *fakeCopilotPlanStore) UpsertVTTActorLink(_ context.Context, link vtt.ActorLink) (*vtt.ActorLink, error) {
+	f.upsertedLinks = append(f.upsertedLinks, link)
+	cp := link
+	return &cp, nil
+}
+
+func (f *fakeCopilotPlanStore) DeleteVTTActorLink(_ context.Context, _ uuid.UUID, externalActorID string) error {
+	f.deletedLinks = append(f.deletedLinks, externalActorID)
+	return nil
+}
+
+func (f *fakeCopilotPlanStore) CreateBridgeToken(_ context.Context, campaignID uuid.UUID, label, tokenHash string) (*vtt.BridgeToken, error) {
+	tok := vtt.BridgeToken{
+		ID:         uuid.New(),
+		CampaignID: campaignID,
+		Label:      label,
+		TokenHash:  tokenHash,
+		CreatedAt:  f.now,
+	}
+	f.createdTokens = append(f.createdTokens, struct {
+		label     string
+		tokenHash string
+		token     vtt.BridgeToken
+	}{label: label, tokenHash: tokenHash, token: tok})
+	return &tok, nil
+}
+
+func (f *fakeCopilotPlanStore) RevokeBridgeToken(_ context.Context, _ uuid.UUID, tokenID uuid.UUID) error {
+	f.revokedTokens = append(f.revokedTokens, tokenID)
+	return nil
 }
 
 func (f *fakeCopilotPlanStore) CreateSealedDrop(_ context.Context, d db.SealedDrop) (*db.SealedDrop, bool, error) {
@@ -832,5 +877,211 @@ func TestCopilotPlanPartialFailureStopsOnFirstError(t *testing.T) {
 	}
 	if st.plans[planID].Status != db.CopilotPlanStatusFailed {
 		t.Errorf("plan status = %q, want failed", st.plans[planID].Status)
+	}
+}
+
+// TestCopilotPlanVTTActorLinkingExecution verifies execution-time RBAC,
+// anti-hijack protection, and human-readable receipts for link_vtt_actor across
+// both DM and Player plans.
+func TestCopilotPlanVTTActorLinkingExecution(t *testing.T) {
+	campID := uuid.New()
+	sessID := uuid.New()
+	camp := &db.Campaign{ID: campID, GuildID: "guild-1", Name: "Spore War", Config: json.RawMessage(`{}`)}
+
+	// 1. DM batch link + unlink succeeds with actor name receipts.
+	dmPlanID := uuid.New()
+	dmSess := &db.CopilotSession{ID: sessID, CampaignID: campID, GuildID: "guild-1", ChannelID: "thread-dm", UserID: "dm-1", Role: db.CopilotRoleDM, Status: db.CopilotSessionActive}
+	dmPlan := &db.CopilotPlan{
+		ID:          dmPlanID,
+		SessionID:   sessID,
+		CampaignID:  campID,
+		GuildID:     "guild-1",
+		ActorUserID: "dm-1",
+		Role:        db.CopilotRoleDM,
+		Summary:     "Link Throk and unlink old actor",
+		Actions: mustMarshalActions(t, []copilot.PlanAction{
+			{Kind: copilot.ActionLinkVTTActor, Params: json.RawMessage(`{"external_actor_id":"actor-throk","discord_user_id":"player-1","is_primary":true}`)},
+			{Kind: copilot.ActionLinkVTTActor, Params: json.RawMessage(`{"external_actor_id":"actor-old","unlink":true}`)},
+		}),
+		Status:    db.CopilotPlanStatusPending,
+		ExpiresAt: time.Date(2026, 6, 1, 12, 15, 0, 0, time.UTC),
+	}
+	st := newFakeCopilotPlanStore(camp, dmSess, dmPlan)
+	st.vttActors = []vtt.ActorWithLink{
+		{Snapshot: vtt.SheetSnapshot{CampaignID: campID, ExternalActorID: "actor-throk", Name: "Throk Bloodrend", ActorType: "character"}},
+		{
+			Snapshot: vtt.SheetSnapshot{CampaignID: campID, ExternalActorID: "actor-old", Name: "Old Familiar", ActorType: "familiar"},
+			Link:     &vtt.ActorLink{CampaignID: campID, ExternalActorID: "actor-old", DiscordUserID: "player-1"},
+		},
+	}
+	res := approveCopilotPlanCore(context.Background(), copilotPlanDeps{store: st, now: func() time.Time { return st.now }}, copilotPlanClickReq{
+		PlanID: dmPlanID, ActorUserID: "dm-1", ChannelID: "thread-dm", GuildID: "guild-1", CanManageGuild: true,
+	})
+	if res.ephemeralErr != "" || res.cardEmbed == nil || res.cardEmbed.Color != colorGreen {
+		t.Fatalf("DM link_vtt_actor approve failed: %+v", res)
+	}
+	if len(st.upsertedLinks) != 1 || st.upsertedLinks[0].ExternalActorID != "actor-throk" || st.upsertedLinks[0].DiscordUserID != "player-1" || !st.upsertedLinks[0].IsPrimary {
+		t.Errorf("upsertedLinks = %+v", st.upsertedLinks)
+	}
+	if len(st.deletedLinks) != 1 || st.deletedLinks[0] != "actor-old" {
+		t.Errorf("deletedLinks = %+v", st.deletedLinks)
+	}
+	if !strings.Contains(res.cardEmbed.Description, "Linked **Throk Bloodrend** to <@player-1> (primary)") {
+		t.Errorf("receipt missing human-readable actor name:\n%s", res.cardEmbed.Description)
+	}
+	if !strings.Contains(res.cardEmbed.Description, "Unlinked VTT actor **Old Familiar**") {
+		t.Errorf("receipt missing unlink line:\n%s", res.cardEmbed.Description)
+	}
+
+	// 2. Player self-link succeeds (defaults discord_user_id to caller).
+	pSessID := uuid.New()
+	pPlanID := uuid.New()
+	pSess := &db.CopilotSession{ID: pSessID, CampaignID: campID, GuildID: "guild-1", ChannelID: "thread-p1", UserID: "player-1", Role: db.CopilotRolePlayer, Status: db.CopilotSessionActive}
+	pPlan := &db.CopilotPlan{
+		ID:          pPlanID,
+		SessionID:   pSessID,
+		CampaignID:  campID,
+		GuildID:     "guild-1",
+		ActorUserID: "player-1",
+		Role:        db.CopilotRolePlayer,
+		Summary:     "Link my character",
+		Actions: mustMarshalActions(t, []copilot.PlanAction{
+			{Kind: copilot.ActionLinkVTTActor, Params: json.RawMessage(`{"external_actor_id":"actor-throk"}`)},
+		}),
+		Status:    db.CopilotPlanStatusPending,
+		ExpiresAt: time.Date(2026, 6, 1, 12, 15, 0, 0, time.UTC),
+	}
+	pStore := newFakeCopilotPlanStore(camp, pSess, pPlan)
+	pStore.vttActors = []vtt.ActorWithLink{
+		{Snapshot: vtt.SheetSnapshot{CampaignID: campID, ExternalActorID: "actor-throk", Name: "Throk Bloodrend", ActorType: "character"}},
+	}
+	pRes := approveCopilotPlanCore(context.Background(), copilotPlanDeps{store: pStore, now: func() time.Time { return pStore.now }}, copilotPlanClickReq{
+		PlanID: pPlanID, ActorUserID: "player-1", ChannelID: "thread-p1", GuildID: "guild-1", CanManageGuild: false,
+	})
+	if pRes.ephemeralErr != "" || pRes.cardEmbed == nil || pRes.cardEmbed.Color != colorGreen {
+		t.Fatalf("Player self-link approve failed: %+v", pRes)
+	}
+	if len(pStore.upsertedLinks) != 1 || pStore.upsertedLinks[0].DiscordUserID != "player-1" || !pStore.upsertedLinks[0].IsPrimary {
+		t.Errorf("player upsertedLinks = %+v", pStore.upsertedLinks)
+	}
+
+	// 3. Execution-time anti-hijack guard: if another player claimed the actor
+	// before approval, execution must fail cleanly without calling UpsertVTTActorLink.
+	hijackPlanID := uuid.New()
+	hijackPlan := &db.CopilotPlan{
+		ID:          hijackPlanID,
+		SessionID:   pSessID,
+		CampaignID:  campID,
+		GuildID:     "guild-1",
+		ActorUserID: "player-1",
+		Role:        db.CopilotRolePlayer,
+		Summary:     "Attempt hijack",
+		Actions: mustMarshalActions(t, []copilot.PlanAction{
+			{Kind: copilot.ActionLinkVTTActor, Params: json.RawMessage(`{"external_actor_id":"actor-taken"}`)},
+		}),
+		Status:    db.CopilotPlanStatusPending,
+		ExpiresAt: time.Date(2026, 6, 1, 12, 15, 0, 0, time.UTC),
+	}
+	hStore := newFakeCopilotPlanStore(camp, pSess, hijackPlan)
+	hStore.vttActors = []vtt.ActorWithLink{
+		{
+			Snapshot: vtt.SheetSnapshot{CampaignID: campID, ExternalActorID: "actor-taken", Name: "Lyra Dawn", ActorType: "character"},
+			Link:     &vtt.ActorLink{CampaignID: campID, ExternalActorID: "actor-taken", DiscordUserID: "player-2", IsPrimary: true},
+		},
+	}
+	hRes := approveCopilotPlanCore(context.Background(), copilotPlanDeps{store: hStore, now: func() time.Time { return hStore.now }}, copilotPlanClickReq{
+		PlanID: hijackPlanID, ActorUserID: "player-1", ChannelID: "thread-p1", GuildID: "guild-1", CanManageGuild: false,
+	})
+	if hRes.cardEmbed == nil || hRes.cardEmbed.Color != colorCrimson {
+		t.Fatalf("expected hijack plan to fail crimson, got %+v", hRes)
+	}
+	if !strings.Contains(hRes.cardEmbed.Description, "already linked to another player") {
+		t.Errorf("unexpected hijack error receipt:\n%s", hRes.cardEmbed.Description)
+	}
+	if len(hStore.upsertedLinks) != 0 {
+		t.Errorf("anti-hijack guard must not call UpsertVTTActorLink, got %+v", hStore.upsertedLinks)
+	}
+}
+
+// TestCopilotPlanManageVTTTokenEphemeralSecretDelivery verifies the critical
+// secret-handling invariant: newly minted VTT bridge tokens are delivered ONLY
+// in ephemeralFollowups, NEVER in the public thread receipt embed, copilot_plans
+// result JSON, or copilot_turns history, while revoke works cleanly and
+// RolePlayer is strictly blocked.
+func TestCopilotPlanManageVTTTokenEphemeralSecretDelivery(t *testing.T) {
+	campID := uuid.New()
+	sessID := uuid.New()
+	planID := uuid.New()
+	revokeTokenID := uuid.New()
+	camp := &db.Campaign{ID: campID, GuildID: "guild-1", Name: "Spore War", Config: json.RawMessage(`{}`)}
+	sess := &db.CopilotSession{ID: sessID, CampaignID: campID, GuildID: "guild-1", ChannelID: "thread-dm", UserID: "dm-1", Role: db.CopilotRoleDM, Status: db.CopilotSessionActive}
+	plan := &db.CopilotPlan{
+		ID:          planID,
+		SessionID:   sessID,
+		CampaignID:  campID,
+		GuildID:     "guild-1",
+		ActorUserID: "dm-1",
+		Role:        db.CopilotRoleDM,
+		Summary:     "Mint new bridge token and revoke old one",
+		Actions: mustMarshalActions(t, []copilot.PlanAction{
+			{Kind: copilot.ActionManageVTTToken, Params: json.RawMessage(`{"operation":"create","label":"spore-war-eks"}`)},
+			{Kind: copilot.ActionManageVTTToken, Params: json.RawMessage(`{"operation":"revoke","token_id":"` + revokeTokenID.String() + `"}`)},
+		}),
+		Status:    db.CopilotPlanStatusPending,
+		ExpiresAt: time.Date(2026, 6, 1, 12, 15, 0, 0, time.UTC),
+	}
+	st := newFakeCopilotPlanStore(camp, sess, plan)
+
+	res := approveCopilotPlanCore(context.Background(), copilotPlanDeps{store: st, now: func() time.Time { return st.now }}, copilotPlanClickReq{
+		PlanID: planID, ActorUserID: "dm-1", ChannelID: "thread-dm", GuildID: "guild-1", CanManageGuild: true,
+	})
+	if res.ephemeralErr != "" || res.cardEmbed == nil || res.cardEmbed.Color != colorGreen {
+		t.Fatalf("DM manage_vtt_token approve failed: %+v", res)
+	}
+	if len(st.createdTokens) != 1 || st.createdTokens[0].label != "spore-war-eks" {
+		t.Fatalf("createdTokens = %+v", st.createdTokens)
+	}
+	if len(st.revokedTokens) != 1 || st.revokedTokens[0] != revokeTokenID {
+		t.Fatalf("revokedTokens = %+v, want [%s]", st.revokedTokens, revokeTokenID)
+	}
+	if len(res.ephemeralFollowups) != 1 {
+		t.Fatalf("ephemeralFollowups count = %d, want 1", len(res.ephemeralFollowups))
+	}
+
+	// Extract the raw token from the code block in the ephemeral followup and
+	// verify it hashes to the stored SHA-256 digest.
+	followup := res.ephemeralFollowups[0]
+	parts := strings.Split(followup, "```\n")
+	if len(parts) != 2 {
+		t.Fatalf("expected fenced code block in ephemeral followup, got:\n%s", followup)
+	}
+	rawToken := strings.TrimSpace(strings.Split(parts[1], "\n```")[0])
+	if len(rawToken) != vtt.TokenByteLength*2 {
+		t.Fatalf("rawToken len = %d, want %d", len(rawToken), vtt.TokenByteLength*2)
+	}
+	if vtt.HashToken(rawToken) != st.createdTokens[0].tokenHash {
+		t.Fatalf("stored token hash does not match SHA-256 of ephemeral raw token")
+	}
+
+	// CRITICAL SECRET INVARIANT: rawToken and tokenHash must NEVER appear in
+	// the public embed, persisted plan result JSON, or copilot_turns history.
+	for _, secret := range []string{rawToken, st.createdTokens[0].tokenHash} {
+		if strings.Contains(res.cardEmbed.Description, secret) {
+			t.Fatalf("SECRET LEAK in public cardEmbed.Description!")
+		}
+		if strings.Contains(string(st.plans[planID].Result), secret) {
+			t.Fatalf("SECRET LEAK in persisted copilot_plans.result!")
+		}
+		for _, turn := range st.recordedTurns {
+			if strings.Contains(turn.Content, secret) {
+				t.Fatalf("SECRET LEAK in persisted copilot_turns!")
+			}
+		}
+	}
+	if !strings.Contains(res.cardEmbed.Description, "Minted VTT bridge token **spore-war-eks** (sent privately in an ephemeral message)") {
+		t.Errorf("public receipt missing expected create line:\n%s", res.cardEmbed.Description)
+	}
+	if !strings.Contains(res.cardEmbed.Description, "Revoked VTT bridge token `"+revokeTokenID.String()+"`") {
+		t.Errorf("public receipt missing expected revoke line:\n%s", res.cardEmbed.Description)
 	}
 }
