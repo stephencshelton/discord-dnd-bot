@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/config"
@@ -51,6 +52,9 @@ const (
 	// broadcast from modular grounded inputs (#51), routing to DM review or
 	// publishing to Discord + optional outbound webhook idempotently per window.
 	JobGenerateBroadcast JobType = "generate_broadcast"
+	// JobCopilotTurn: execute one conversational /copilot tool-calling turn
+	// (#105) in the worker so the gateway never blocks on slow LLM tool loops.
+	JobCopilotTurn JobType = "copilot_turn"
 )
 
 // Job is a unit of asynchronous work. Payload is type-specific JSON.
@@ -146,6 +150,18 @@ type GenerateBroadcastPayload struct {
 	ChannelID  string `json:"channel_id,omitempty"`
 	WindowKey  string `json:"window_key"`
 	Force      bool   `json:"force,omitempty"`
+}
+
+// CopilotTurnPayload requests worker execution of one /copilot turn (#105).
+// (SessionID, TurnSeq) uniquely identifies the turn so at-least-once Redis
+// retries never post duplicate replies to Discord.
+type CopilotTurnPayload struct {
+	SessionID uuid.UUID `json:"session_id"`
+	GuildID   string    `json:"guild_id"`
+	ChannelID string    `json:"channel_id"`
+	UserID    string    `json:"user_id"`
+	TurnSeq   int       `json:"turn_seq"`
+	AutoReset bool      `json:"auto_reset,omitempty"`
 }
 
 const (

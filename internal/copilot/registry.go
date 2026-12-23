@@ -51,6 +51,16 @@ type Registry struct {
 // NewRegistry constructs a Registry wired to store with all built-in read and
 // plan-staging tools. If nowFn is nil, time.Now is used.
 func NewRegistry(store Store, nowFn func() time.Time) *Registry {
+	r := NewReadOnlyRegistry(store, nowFn)
+	r.registerPlanTools()
+	return r
+}
+
+// NewReadOnlyRegistry constructs a Registry wired to store with only the
+// read-only inspection tools registered (omitting propose_plan). Used by the
+// read-only copilot runtime (#105) so mutations cannot be staged or executed
+// until confirmation cards are wired.
+func NewReadOnlyRegistry(store Store, nowFn func() time.Time) *Registry {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
@@ -60,7 +70,6 @@ func NewRegistry(store Store, nowFn func() time.Time) *Registry {
 		byKey: make(map[string]ToolSpec),
 	}
 	r.registerReadTools()
-	r.registerPlanTools()
 	return r
 }
 

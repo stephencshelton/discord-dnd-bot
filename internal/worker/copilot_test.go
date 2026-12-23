@@ -1,0 +1,480 @@
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+
+	"github.com/stephencshelton/discord-dnd-bot/internal/config"
+	"github.com/stephencshelton/discord-dnd-bot/internal/copilot"
+	"github.com/stephencshelton/discord-dnd-bot/internal/db"
+	"github.com/stephencshelton/discord-dnd-bot/internal/litellm"
+	"github.com/stephencshelton/discord-dnd-bot/internal/queue"
+	"github.com/stephencshelton/discord-dnd-bot/internal/trackers"
+	"github.com/stephencshelton/discord-dnd-bot/internal/vtt"
+)
+
+type fakeCopilotStore struct {
+	session *db.CopilotSession
+	camp    *db.Campaign
+	turns   []db.CopilotTurn
+	clocks  []trackers.Clock
+	pcs     []db.PlayerCharacter
+
+	recordedTurns []db.CopilotTurn
+}
+
+func (f *fakeCopilotStore) GetCopilotSession(_ context.Context, id uuid.UUID) (*db.CopilotSession, error) {
+	if f.session == nil || f.session.ID != id {
+		return nil, db.ErrNotFound
+	}
+	cp := *f.session
+	return &cp, nil
+}
+
+func (f *fakeCopilotStore) LoadRecentCopilotTurns(_ context.Context, _ uuid.UUID, afterResetSeq, limit int) ([]db.CopilotTurn, error) {
+	var out []db.CopilotTurn
+	for _, t := range f.turns {
+		if t.TurnSeq > afterResetSeq {
+			out = append(out, t)
+		}
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out, nil
+}
+
+func (f *fakeCopilotStore) RecordCopilotTurn(_ context.Context, turn db.CopilotTurn) error {
+	f.recordedTurns = append(f.recordedTurns, turn)
+	f.turns = append(f.turns, turn)
+	return nil
+}
+
+func (f *fakeCopilotStore) GetCampaign(_ context.Context, id uuid.UUID) (*db.Campaign, error) {
+	if f.camp == nil || f.camp.ID != id {
+		return nil, db.ErrNotFound
+	}
+	cp := *f.camp
+	return &cp, nil
+}
+
+func (f *fakeCopilotStore) ListPCs(_ context.Context, _ uuid.UUID) ([]db.PlayerCharacter, error) {
+	return f.pcs, nil
+}
+
+func (f *fakeCopilotStore) GetCharacterSnapshotByUser(_ context.Context, _ uuid.UUID, _ string) (*vtt.SheetSnapshot, error) {
+	return nil, db.ErrNotFound
+}
+
+func (f *fakeCopilotStore) ListCharacterSnapshots(_ context.Context, _ uuid.UUID) ([]vtt.SheetSnapshot, error) {
+	return nil, nil
+}
+
+func (f *fakeCopilotStore) ListClocks(_ context.Context, _ uuid.UUID, includeDMOnly bool) ([]trackers.Clock, error) {
+	var out []trackers.Clock
+	for _, c := range f.clocks {
+		if !includeDMOnly && c.Visibility == trackers.VisibilityDMOnly {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out, nil
+}
+
+func (f *fakeCopilotStore) ListCharacterTrackers(_ context.Context, _ uuid.UUID, _ *uuid.UUID) ([]trackers.CharacterTracker, error) {
+	return nil, nil
+}
+
+func (f *fakeCopilotStore) ListClaimableDropsForUser(_ context.Context, _ uuid.UUID, _ string, _ int) ([]db.SealedDrop, error) {
+	return nil, nil
+}
+
+func (f *fakeCopilotStore) ListPlayerDropOptIns(_ context.Context, _ uuid.UUID, _ string) ([]db.PlayerDropOptIn, error) {
+	return nil, nil
+}
+
+func (f *fakeCopilotStore) ListOfferedEventInvitesForUser(_ context.Context, _ uuid.UUID, _ string, _ int) ([]db.EventInvite, error) {
+	return nil, nil
+}
+
+func (f *fakeCopilotStore) ListPendingEventInvites(_ context.Context, _ uuid.UUID, _ int) ([]db.EventInvite, error) {
+	return nil, nil
+}
+
+func (f *fakeCopilotStore) ListAsyncEvents(_ context.Context, _ uuid.UUID, _ string, _ int) ([]db.AsyncEvent, error) {
+	return nil, nil
+}
+
+func (f *fakeCopilotStore) ListAllWorldEntities(_ context.Context, _ uuid.UUID) ([]db.WorldEntity, error) {
+	return nil, nil
+}
+
+func (f *fakeCopilotStore) ListWorldFronts(_ context.Context, _ uuid.UUID) ([]db.WorldFront, error) {
+	return nil, nil
+}
+
+func (f *fakeCopilotStore) ListPendingProposalsForCampaign(_ context.Context, _ uuid.UUID) ([]db.StateProposal, error) {
+	return nil, nil
+}
+
+func (f *fakeCopilotStore) CreateCopilotPlan(_ context.Context, plan db.CopilotPlan) (*db.CopilotPlan, error) {
+	return &plan, nil
+}
+
+type fakeCopilotAI struct {
+	calls []struct {
+		model     string
+		msgs      []litellm.Message
+		tools     []litellm.Tool
+		maxTokens int
+	}
+	responses []litellm.ChatResult
+}
+
+func (f *fakeCopilotAI) ChatWithTools(_ context.Context, model string, msgs []litellm.Message, tools []litellm.Tool, maxTokens int) (litellm.ChatResult, error) {
+	cpMsgs := make([]litellm.Message, len(msgs))
+	copy(cpMsgs, msgs)
+	cpTools := make([]litellm.Tool, len(tools))
+	copy(cpTools, tools)
+	f.calls = append(f.calls, struct {
+		model     string
+		msgs      []litellm.Message
+		tools     []litellm.Tool
+		maxTokens int
+	}{model: model, msgs: cpMsgs, tools: cpTools, maxTokens: maxTokens})
+
+	idx := len(f.calls) - 1
+	if idx < len(f.responses) {
+		return f.responses[idx], nil
+	}
+	return litellm.ChatResult{Content: "fallback reply", FinishReason: "stop"}, nil
+}
+
+func newCopilotTestWorker() *Worker {
+	w := newTestWorker()
+	w.cfg.LiteLLM = config.LiteLLMConfig{
+		ChatModel:        "chat-default",
+		CopilotModel:     "copilot-pro",
+		CopilotMaxTokens: 6000,
+	}
+	return w
+}
+
+// TestHandleCopilotTurnToolLoopPreservesMetadataAndIsReadOnly verifies that the
+// tool-calling loop continues on len(ToolCalls) > 0 regardless of FinishReason,
+// preserves ExtraContent/ProviderSpecificFields, keeps tool messages ephemeral,
+// exposes only read-only tools (no propose_plan), and appends the auto-reset
+// footer to the posted message only.
+func TestHandleCopilotTurnToolLoopPreservesMetadataAndIsReadOnly(t *testing.T) {
+	campID := uuid.New()
+	sessID := uuid.New()
+	st := &fakeCopilotStore{
+		session: &db.CopilotSession{
+			ID:         sessID,
+			CampaignID: campID,
+			GuildID:    "guild-1",
+			ChannelID:  "thread-1",
+			UserID:     "dm-1",
+			Role:       db.CopilotRoleDM,
+			Status:     db.CopilotSessionActive,
+			TurnSeq:    1,
+		},
+		camp: &db.Campaign{
+			ID:      campID,
+			GuildID: "guild-1",
+			Name:    "Iron Frontier",
+			System:  "D&D 5e",
+			Config:  json.RawMessage(`{}`),
+		},
+		turns: []db.CopilotTurn{
+			{SessionID: sessID, TurnSeq: 1, Role: db.CopilotTurnRoleUser, Content: "What clocks are active?"},
+		},
+		clocks: []trackers.Clock{
+			{Key: "heat", Label: "City Heat", CurrentValue: 3, MaxValue: 6, Visibility: trackers.VisibilityDMOnly},
+		},
+	}
+
+	extra := json.RawMessage(`{"google":{"thought_signature":"sig-xyz"}}`)
+	prov := json.RawMessage(`{"trace_id":"t-123"}`)
+	ai := &fakeCopilotAI{
+		responses: []litellm.ChatResult{
+			{
+				// Deliberately FinishReason="stop" with ToolCalls non-empty to
+				// prove the loop does NOT gate solely on FinishReason=="tool_calls".
+				FinishReason: "stop",
+				ToolCalls: []litellm.ToolCall{
+					{
+						ID:                     "call_1",
+						Type:                   "function",
+						Function:               litellm.ToolCallFunction{Name: "list_clocks_and_meters", Arguments: `{}`},
+						ExtraContent:           extra,
+						ProviderSpecificFields: prov,
+					},
+				},
+			},
+			{
+				FinishReason: "stop",
+				Content:      "City Heat is currently at 3/6.",
+			},
+		},
+	}
+
+	var posted []string
+	postFn := func(channelID, content string) error {
+		if channelID != "thread-1" {
+			t.Errorf("post channelID = %q, want thread-1", channelID)
+		}
+		posted = append(posted, content)
+		return nil
+	}
+
+	raw, _ := json.Marshal(queue.CopilotTurnPayload{
+		SessionID: sessID,
+		GuildID:   "guild-1",
+		ChannelID: "thread-1",
+		UserID:    "dm-1",
+		TurnSeq:   1,
+		AutoReset: true,
+	})
+
+	w := newCopilotTestWorker()
+	if err := w.handleCopilotTurnWithDeps(context.Background(), st, ai, postFn, raw); err != nil {
+		t.Fatalf("handleCopilotTurnWithDeps unexpected error: %v", err)
+	}
+
+	if len(ai.calls) != 2 {
+		t.Fatalf("ChatWithTools call count = %d, want 2", len(ai.calls))
+	}
+	if ai.calls[0].model != "copilot-pro" || ai.calls[0].maxTokens != 6000 {
+		t.Errorf("call[0] model=%q maxTokens=%d, want copilot-pro/6000", ai.calls[0].model, ai.calls[0].maxTokens)
+	}
+	for _, tool := range ai.calls[0].tools {
+		if tool.Function.Name == "propose_plan" {
+			t.Fatalf("PR 2 read-only runtime must not expose propose_plan")
+		}
+	}
+
+	// Verify second call carries the echoed assistant ToolCall with opaque metadata
+	// and the ephemeral role="tool" message containing the live clock data.
+	secondMsgs := ai.calls[1].msgs
+	if len(secondMsgs) < 4 {
+		t.Fatalf("second call messages = %d, want >= 4", len(secondMsgs))
+	}
+	assistantCallMsg := secondMsgs[len(secondMsgs)-2]
+	toolResultMsg := secondMsgs[len(secondMsgs)-1]
+	if assistantCallMsg.Role != "assistant" || len(assistantCallMsg.ToolCalls) != 1 {
+		t.Fatalf("unexpected echoed assistant tool-call message: %+v", assistantCallMsg)
+	}
+	if string(assistantCallMsg.ToolCalls[0].ExtraContent) != string(extra) {
+		t.Errorf("ExtraContent = %s, want %s", assistantCallMsg.ToolCalls[0].ExtraContent, extra)
+	}
+	if string(assistantCallMsg.ToolCalls[0].ProviderSpecificFields) != string(prov) {
+		t.Errorf("ProviderSpecificFields = %s, want %s", assistantCallMsg.ToolCalls[0].ProviderSpecificFields, prov)
+	}
+	if toolResultMsg.Role != "tool" || toolResultMsg.ToolCallID != "call_1" || !strings.Contains(toolResultMsg.Content, "City Heat") {
+		t.Errorf("unexpected tool result message: %+v", toolResultMsg)
+	}
+
+	// Only the final assistant reply is persisted (never tool calls/results, never auto-reset footer).
+	if len(st.recordedTurns) != 1 {
+		t.Fatalf("recordedTurns = %d, want 1", len(st.recordedTurns))
+	}
+	if st.recordedTurns[0].Role != db.CopilotTurnRoleAssistant || st.recordedTurns[0].TurnSeq != 1 {
+		t.Errorf("recorded turn = %+v, want assistant seq=1", st.recordedTurns[0])
+	}
+	if strings.Contains(st.recordedTurns[0].Content, "idle timeout") {
+		t.Errorf("auto-reset footer should not be persisted in copilot_turns: %q", st.recordedTurns[0].Content)
+	}
+
+	// Posted Discord reply includes both the answer and the subtle idle-reset footer.
+	if len(posted) != 1 || !strings.Contains(posted[0], "City Heat is currently at 3/6.") || !strings.Contains(posted[0], "Started a fresh context window after idle timeout.") {
+		t.Errorf("unexpected posted messages: %+v", posted)
+	}
+}
+
+// TestHandleCopilotTurnIdempotentRetrySkipsDuplicatePost verifies that an
+// at-least-once Redis redelivery for a turn_seq that already has an assistant
+// row returns nil without invoking the model or posting a duplicate message.
+func TestHandleCopilotTurnIdempotentRetrySkipsDuplicatePost(t *testing.T) {
+	campID := uuid.New()
+	sessID := uuid.New()
+	st := &fakeCopilotStore{
+		session: &db.CopilotSession{
+			ID:         sessID,
+			CampaignID: campID,
+			GuildID:    "guild-1",
+			ChannelID:  "thread-1",
+			UserID:     "player-1",
+			Role:       db.CopilotRolePlayer,
+			Status:     db.CopilotSessionActive,
+			TurnSeq:    2,
+		},
+		camp: &db.Campaign{ID: campID, Name: "Test", Config: json.RawMessage(`{}`)},
+		turns: []db.CopilotTurn{
+			{SessionID: sessID, TurnSeq: 2, Role: db.CopilotTurnRoleUser, Content: "Hello"},
+			{SessionID: sessID, TurnSeq: 2, Role: db.CopilotTurnRoleAssistant, Content: "Already answered"},
+		},
+	}
+	ai := &fakeCopilotAI{}
+	postCount := 0
+	raw, _ := json.Marshal(queue.CopilotTurnPayload{
+		SessionID: sessID, GuildID: "guild-1", ChannelID: "thread-1", UserID: "player-1", TurnSeq: 2,
+	})
+
+	w := newCopilotTestWorker()
+	if err := w.handleCopilotTurnWithDeps(context.Background(), st, ai, func(string, string) error {
+		postCount++
+		return nil
+	}, raw); err != nil {
+		t.Fatalf("unexpected error on duplicate turn: %v", err)
+	}
+	if len(ai.calls) != 0 || postCount != 0 {
+		t.Fatalf("duplicate turn invoked ai=%d posts=%d, want 0/0", len(ai.calls), postCount)
+	}
+}
+
+// TestHandleCopilotTurnClosedSessionNoOp ensures jobs arriving after a session
+// is closed return nil cleanly without calling the model or posting.
+func TestHandleCopilotTurnClosedSessionNoOp(t *testing.T) {
+	sessID := uuid.New()
+	st := &fakeCopilotStore{
+		session: &db.CopilotSession{ID: sessID, Status: db.CopilotSessionClosed},
+	}
+	ai := &fakeCopilotAI{}
+	postCount := 0
+	raw, _ := json.Marshal(queue.CopilotTurnPayload{
+		SessionID: sessID, GuildID: "guild-1", ChannelID: "thread-1", UserID: "player-1", TurnSeq: 1,
+	})
+
+	w := newCopilotTestWorker()
+	if err := w.handleCopilotTurnWithDeps(context.Background(), st, ai, func(string, string) error {
+		postCount++
+		return nil
+	}, raw); err != nil {
+		t.Fatalf("unexpected error on closed session: %v", err)
+	}
+	if len(ai.calls) != 0 || postCount != 0 {
+		t.Fatalf("closed session invoked ai=%d posts=%d, want 0/0", len(ai.calls), postCount)
+	}
+}
+
+// TestHandleCopilotTurnMaxToolStepsForcesSynthesis verifies that if the model
+// requests tool calls for all copilot.MaxToolSteps iterations, the worker runs
+// one final synthesis call with tools=nil and posts the resulting reply.
+func TestHandleCopilotTurnMaxToolStepsForcesSynthesis(t *testing.T) {
+	campID := uuid.New()
+	sessID := uuid.New()
+	st := &fakeCopilotStore{
+		session: &db.CopilotSession{
+			ID:         sessID,
+			CampaignID: campID,
+			GuildID:    "guild-1",
+			ChannelID:  "thread-1",
+			UserID:     "player-1",
+			Role:       db.CopilotRolePlayer,
+			Status:     db.CopilotSessionActive,
+			TurnSeq:    1,
+		},
+		camp:  &db.Campaign{ID: campID, Name: "Test", Config: json.RawMessage(`{}`)},
+		turns: []db.CopilotTurn{{SessionID: sessID, TurnSeq: 1, Role: db.CopilotTurnRoleUser, Content: "Loop test"}},
+	}
+
+	responses := make([]litellm.ChatResult, 0, copilot.MaxToolSteps+1)
+	for i := 0; i < copilot.MaxToolSteps; i++ {
+		responses = append(responses, litellm.ChatResult{
+			FinishReason: "tool_calls",
+			ToolCalls: []litellm.ToolCall{
+				{ID: "c", Type: "function", Function: litellm.ToolCallFunction{Name: "get_my_drops", Arguments: `{}`}},
+			},
+		})
+	}
+	responses = append(responses, litellm.ChatResult{
+		FinishReason: "stop",
+		Content:      "Synthesized final answer.",
+	})
+	ai := &fakeCopilotAI{responses: responses}
+
+	var posted string
+	raw, _ := json.Marshal(queue.CopilotTurnPayload{
+		SessionID: sessID, GuildID: "guild-1", ChannelID: "thread-1", UserID: "player-1", TurnSeq: 1,
+	})
+
+	w := newCopilotTestWorker()
+	if err := w.handleCopilotTurnWithDeps(context.Background(), st, ai, func(_ string, content string) error {
+		posted = content
+		return nil
+	}, raw); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if len(ai.calls) != copilot.MaxToolSteps+1 {
+		t.Fatalf("ChatWithTools calls = %d, want %d", len(ai.calls), copilot.MaxToolSteps+1)
+	}
+	lastCall := ai.calls[len(ai.calls)-1]
+	if len(lastCall.tools) != 0 {
+		t.Errorf("final synthesis call passed %d tools, want 0 (tools=nil)", len(lastCall.tools))
+	}
+	if posted != "Synthesized final answer." {
+		t.Errorf("posted = %q, want synthesized final answer", posted)
+	}
+}
+
+// TestHandleCopilotTurnInvalidPayloadIsPermanent verifies malformed or
+// incomplete job payloads fail with queue.Permanent so Redis retries do not
+// loop on bad input.
+func TestHandleCopilotTurnInvalidPayloadIsPermanent(t *testing.T) {
+	w := newCopilotTestWorker()
+	st := &fakeCopilotStore{}
+	ai := &fakeCopilotAI{}
+	post := func(string, string) error { return nil }
+
+	badPayloads := []string{
+		`{not-json`,
+		`{"turn_seq":1,"channel_id":"c"}`,
+		`{"session_id":"` + uuid.New().String() + `","turn_seq":0,"channel_id":"c"}`,
+		`{"session_id":"` + uuid.New().String() + `","turn_seq":1,"channel_id":""}`,
+	}
+	for _, raw := range badPayloads {
+		err := w.handleCopilotTurnWithDeps(context.Background(), st, ai, post, json.RawMessage(raw))
+		if !queue.IsPermanent(err) {
+			t.Errorf("payload %s: err = %v, want queue.Permanent", raw, err)
+		}
+	}
+}
+
+// TestBuildCopilotMessagesTrimsOldestFirstAndCapsPerTurn verifies that history
+// respects both copilot.MaxStoredReplyRunes per turn and copilot.MaxHistoryRunes
+// total by dropping oldest turns first while keeping the newest turn.
+func TestBuildCopilotMessagesTrimsOldestFirstAndCapsPerTurn(t *testing.T) {
+	// 15 turns * 3000 runes = 45,000 runes > MaxHistoryRunes (32,000).
+	// Expect the newest 10 turns (30,000 runes) to remain and oldest 5 dropped.
+	var turns []db.CopilotTurn
+	for i := 1; i <= 15; i++ {
+		turns = append(turns, db.CopilotTurn{
+			TurnSeq: i,
+			Role:    db.CopilotTurnRoleUser,
+			Content: strings.Repeat("a", copilot.MaxStoredReplyRunes+500),
+		})
+	}
+
+	msgs := buildCopilotMessages("sys", turns)
+	if len(msgs) != 1+10 {
+		t.Fatalf("len(msgs) = %d, want 11 (1 system + 10 newest turns)", len(msgs))
+	}
+	totalHistoryRunes := 0
+	for _, m := range msgs[1:] {
+		n := utf8.RuneCountInString(m.Content)
+		if n > copilot.MaxStoredReplyRunes {
+			t.Errorf("turn rune count = %d, want <= %d", n, copilot.MaxStoredReplyRunes)
+		}
+		totalHistoryRunes += n
+	}
+	if totalHistoryRunes > copilot.MaxHistoryRunes {
+		t.Errorf("total history runes = %d, want <= %d", totalHistoryRunes, copilot.MaxHistoryRunes)
+	}
+}

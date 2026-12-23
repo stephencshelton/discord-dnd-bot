@@ -708,6 +708,40 @@ func allCommandSpecs() []commandSpec {
 				},
 			},
 		}},
+
+		{dm: true, def: discord.SlashCommandCreate{
+			Name:        "copilot",
+			Description: "Start or manage a conversational DM Copilot or Player Concierge session",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "start",
+					Description: "Start a private copilot thread (or DM concierge session)",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{
+							Name:        "mode",
+							Description: "Session mode (default: player; dm requires Manage Server in a guild)",
+							Choices: []discord.ApplicationCommandOptionChoiceString{
+								{Name: "Player Concierge", Value: "player"},
+								{Name: "DM Copilot", Value: "dm"},
+							},
+						},
+						discord.ApplicationCommandOptionString{
+							Name:         "persona",
+							Description:  "Optional campaign pack persona key for player mode",
+							Autocomplete: true,
+						},
+					},
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "reset",
+					Description: "Clear conversation history for the active copilot session in this channel",
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "close",
+					Description: "Close the active copilot session in this channel",
+				},
+			},
+		}},
 	}
 }
 

@@ -60,6 +60,10 @@ func (g *Gateway) handleMessageCreate(e *events.MessageCreate) {
 	isDM := e.GuildID == nil
 	var guildID string
 	if isDM {
+		// Active DM /copilot sessions take precedence over stateless DM chat.
+		if g.handleCopilotDMMessage(ctx, e) {
+			return
+		}
 		var allowed bool
 		guildID, allowed = g.directMessageGuildID(ctx, authorID)
 		if !allowed {
