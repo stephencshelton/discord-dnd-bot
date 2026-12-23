@@ -44,6 +44,24 @@ const (
 	// eventListLimit caps how many recent events /event list renders per reply.
 	eventListLimit = 10
 
+	// eventListOfferedInvitesLimit caps how many pending offered invitations
+	// /event list fetches per player so the Pending Invitations field stays compact.
+	eventListOfferedInvitesLimit = 5
+
+	// maxEventListOfferButtons caps how many offered invitations receive inline
+	// Accept / Decline buttons on Action Row 2 of /event list (2 offers x 2
+	// buttons = 4 buttons, staying strictly inside Discord's 5-button-per-row cap).
+	maxEventListOfferButtons = 2
+
+	// maxEventListOfferHookRunes bounds each offered invitation's hook note preview
+	// inside /event list so each bullet stays scannable.
+	maxEventListOfferHookRunes = 100
+
+	// maxInviteReviewDescRunes bounds each event's 1-line premise preview in
+	// /event roll-invites so 4 pending invites stay well within Discord's 6000-char
+	// aggregate embed budget alongside session hook notes.
+	maxInviteReviewDescRunes = 160
+
 	// eventInviteListLimit caps how many pending event invites are fetched per
 	// review card refresh so the total pending count stays bounded.
 	eventInviteListLimit = 20
@@ -538,8 +556,12 @@ func (g *Gateway) loadEventListView(ctx context.Context, guildID, userID string,
 			}
 		}
 	}
+	var offeredInvites []db.EventInvite
+	if invites, ierr := g.store.ListOfferedEventInvitesForUser(ctx, camp.ID, userID, eventListOfferedInvitesLimit); ierr == nil {
+		offeredInvites = invites
+	}
 	sheetStatus := formatCompactSheetStatus(snap, downtimeMeter, pack.DowntimeBudget)
-	embed, components := buildEventListView(camp.Name, pack, recent, sheetStatus, isDM)
+	embed, components := buildEventListView(camp.Name, pack, recent, offeredInvites, sheetStatus, isDM)
 	return embed, components, "", nil
 }
 
@@ -921,14 +943,18 @@ func formatUnknownEventType(got string, defs map[string]campaignpack.EventTypeSp
 	return fmt.Sprintf("Unknown event type `%s`. Available event types: %s.", got, strings.Join(keys, ", "))
 }
 
-// buildEventListView renders the player's Character Status, Active & Recent
-// Events, and Available Downtime catalog as an indigo embed paired with an
-// Inspect select menu (omitted when 0 activities are visible) (#93).
-// Non-DMs do not see dm_only events; DMs see them tagged with 🔒.
+// buildEventListView renders the player's Character Status, Pending Invitations
+// (when offered dm_only invites await their response), Active & Recent Events,
+// and Available Downtime catalog as an indigo embed paired with an Inspect
+// select menu (omitted when 0 activities are visible) and optional Accept /
+// Decline buttons for up to maxEventListOfferButtons pending offers (#93, #102).
+// Available Downtime lists only player-startable activities; DMs see dm_only
+// events in a separate "🔒 Invite-Only Events (DM)" field.
 func buildEventListView(
 	campaignName string,
 	pack *campaignpack.Pack,
 	recent []db.AsyncEvent,
+	offeredInvites []db.EventInvite,
 	sheetStatus string,
 	isDM bool,
 ) (discord.Embed, []discord.LayoutComponent) {
@@ -947,6 +973,23 @@ func buildEventListView(
 			Value:  status,
 			Inline: boolPtr(false),
 		})
+	}
+
+	if len(offeredInvites) > 0 {
+		inviteLines := make([]string, 0, len(offeredInvites))
+		for _, inv := range offeredInvites {
+			label := eventTypeLabel(pack, inv.EventTypeKey)
+			parts := []string{fmt.Sprintf("✨ **%s**", label)}
+			if note := strings.TrimSpace(inv.HookNote); note != "" {
+				collapsed := strings.Join(strings.Fields(note), " ")
+				parts = append(parts, "*"+discordfmt.Truncate(collapsed, maxEventListOfferHookRunes)+"*")
+			}
+			if !inv.CreatedAt.IsZero() {
+				parts = append(parts, fmt.Sprintf("<t:%d:R>", inv.CreatedAt.Unix()))
+			}
+			inviteLines = append(inviteLines, "• "+strings.Join(parts, " · "))
+		}
+		fields = append(fields, chunkLinesIntoFields("📬 Pending Invitations", inviteLines)...)
 	}
 
 	if len(recent) == 0 {
@@ -987,9 +1030,11 @@ func buildEventListView(
 		fields = append(fields, chunkLinesIntoFields("Active & Recent Events", lines)...)
 	}
 
-	visibleKeys := sortedVisibleEventKeys(pack, isDM)
+	playerKeys, dmOnlyKeys := partitionVisibleEventKeys(pack, isDM)
 	var components []discord.LayoutComponent
-	if len(visibleKeys) == 0 {
+	opts := make([]discord.StringSelectMenuOption, 0, min(len(playerKeys)+len(dmOnlyKeys), maxDiscordSelectOptions))
+
+	if len(playerKeys) == 0 {
 		emptyMsg := "*(none available)*"
 		if pack == nil || len(pack.Events) == 0 {
 			emptyMsg = "*(none configured in campaign pack)*"
@@ -1000,40 +1045,76 @@ func buildEventListView(
 			Inline: boolPtr(false),
 		})
 	} else {
-		lines := make([]string, 0, len(visibleKeys))
-		opts := make([]discord.StringSelectMenuOption, 0, min(len(visibleKeys), maxDiscordSelectOptions))
-		for _, k := range visibleKeys {
+		lines := make([]string, 0, len(playerKeys))
+		for _, k := range playerKeys {
 			spec := pack.Events[k]
 			label := strings.TrimSpace(spec.Label)
 			if label == "" {
 				label = k
 			}
-			line := fmt.Sprintf("• `%s` — **%s** · %s · %s",
-				k, label, formatEventModeCompact(spec), formatEventCompactCosts(spec))
-			if isDM && spec.IsDMOnly() {
-				line += " 🔒"
-			}
-			lines = append(lines, line)
+			costText := formatEventListCosts(spec)
+			lines = append(lines, fmt.Sprintf("• `%s` — **%s** · %s · %s",
+				k, label, formatEventModeCompact(spec), costText))
 
 			if len(opts) < maxDiscordSelectOptions {
-				optLabel := label
-				if isDM && spec.IsDMOnly() {
-					optLabel += " 🔒"
-				}
-				optDesc := fmt.Sprintf("%s · %s", formatEventModeCompact(spec), formatEventCompactCosts(spec))
+				optDesc := fmt.Sprintf("%s · %s", formatEventModeCompact(spec), costText)
 				opt := discord.NewStringSelectMenuOption(
-					discordfmt.Truncate(optLabel, maxDiscordSelectOptionRunes),
+					discordfmt.Truncate(label, maxDiscordSelectOptionRunes),
 					truncateRunesUTF8(k, maxDiscordSelectOptionRunes),
 				).WithDescription(discordfmt.Truncate(optDesc, maxDiscordSelectOptionRunes))
 				opts = append(opts, opt)
 			}
 		}
 		fields = append(fields, chunkLinesIntoFields("Available Downtime", lines)...)
-		components = []discord.LayoutComponent{
-			discord.NewActionRow(
-				discord.NewStringSelectMenu(eventListInspectCustomID, "Inspect an activity...", opts...),
-			),
+	}
+
+	if isDM && len(dmOnlyKeys) > 0 {
+		dmLines := make([]string, 0, len(dmOnlyKeys))
+		for _, k := range dmOnlyKeys {
+			spec := pack.Events[k]
+			label := strings.TrimSpace(spec.Label)
+			if label == "" {
+				label = k
+			}
+			costText := formatEventListCosts(spec)
+			dmLines = append(dmLines, fmt.Sprintf("• `%s` — **%s** · %s · %s",
+				k, label, formatEventModeCompact(spec), costText))
+
+			if len(opts) < maxDiscordSelectOptions {
+				optDesc := fmt.Sprintf("%s · %s", formatEventModeCompact(spec), costText)
+				opt := discord.NewStringSelectMenuOption(
+					discordfmt.Truncate(label+" 🔒", maxDiscordSelectOptionRunes),
+					truncateRunesUTF8(k, maxDiscordSelectOptionRunes),
+				).WithDescription(discordfmt.Truncate(optDesc, maxDiscordSelectOptionRunes))
+				opts = append(opts, opt)
+			}
 		}
+		fields = append(fields, chunkLinesIntoFields("🔒 Invite-Only Events (DM)", dmLines)...)
+	}
+
+	if len(opts) > 0 {
+		components = append(components, discord.NewActionRow(
+			discord.NewStringSelectMenu(eventListInspectCustomID, "Inspect an activity...", opts...),
+		))
+	}
+
+	if len(offeredInvites) > 0 {
+		offerCount := min(len(offeredInvites), maxEventListOfferButtons)
+		offerBtns := make([]discord.InteractiveComponent, 0, offerCount*2)
+		for _, inv := range offeredInvites[:offerCount] {
+			label := eventTypeLabel(pack, inv.EventTypeKey)
+			offerBtns = append(offerBtns,
+				discord.NewSuccessButton(
+					inviteButtonLabel("✅ Accept "+label),
+					fmt.Sprintf("%s:accept:%s", eventOfferButtonPrefix, inv.ID),
+				),
+				discord.NewDangerButton(
+					inviteButtonLabel("❌ Decline "+label),
+					fmt.Sprintf("%s:decline:%s", eventOfferButtonPrefix, inv.ID),
+				),
+			)
+		}
+		components = append(components, discord.NewActionRow(offerBtns...))
 	}
 
 	embed := discord.Embed{
@@ -1155,19 +1236,22 @@ func visibleEventsForUser(pack *campaignpack.Pack, isDM bool) map[string]campaig
 	return out
 }
 
-func sortedVisibleEventKeys(pack *campaignpack.Pack, isDM bool) []string {
+func partitionVisibleEventKeys(pack *campaignpack.Pack, isDM bool) (playerKeys, dmOnlyKeys []string) {
 	if pack == nil || len(pack.Events) == 0 {
-		return nil
+		return nil, nil
 	}
-	keys := make([]string, 0, len(pack.Events))
 	for k, spec := range pack.Events {
-		if spec.IsDMOnly() && !isDM {
+		if spec.IsDMOnly() {
+			if isDM {
+				dmOnlyKeys = append(dmOnlyKeys, k)
+			}
 			continue
 		}
-		keys = append(keys, k)
+		playerKeys = append(playerKeys, k)
 	}
-	slices.Sort(keys)
-	return keys
+	slices.Sort(playerKeys)
+	slices.Sort(dmOnlyKeys)
+	return playerKeys, dmOnlyKeys
 }
 
 func eventTypeLabel(pack *campaignpack.Pack, typeKey string) string {
@@ -1210,6 +1294,36 @@ func formatEventCompactCosts(spec campaignpack.EventTypeSpec) string {
 		return "free"
 	}
 	return strings.Join(parts, ", ")
+}
+
+// formatEventListCosts formats event costs concisely for the /event list
+// catalog (stripping noisy suffixes like "_actions") so lines stay scannable
+// without wrapping onto two lines.
+func formatEventListCosts(spec campaignpack.EventTypeSpec) string {
+	var parts []string
+	if spec.ClockCost > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s", spec.ClockCost, shortenCostKey(spec.ClockKey)))
+	}
+	if spec.MeterCost > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s", spec.MeterCost, shortenCostKey(spec.MeterCostKey)))
+	}
+	if spec.CurrencyCost > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s", spec.CurrencyCost, shortenCostKey(spec.CurrencyKey)))
+	}
+	if len(parts) == 0 {
+		return "free"
+	}
+	return strings.Join(parts, ", ")
+}
+
+func shortenCostKey(key string) string {
+	key = strings.TrimSpace(key)
+	for _, suf := range []string{"_actions", "_action"} {
+		if trimmed := strings.TrimSuffix(key, suf); trimmed != "" && trimmed != key {
+			return trimmed
+		}
+	}
+	return key
 }
 
 func formatEventFormulaField(pack *campaignpack.Pack, spec campaignpack.EventTypeSpec) string {
@@ -1607,9 +1721,13 @@ func buildEventInviteReviewView(
 	components := make([]discord.LayoutComponent, 0, len(shown))
 	for i, inv := range shown {
 		label := inv.EventTypeKey
+		var specDesc string
 		if pack != nil {
-			if spec, ok := pack.Events[inv.EventTypeKey]; ok && strings.TrimSpace(spec.Label) != "" {
-				label = spec.Label
+			if spec, ok := pack.Events[inv.EventTypeKey]; ok {
+				if l := strings.TrimSpace(spec.Label); l != "" {
+					label = l
+				}
+				specDesc = strings.TrimSpace(spec.Description)
 			}
 		}
 		targetText := fmt.Sprintf("<@%s>", inv.TargetUserID)
@@ -1620,6 +1738,10 @@ func buildEventInviteReviewView(
 		fmt.Fprintf(&val, "Player: %s · Event: `%s`", targetText, inv.EventTypeKey)
 		if !inv.CreatedAt.IsZero() {
 			fmt.Fprintf(&val, " · <t:%d:R>", inv.CreatedAt.Unix())
+		}
+		if specDesc != "" {
+			collapsed := strings.Join(strings.Fields(specDesc), " ")
+			fmt.Fprintf(&val, "\n*%s*", discordfmt.Truncate(collapsed, maxInviteReviewDescRunes))
 		}
 		if note := strings.TrimSpace(inv.HookNote); note != "" {
 			fmt.Fprintf(&val, "\n> %s", note)

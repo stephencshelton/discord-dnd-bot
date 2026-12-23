@@ -264,12 +264,12 @@ func TestFormatCompactSheetStatus(t *testing.T) {
 
 	got := formatCompactSheetStatus(snap, meter, budget)
 	lines := strings.Split(got, "\n")
-	if len(lines) != 3 {
-		t.Fatalf("formatCompactSheetStatus expected 3 lines, got %d:\n%s", len(lines), got)
+	if len(lines) != 4 {
+		t.Fatalf("formatCompactSheetStatus expected 4 lines, got %d:\n%s", len(lines), got)
 	}
 	for _, want := range []string{
-		"❤️ hp **28/32**",
-		"resolve **3**",
+		"❤️ Health **28/32**",
+		"Resolve **3**",
 		"💰 120 gp, 5 sp",
 		"⏳ Downtime Actions: **2/3**",
 		"⚠️ Statuses: fatigued, blessed",
@@ -278,14 +278,17 @@ func TestFormatCompactSheetStatus(t *testing.T) {
 			t.Errorf("formatCompactSheetStatus missing %q:\n%s", want, got)
 		}
 	}
-	if !strings.Contains(lines[0], "❤️ hp **28/32**") {
-		t.Errorf("line 1 should hold vitals/meters, got %q", lines[0])
+	if lines[0] != "❤️ Health **28/32**" {
+		t.Errorf("line 1 should hold primary vitals, got %q", lines[0])
 	}
-	if !strings.Contains(lines[1], "💰 120 gp, 5 sp") || !strings.Contains(lines[1], "⏳ Downtime Actions: **2/3**") {
-		t.Errorf("line 2 should hold economy and downtime, got %q", lines[1])
+	if lines[1] != "Resolve **3**" {
+		t.Errorf("line 2 should hold concise secondary stats, got %q", lines[1])
 	}
-	if lines[2] != "⚠️ Statuses: fatigued, blessed" {
-		t.Errorf("line 3 = %q, want %q", lines[2], "⚠️ Statuses: fatigued, blessed")
+	if !strings.Contains(lines[2], "💰 120 gp, 5 sp") || !strings.Contains(lines[2], "⏳ Downtime Actions: **2/3**") {
+		t.Errorf("line 3 should hold economy and downtime, got %q", lines[2])
+	}
+	if lines[3] != "⚠️ Statuses: fatigued, blessed" {
+		t.Errorf("line 4 = %q, want %q", lines[3], "⚠️ Statuses: fatigued, blessed")
 	}
 	if strings.Contains(got, "hp_max") {
 		t.Errorf("formatCompactSheetStatus should pair hp_max with hp, not emit separately:\n%s", got)
@@ -294,13 +297,13 @@ func TestFormatCompactSheetStatus(t *testing.T) {
 		t.Errorf("formatCompactSheetStatus should omit zero cp when non-zero currencies exist:\n%s", got)
 	}
 
-	// Empty lines (e.g. no statuses) are omitted rather than producing blank lines.
+	// Empty lines (e.g. no statuses or secondary stats) are omitted rather than producing blank lines.
 	noStatuses := formatCompactSheetStatus(&vtt.SheetSnapshot{
 		Name:   "Lyra",
 		Meters: map[string]int64{"hp": 10, "hp_max": 10},
 	}, meter, budget)
 	if strings.Count(noStatuses, "\n") != 1 {
-		t.Errorf("expected 2 lines when statuses empty, got:\n%s", noStatuses)
+		t.Errorf("expected 2 lines when statuses and secondary stats empty, got:\n%s", noStatuses)
 	}
 
 	// Downtime budget without a synced VTT snapshot renders the budget line plus
@@ -309,5 +312,107 @@ func TestFormatCompactSheetStatus(t *testing.T) {
 	wantOnlyBudget := "⏳ Downtime Actions: **0/3**\n_(No VTT sheet synced yet)_"
 	if onlyBudget != wantOnlyBudget {
 		t.Errorf("onlyBudget = %q, want %q", onlyBudget, wantOnlyBudget)
+	}
+}
+
+// TestFormatCompactSheetStatusDCCFoundry27FieldRegression guards against
+// dumping dozens of internal Foundry VTT engine fields (floorEndEpoch,
+// mobSurprise, stepBonus, healthConstitutionModifier, etc.) into Character
+// Status while prioritizing paired cur/max vitals and concise secondary stats,
+// and verifying the 4-meter fallback when no paired vitals exist (#102).
+func TestFormatCompactSheetStatusDCCFoundry27FieldRegression(t *testing.T) {
+	snap := &vtt.SheetSnapshot{
+		Name: "Carl",
+		Meters: map[string]int64{
+			"healthPoints":               10,
+			"healthPoints_max":           10,
+			"mana":                       0,
+			"mana_max":                   1,
+			"shieldBar":                  0,
+			"shieldBar_max":              2,
+			"unusedBar":                  0,
+			"unusedBar_max":              0,
+			"level":                      3,
+			"armor":                      2,
+			"evade":                      1,
+			"floorEndEpoch":              1770000000,
+			"mobSurprise":                1,
+			"mobAlert":                   0,
+			"stepBonus":                  4,
+			"moveBase":                   30,
+			"healthConstitutionModifier": 2,
+			"manaIntelligenceModifier":   1,
+			"attackBase":                 5,
+			"damageBonus":                3,
+			"carrySlots":                 12,
+			"inventoryDone":              1,
+			"sheetDisplay":               1,
+			"pendingLevelUp":             1,
+			"statPoints":                 5,
+			"xpBonus":                    10,
+			"critModifier":               2,
+		},
+		Currencies: map[string]int64{"gold": 95},
+	}
+	budget := &campaignpack.DowntimeBudgetSpec{
+		MeterKey:     "downtime_actions",
+		Label:        "Downtime Actions",
+		RefillAmount: 2,
+		MaxAmount:    3,
+	}
+
+	got := formatCompactSheetStatus(snap, nil, budget)
+	lines := strings.Split(got, "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 clean lines (vitals, secondary stats, economy/downtime), got %d:\n%s", len(lines), got)
+	}
+	wantVitals := "❤️ Health **10/10** · ⚡ Mana **0/1** · Shield Bar **0/2**"
+	if lines[0] != wantVitals {
+		t.Errorf("line 1 = %q, want %q", lines[0], wantVitals)
+	}
+	wantSecondary := "Level **3** · Armor **2** · Evade **1**"
+	if lines[1] != wantSecondary {
+		t.Errorf("line 2 = %q, want %q", lines[1], wantSecondary)
+	}
+	wantEcon := "💰 95 gold · ⏳ Downtime Actions: **0/3**"
+	if lines[2] != wantEcon {
+		t.Errorf("line 3 = %q, want %q", lines[2], wantEcon)
+	}
+	for _, forbidden := range []string{
+		"floorEndEpoch", "mobSurprise", "stepBonus", "moveBase",
+		"healthConstitutionModifier", "statPoints", "carrySlots",
+		"inventoryDone", "sheetDisplay", "pendingLevelUp", "unusedBar",
+	} {
+		if strings.Contains(got, forbidden) {
+			t.Errorf("Character Status leaked noisy Foundry field %q:\n%s", forbidden, got)
+		}
+	}
+
+	// Fallback when no paired cur/max vitals exist: show up to 4 non-zero,
+	// non-noisy meters cleanly.
+	noPairs := &vtt.SheetSnapshot{
+		Name: "Minimal",
+		Meters: map[string]int64{
+			"level":         4,
+			"ac":            16,
+			"momentum":      2,
+			"heat":          3,
+			"rep":           5,
+			"zeroStat":      0,
+			"floorEndEpoch": 123456,
+			"stepBonus":     9,
+			"statPoints":    2,
+		},
+	}
+	fb := formatCompactSheetStatus(noPairs, nil, nil)
+	if strings.Contains(fb, "floorEndEpoch") || strings.Contains(fb, "stepBonus") || strings.Contains(fb, "statPoints") || strings.Contains(fb, "zeroStat") {
+		t.Errorf("fallback leaked noisy or zero meter: %q", fb)
+	}
+	parts := strings.Split(fb, " · ")
+	if len(parts) != maxFallbackSheetMeters {
+		t.Errorf("fallback meter count = %d (%q), want %d", len(parts), fb, maxFallbackSheetMeters)
+	}
+	if !strings.Contains(fb, "Level **4**") || !strings.Contains(fb, "AC **16**") {
+		t.Errorf("fallback missing expected high-signal meters: %q", fb)
 	}
 }

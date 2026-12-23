@@ -23,6 +23,10 @@ const (
 	// defaultPendingEventInvitesLimit bounds ListPendingEventInvites when callers
 	// pass a non-positive limit.
 	defaultPendingEventInvitesLimit = 20
+
+	// defaultOfferedEventInvitesLimit bounds ListOfferedEventInvitesForUser when
+	// callers pass a non-positive limit.
+	defaultOfferedEventInvitesLimit = 5
 )
 
 // EventInvite is one rolled post-session dm_only event invite candidate
@@ -131,6 +135,36 @@ func (s *Store) ListPendingEventInvites(ctx context.Context, campaignID uuid.UUI
 	)
 	if err != nil {
 		return nil, fmt.Errorf("list pending event invites: %w", err)
+	}
+	defer rows.Close()
+
+	var out []EventInvite
+	for rows.Next() {
+		inv, err := scanEventInvite(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *inv)
+	}
+	return out, rows.Err()
+}
+
+// ListOfferedEventInvitesForUser returns offered dm_only event invites awaiting
+// userID's Accept/Decline response in campaignID, ordered newest first.
+func (s *Store) ListOfferedEventInvitesForUser(ctx context.Context, campaignID uuid.UUID, userID string, limit int) ([]EventInvite, error) {
+	if limit <= 0 {
+		limit = defaultOfferedEventInvitesLimit
+	}
+	rows, err := s.db.Pool.Query(ctx,
+		`SELECT `+eventInviteCols+`
+		 FROM event_invites
+		 WHERE campaign_id=$1 AND target_user_id=$2 AND status=$3
+		 ORDER BY created_at DESC
+		 LIMIT $4`,
+		campaignID, userID, EventInviteStatusOffered, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list offered event invites for user: %w", err)
 	}
 	defer rows.Close()
 

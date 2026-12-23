@@ -36,6 +36,11 @@ const (
 	maxDiscordCustomIDBytes     = 100
 	maxDiscordSelectOptions     = 25
 	maxDiscordSelectOptionRunes = 100
+
+	// Compact sheet-status caps so Character Status stays scannable at a glance
+	// instead of dumping dozens of internal VTT engine fields into one blob.
+	maxSecondarySheetStats = 4
+	maxFallbackSheetMeters = 4
 )
 
 // Embed-rendering helpers that keep replies inside Discord's limits.
@@ -116,10 +121,10 @@ func formatCompactSheetStatus(
 ) string {
 	var lines []string
 
-	// Line 1: Vitals / Meters
+	// Line 1 (+ optional secondary stats line): Primary Vitals & high-signal stats
 	if snap != nil {
-		if meters := formatSnapshotMeters(snap.Meters); meters != "" {
-			lines = append(lines, meters)
+		if vitalLines := formatSnapshotMetersLines(snap.Meters); len(vitalLines) > 0 {
+			lines = append(lines, vitalLines...)
 		}
 	}
 
@@ -152,12 +157,75 @@ func formatCompactSheetStatus(
 	return discordfmt.Truncate(strings.Join(lines, "\n"), discordfmt.EmbedFieldValueLimit)
 }
 
-// formatSnapshotMeters pairs "<key>" with "<key>_max" when both exist (e.g.
-// ❤️ hp **28/32**) and renders standalone meters as "<key> **<val>**", sorted
-// by key.
-func formatSnapshotMeters(meters map[string]int64) string {
+// sheetVitalEntry orders paired cur/max vitals and secondary stats
+// deterministically (health first, mana second, then alphabetically by key).
+type sheetVitalEntry struct {
+	priority int
+	key      string
+	text     string
+}
+
+const (
+	vitalPriorityHealth = 0
+	vitalPriorityMana   = 1
+	vitalPriorityOther  = 10
+)
+
+// noisyFoundryMeterSuffixes and noisyFoundryMeterPrefixes match internal VTT
+// engine calculation fields (e.g. floorEndEpoch, mobSurprise, stepBonus,
+// healthConstitutionModifier) that should never clutter the compact Character
+// Status summary.
+var (
+	noisyFoundryMeterSuffixes = []string{
+		"base", "bonus", "modifier", "epoch", "done", "display", "slots",
+	}
+	noisyFoundryMeterPrefixes = []string{
+		"mob", "pending", "step", "move",
+	}
+)
+
+// highSignalSecondaryStat describes a concise RPG-system-agnostic standalone
+// scalar worth surfacing beneath primary vitals when non-zero.
+type highSignalSecondaryStat struct {
+	label    string
+	priority int
+}
+
+var highSignalSecondaryStats = map[string]highSignalSecondaryStat{
+	"level":       {label: "Level", priority: 1},
+	"lvl":         {label: "Level", priority: 1},
+	"ac":          {label: "AC", priority: 2},
+	"armor":       {label: "Armor", priority: 2},
+	"armour":      {label: "Armor", priority: 2},
+	"armorclass":  {label: "AC", priority: 2},
+	"armor_class": {label: "AC", priority: 2},
+	"evade":       {label: "Evade", priority: 3},
+	"evasion":     {label: "Evade", priority: 3},
+	"dodge":       {label: "Evade", priority: 3},
+	"defense":     {label: "Defense", priority: 4},
+	"defence":     {label: "Defense", priority: 4},
+	"resolve":     {label: "Resolve", priority: 5},
+	"luck":        {label: "Luck", priority: 6},
+	"stress":      {label: "Stress", priority: 7},
+	"sanity":      {label: "Sanity", priority: 8},
+	"focus":       {label: "Focus", priority: 9},
+	"fate":        {label: "Fate", priority: 10},
+	"heropoints":  {label: "Hero Points", priority: 11},
+	"hero_points": {label: "Hero Points", priority: 11},
+}
+
+// formatSnapshotMetersLines formats a synced VTT sheet's numeric meters into
+// 1-2 scannable lines:
+//   - Line 1 (Primary Vitals): paired "<k>" / "<k>_max" vitals with friendly
+//     labels (❤️ Health, ⚡ Mana, or prettified camelCase/snake_case title).
+//   - Optional Line 2 (Secondary Stats): concise high-signal scalars (level,
+//     armor/AC, evade, resolve, etc.), omitting internal VTT engine noise.
+//
+// When a sheet has no paired cur/max vitals, it falls back to up to
+// maxFallbackSheetMeters non-zero, non-noisy meters.
+func formatSnapshotMetersLines(meters map[string]int64) []string {
 	if len(meters) == 0 {
-		return ""
+		return nil
 	}
 	keys := make([]string, 0, len(meters))
 	for k := range meters {
@@ -166,34 +234,198 @@ func formatSnapshotMeters(meters map[string]int64) string {
 	slices.Sort(keys)
 
 	consumed := make(map[string]bool, len(meters))
-	var parts []string
+	var paired []sheetVitalEntry
 	for _, k := range keys {
-		if consumed[k] {
+		if consumed[k] || strings.HasSuffix(k, "_max") {
 			continue
 		}
-		// Skip "<base>_max" if "<base>" is also present; it will be paired.
-		if strings.HasSuffix(k, "_max") {
-			base := strings.TrimSuffix(k, "_max")
-			if base != "" {
-				if _, hasBase := meters[base]; hasBase {
-					continue
-				}
+		maxKey := k + "_max"
+		maxVal, hasMax := meters[maxKey]
+		if !hasMax {
+			continue
+		}
+		consumed[k] = true
+		consumed[maxKey] = true
+		val := meters[k]
+		if val == 0 && maxVal == 0 {
+			continue
+		}
+		label, prio := formatPairedVitalLabel(k)
+		paired = append(paired, sheetVitalEntry{
+			priority: prio,
+			key:      k,
+			text:     fmt.Sprintf("%s **%d/%d**", label, val, maxVal),
+		})
+	}
+
+	slices.SortStableFunc(paired, func(a, b sheetVitalEntry) int {
+		if a.priority != b.priority {
+			return a.priority - b.priority
+		}
+		return strings.Compare(a.key, b.key)
+	})
+
+	if len(paired) > 0 {
+		primaryParts := make([]string, 0, len(paired))
+		for _, p := range paired {
+			primaryParts = append(primaryParts, p.text)
+		}
+		out := []string{strings.Join(primaryParts, " · ")}
+
+		var secondary []sheetVitalEntry
+		for _, k := range keys {
+			if consumed[k] || strings.HasSuffix(k, "_max") || isNoisyFoundryMeter(k) {
+				continue
 			}
+			val := meters[k]
+			if val == 0 {
+				continue
+			}
+			stat, ok := highSignalSecondaryStats[strings.ToLower(k)]
+			if !ok {
+				continue
+			}
+			secondary = append(secondary, sheetVitalEntry{
+				priority: stat.priority,
+				key:      k,
+				text:     fmt.Sprintf("%s **%d**", stat.label, val),
+			})
+		}
+		slices.SortStableFunc(secondary, func(a, b sheetVitalEntry) int {
+			if a.priority != b.priority {
+				return a.priority - b.priority
+			}
+			return strings.Compare(a.key, b.key)
+		})
+		if len(secondary) > maxSecondarySheetStats {
+			secondary = secondary[:maxSecondarySheetStats]
+		}
+		if len(secondary) > 0 {
+			secParts := make([]string, 0, len(secondary))
+			for _, s := range secondary {
+				secParts = append(secParts, s.text)
+			}
+			out = append(out, strings.Join(secParts, " · "))
+		}
+		return out
+	}
+
+	// Fallback for sheets with no paired cur/max vitals: show up to
+	// maxFallbackSheetMeters non-zero, non-noisy meters cleanly.
+	var fallback []sheetVitalEntry
+	for _, k := range keys {
+		if strings.HasSuffix(k, "_max") || isNoisyFoundryMeter(k) {
+			continue
 		}
 		val := meters[k]
-		prefix := ""
-		if strings.EqualFold(k, "hp") {
-			prefix = "❤️ "
+		if val == 0 {
+			continue
 		}
-		maxKey := k + "_max"
-		if maxVal, hasMax := meters[maxKey]; hasMax {
-			consumed[maxKey] = true
-			parts = append(parts, fmt.Sprintf("%s%s **%d/%d**", prefix, k, val, maxVal))
-		} else {
-			parts = append(parts, fmt.Sprintf("%s%s **%d**", prefix, k, val))
+		prio := vitalPriorityOther
+		label := prettifyMeterLabel(k)
+		if stat, ok := highSignalSecondaryStats[strings.ToLower(k)]; ok {
+			prio = stat.priority
+			label = stat.label
+		}
+		fallback = append(fallback, sheetVitalEntry{
+			priority: prio,
+			key:      k,
+			text:     fmt.Sprintf("%s **%d**", label, val),
+		})
+	}
+	slices.SortStableFunc(fallback, func(a, b sheetVitalEntry) int {
+		if a.priority != b.priority {
+			return a.priority - b.priority
+		}
+		return strings.Compare(a.key, b.key)
+	})
+	if len(fallback) > maxFallbackSheetMeters {
+		fallback = fallback[:maxFallbackSheetMeters]
+	}
+	if len(fallback) == 0 {
+		return nil
+	}
+	parts := make([]string, 0, len(fallback))
+	for _, f := range fallback {
+		parts = append(parts, f.text)
+	}
+	return []string{strings.Join(parts, " · ")}
+}
+
+func formatPairedVitalLabel(key string) (string, int) {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "hp", "health", "healthpoints", "health_points", "hitpoints", "hit_points":
+		return "❤️ Health", vitalPriorityHealth
+	case "mp", "mana", "manapoints", "mana_points", "spellpoints", "spell_points":
+		return "⚡ Mana", vitalPriorityMana
+	default:
+		return prettifyMeterLabel(key), vitalPriorityOther
+	}
+}
+
+func isNoisyFoundryMeter(key string) bool {
+	lk := strings.ToLower(strings.TrimSpace(key))
+	if lk == "" || lk == "statpoints" || lk == "stat_points" {
+		return true
+	}
+	for _, suf := range noisyFoundryMeterSuffixes {
+		if strings.HasSuffix(lk, suf) && len(lk) > len(suf) {
+			return true
 		}
 	}
-	return strings.Join(parts, " · ")
+	for _, pre := range noisyFoundryMeterPrefixes {
+		if strings.HasPrefix(lk, pre) && len(lk) > len(pre) {
+			return true
+		}
+	}
+	return false
+}
+
+// prettifyMeterLabel converts camelCase, snake_case, or kebab-case meter keys
+// (e.g. "shieldBar", "temp_hp", "resolve") into clean Title Case labels.
+func prettifyMeterLabel(key string) string {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return ""
+	}
+	var words []string
+	var cur strings.Builder
+	runes := []rune(key)
+	for i, r := range runes {
+		if r == '_' || r == '-' || r == ' ' {
+			if cur.Len() > 0 {
+				words = append(words, cur.String())
+				cur.Reset()
+			}
+			continue
+		}
+		if i > 0 && cur.Len() > 0 && r >= 'A' && r <= 'Z' {
+			prev := runes[i-1]
+			nextLower := i+1 < len(runes) && runes[i+1] >= 'a' && runes[i+1] <= 'z'
+			if (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9') || nextLower {
+				words = append(words, cur.String())
+				cur.Reset()
+			}
+		}
+		cur.WriteRune(r)
+	}
+	if cur.Len() > 0 {
+		words = append(words, cur.String())
+	}
+	for i, w := range words {
+		lw := strings.ToLower(w)
+		switch lw {
+		case "hp", "mp", "sp", "ac", "xp":
+			words[i] = strings.ToUpper(lw)
+		default:
+			wr := []rune(lw)
+			if len(wr) > 0 && wr[0] >= 'a' && wr[0] <= 'z' {
+				wr[0] -= 'a' - 'A'
+			}
+			words[i] = string(wr)
+		}
+	}
+	return strings.Join(words, " ")
 }
 
 // formatSnapshotCurrencies renders sorted currency balances, hiding zero
