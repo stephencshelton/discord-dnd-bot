@@ -451,7 +451,7 @@ func (w *Worker) runPersonaThreadTurn(
 		Spec:            spec,
 		Pack:            pack,
 		Outcome:         spec.SuccessOutcome,
-		Summary:         fmt.Sprintf("Completed %s (%d/%d turns).", spec.Label, displayTurn, liveEv.MaxTurns),
+		Summary:         personaThreadOutcomeSummary(spec, displayTurn, liveEv.MaxTurns),
 		Evidence:        truncateRunes(reply, maxEventEvidenceRunes),
 		ExternalActorID: externalActorID,
 	})
@@ -663,6 +663,15 @@ func formatFormulaMechanicalSummary(res *asyncevents.FormulaResult) string {
 		return fmt.Sprintf("%s (d20=%d + %s %+d = %d vs DC %d)", verdict, res.Roll, res.StatKey, res.StatBonus, res.Total, res.DC)
 	}
 	return fmt.Sprintf("%s (d20=%d + %+d = %d vs DC %d)", verdict, res.Roll, res.StatBonus, res.Total, res.DC)
+}
+
+func personaThreadOutcomeSummary(spec campaignpack.EventTypeSpec, turns, maxTurns int) string {
+	if spec.SuccessOutcome != nil {
+		if s := strings.TrimSpace(spec.SuccessOutcome.LedgerSummary); s != "" {
+			return fmt.Sprintf("%s (%d/%d turns)", s, turns, maxTurns)
+		}
+	}
+	return fmt.Sprintf("Completed %s (%d/%d turns).", spec.Label, turns, maxTurns)
 }
 
 func formatReceiptFooter(r *asyncevents.OutcomeReceipt) string {

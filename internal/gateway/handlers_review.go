@@ -2,8 +2,13 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/disgoorg/disgo/discord"
@@ -269,19 +274,122 @@ func reviewViewWithRegistry(reg *proposals.Registry, p db.StateProposal, idx, to
 	return embed, []discord.LayoutComponent{discord.NewActionRow(rowBtns...)}
 }
 
-// patchExtras renders non-description patch fields as a short "key: value" list.
+// maxExactFloatInt bounds float64 whole-number formatting via int64 so JSON
+// integers render without decimals or scientific notation while staying well
+// inside IEEE-754 float64's 53-bit exact-integer range (2^53 ≈ 9.0e15).
+const maxExactFloatInt = 1e15
+
+// patchExtras renders non-description patch fields as a deterministic sorted
+// "key: value" list, formatting nested maps and slices cleanly instead of raw
+// Go map[...] literals.
 func patchExtras(p db.StateProposal) string {
 	if len(p.Patch) == 0 {
 		return ""
 	}
-	var b strings.Builder
-	for k, v := range p.Patch {
+	keys := make([]string, 0, len(p.Patch))
+	for k := range p.Patch {
 		if k == "description" {
 			continue
 		}
-		fmt.Fprintf(&b, "• %s: %v\n", k, v)
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	var b strings.Builder
+	for _, k := range keys {
+		formatted := formatPatchValue(p.Patch[k])
+		if formatted == "" {
+			continue
+		}
+		fmt.Fprintf(&b, "• %s: %s\n", k, formatted)
 	}
 	return strings.TrimSpace(b.String())
+}
+
+func formatPatchValue(v any) string {
+	if v == nil {
+		return ""
+	}
+	switch val := v.(type) {
+	case string:
+		return strings.TrimSpace(val)
+	case bool:
+		return strconv.FormatBool(val)
+	case float64:
+		if !math.IsNaN(val) && !math.IsInf(val, 0) && math.Trunc(val) == val && math.Abs(val) < maxExactFloatInt {
+			return strconv.FormatInt(int64(val), 10)
+		}
+		return strconv.FormatFloat(val, 'f', -1, 64)
+	case int:
+		return strconv.Itoa(val)
+	case int64:
+		return strconv.FormatInt(val, 10)
+	case int32:
+		return strconv.FormatInt(int64(val), 10)
+	case uint:
+		return strconv.FormatUint(uint64(val), 10)
+	case uint64:
+		return strconv.FormatUint(val, 10)
+	case map[string]any:
+		return formatPatchMap(val)
+	case []string:
+		parts := make([]string, 0, len(val))
+		for _, item := range val {
+			if s := strings.TrimSpace(item); s != "" {
+				parts = append(parts, s)
+			}
+		}
+		return strings.Join(parts, ", ")
+	case []any:
+		parts := make([]string, 0, len(val))
+		for _, item := range val {
+			if s := formatPatchValue(item); s != "" {
+				parts = append(parts, s)
+			}
+		}
+		return strings.Join(parts, ", ")
+	default:
+		// Structs or typed maps/slices (e.g. *campaignpack.EventOutcomeSpec or
+		// *asyncevents.FormulaResult passed in-memory before JSONB round-trip)
+		// normalize through JSON so field names and omitempty match stored rows.
+		rv := reflect.ValueOf(v)
+		if rv.Kind() == reflect.Pointer {
+			if rv.IsNil() {
+				return ""
+			}
+			rv = rv.Elem()
+		}
+		if rv.Kind() == reflect.Struct || rv.Kind() == reflect.Map || rv.Kind() == reflect.Slice {
+			if raw, err := json.Marshal(v); err == nil {
+				var normalized any
+				if err := json.Unmarshal(raw, &normalized); err == nil {
+					return formatPatchValue(normalized)
+				}
+			}
+		}
+		return fmt.Sprintf("%v", v)
+	}
+}
+
+func formatPatchMap(m map[string]any) string {
+	if len(m) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		formatted := formatPatchValue(m[k])
+		if formatted == "" {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s: %s", k, formatted))
+	}
+	return strings.Join(parts, "; ")
 }
 
 func entityKindLabel(k db.WorldEntityKind) string {

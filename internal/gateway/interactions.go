@@ -159,6 +159,36 @@ func (ic *ictx) optUser(name string) string {
 	return ""
 }
 
+// userInfo is the disgo-agnostic view of a slash-command user option.
+type userInfo struct {
+	ID          string
+	DisplayName string
+	Bot         bool
+}
+
+// optUserInfo returns a selected user option's ID, best display name
+// (preferring guild nickname when resolved), and bot flag.
+func (ic *ictx) optUserInfo(name string) (userInfo, bool) {
+	u, ok := ic.data.OptUser(name)
+	if !ok {
+		return userInfo{}, false
+	}
+	display := u.EffectiveName()
+	if m, mok := ic.data.OptMember(name); mok {
+		if mn := m.EffectiveName(); mn != "" {
+			display = mn
+		}
+	}
+	if display == "" {
+		display = "someone"
+	}
+	return userInfo{
+		ID:          u.ID.String(),
+		DisplayName: display,
+		Bot:         u.Bot,
+	}, true
+}
+
 // attachmentInfo is the disgo-agnostic view of a slash-command file attachment.
 type attachmentInfo struct {
 	URL      string

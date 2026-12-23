@@ -353,3 +353,74 @@ func TestSessionRequeueHasProposalsOnlyOption(t *testing.T) {
 		t.Error("/session requeue is missing the proposals_only option")
 	}
 }
+
+// TestPatchExtrasFormatsNestedMapsAndSlicesCleanly guards against raw Go
+// map[...] strings in /review-session Details fields for Ledger proposals
+// containing nested outcome and formula_result objects.
+func TestPatchExtrasFormatsNestedMapsAndSlicesCleanly(t *testing.T) {
+	p := db.StateProposal{
+		ID:           uuid.New(),
+		ProposalKind: proposals.KindLedger,
+		EntityName:   "Patron Interview",
+		Explanation:  "Won the patron's backing. (5/5 turns)",
+		Patch: map[string]any{
+			"event_type_key": "interview",
+			"mode":           "persona_thread",
+			"outcome": map[string]any{
+				"ledger_summary": "Won the patron's backing.",
+				"meter_key":      "popularity",
+				"meter_delta":    float64(1),
+				"currency_key":   "gold",
+				"currency_delta": float64(25),
+			},
+			"formula_result": map[string]any{
+				"formula_key": "charm_dc",
+				"stat_key":    "diplomacy",
+				"roll":        float64(16),
+				"stat_bonus":  float64(4),
+				"total":       float64(20),
+				"dc":          float64(15),
+				"succeeded":   true,
+			},
+			"tags": []any{"patron", "social"},
+		},
+	}
+
+	details := patchExtras(p)
+	if strings.Contains(details, "map[") {
+		t.Fatalf("patchExtras leaked raw Go map syntax:\n%s", details)
+	}
+	for _, want := range []string{
+		"• event_type_key: interview",
+		"• formula_result: dc: 15; formula_key: charm_dc; roll: 16; stat_bonus: 4; stat_key: diplomacy; succeeded: true; total: 20",
+		"• mode: persona_thread",
+		"• outcome: currency_delta: 25; currency_key: gold; ledger_summary: Won the patron's backing.; meter_delta: 1; meter_key: popularity",
+		"• tags: patron, social",
+	} {
+		if !strings.Contains(details, want) {
+			t.Errorf("patchExtras missing %q; got:\n%s", want, details)
+		}
+	}
+
+	// Verify deterministic ordering: event_type_key < formula_result < mode < outcome < tags.
+	if strings.Index(details, "event_type_key:") >= strings.Index(details, "formula_result:") ||
+		strings.Index(details, "formula_result:") >= strings.Index(details, "outcome:") {
+		t.Errorf("patchExtras keys are not deterministically sorted:\n%s", details)
+	}
+
+	// Also verify reviewView surfaces the formatted Details field cleanly.
+	embed, _ := reviewView(p, 0, 1)
+	var detailsField string
+	for _, f := range embed.Fields {
+		if f.Name == "Details" {
+			detailsField = f.Value
+			break
+		}
+	}
+	if detailsField == "" {
+		t.Fatal("reviewView missing Details field for ledger proposal with patch")
+	}
+	if strings.Contains(detailsField, "map[") {
+		t.Fatalf("reviewView Details field leaked raw map syntax:\n%s", detailsField)
+	}
+}

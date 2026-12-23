@@ -98,6 +98,7 @@ func TestAutocompleteCandidateBuilders(t *testing.T) {
 		},
 		Events: map[string]campaignpack.EventTypeSpec{
 			"patrol": {Label: "Night Patrol", ApprovalKind: "patrol_event"},
+			"secret": {Label: "Patron Summons", Access: campaignpack.EventAccessDMOnly},
 		},
 		Catalog: &campaignpack.CatalogSpec{
 			Items: map[string]campaignpack.CatalogItemSpec{
@@ -122,8 +123,11 @@ func TestAutocompleteCandidateBuilders(t *testing.T) {
 		t.Errorf("shop recipes-tab categories = %+v", cats)
 	}
 
-	if evTypes := eventTypeAutocompleteCandidates(pack); len(evTypes) != 1 || evTypes[0].Value != "patrol" {
-		t.Errorf("eventTypeAutocompleteCandidates = %+v", evTypes)
+	if evTypes := eventTypeAutocompleteCandidates(pack, false); len(evTypes) != 1 || evTypes[0].Value != "patrol" {
+		t.Errorf("eventTypeAutocompleteCandidates(includeDMOnly=false) = %+v, want only player event patrol", evTypes)
+	}
+	if evTypes := eventTypeAutocompleteCandidates(pack, true); len(evTypes) != 2 || evTypes[0].Value != "patrol" || evTypes[1].Value != "secret" {
+		t.Errorf("eventTypeAutocompleteCandidates(includeDMOnly=true) = %+v, want patrol and secret", evTypes)
 	}
 
 	activeID := uuid.New()
