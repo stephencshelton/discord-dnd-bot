@@ -447,21 +447,23 @@ func TestBuildCampaignConfigSectionViewAllSectionsAndLimits(t *testing.T) {
 	}
 }
 
-// TestBuildCampaignConfigPagination verifies page sizing (5 personas, 6 events,
+// TestBuildCampaignConfigPagination verifies page sizing (3 personas, 6 events,
 // 10 catalog), Prev/Next button disable states, footer page numbering, and
 // out-of-bounds page clamping.
 func TestBuildCampaignConfigPagination(t *testing.T) {
 	pack := &campaignpack.Pack{
 		Version:  campaignpack.SupportedVersion,
-		Personas: make(map[string]campaignpack.Persona, 12),       // 3 pages (5+5+2)
+		Personas: make(map[string]campaignpack.Persona, 8),        // 3 pages (3+3+2)
 		Events:   make(map[string]campaignpack.EventTypeSpec, 13), // 3 pages (6+6+1)
 		Catalog: &campaignpack.CatalogSpec{
 			Items:   make(map[string]campaignpack.CatalogItemSpec, 12),
 			Recipes: make(map[string]campaignpack.CatalogRecipeSpec, 9), // 21 total -> 3 pages (10+10+1)
 		},
 	}
-	for i := 0; i < 12; i++ {
+	for i := 0; i < 8; i++ {
 		pack.Personas[fmt.Sprintf("p%02d", i)] = campaignpack.Persona{Name: fmt.Sprintf("Persona %02d", i)}
+	}
+	for i := 0; i < 12; i++ {
 		pack.Catalog.Items[fmt.Sprintf("i%02d", i)] = campaignpack.CatalogItemSpec{Name: fmt.Sprintf("Item %02d", i), VTTItemRef: "ref"}
 	}
 	for i := 0; i < 13; i++ {
@@ -649,5 +651,55 @@ func TestConfigRoutesRegistered(t *testing.T) {
 	}
 	if g.router.matchButton("cfg:page:personas:1") == nil {
 		t.Error("cfg:page button route not registered")
+	}
+}
+
+// TestBuildConfigPersonasFullInstructionsAndAppearance verifies /campaign-config
+// show renders 3 personas per page with full non-truncated instructions (up to
+// maxConfigPersonaInstructionsRunes) and Appearance when configured (#102).
+func TestBuildConfigPersonasFullInstructionsAndAppearance(t *testing.T) {
+	longInstr := "Speak with razor-sharp wit and theatrical flair as the prime-time host of the Crawl's most-watched talk show. " +
+		"Press guests about their darkest tactical choices, tease upcoming floor hazards, and never let a sponsor plug slip past without a wink to the cameras. " +
+		"Keep every exchange punchy, memorable, and grounded in canon deeds."
+	if len([]rune(longInstr)) <= maxConfigItemPreviewRunes {
+		t.Fatalf("test fixture instructions (%d runes) must exceed old preview cap (%d)", len([]rune(longInstr)), maxConfigItemPreviewRunes)
+	}
+	pack := &campaignpack.Pack{
+		Version: campaignpack.SupportedVersion,
+		Personas: map[string]campaignpack.Persona{
+			"p1": {
+				Name:         "Odette",
+				Style:        "glamorous talk-show host",
+				Instructions: longInstr,
+				Appearance:   "Armored evening gown with gleaming crab-shell pauldrons.",
+				Color:        0xec4899,
+			},
+			"p2": {
+				Name:         "Mordecai",
+				Style:        "weary game guide",
+				Instructions: "Give blunt, survival-focused advice.",
+			},
+			"p3": {Name: "Third Host", Instructions: "Third persona on page 1."},
+			"p4": {Name: "Fourth Host", Instructions: "First persona on page 2."},
+		},
+	}
+
+	embed, _ := buildCampaignConfigSectionView("Dungeon Crawl", pack, configSectionPersonas, 0)
+	assertEmbedWithinDiscordLimits(t, embed)
+	if len(embed.Fields) != configPersonasPerPage {
+		t.Fatalf("personas page 0 fields = %d, want %d", len(embed.Fields), configPersonasPerPage)
+	}
+	if embed.Footer == nil || embed.Footer.Text != "Schema v1 · Page 1/2" {
+		t.Errorf("personas page 0 footer = %+v, want Page 1/2", embed.Footer)
+	}
+	p1Val := embed.Fields[0].Value
+	if !strings.Contains(p1Val, longInstr) {
+		t.Errorf("persona p1 instructions were truncated prematurely:\n%s", p1Val)
+	}
+	if !strings.Contains(p1Val, "Appearance: Armored evening gown with gleaming crab-shell pauldrons.") {
+		t.Errorf("persona p1 missing Appearance line:\n%s", p1Val)
+	}
+	if strings.Contains(embed.Fields[1].Value, "Appearance:") {
+		t.Errorf("persona p2 without Appearance should omit Appearance line:\n%s", embed.Fields[1].Value)
 	}
 }

@@ -52,14 +52,22 @@ const (
 
 	// Pagination sizes for the interactive /campaign-config show browser, sized
 	// so every page fits comfortably inside Discord's 1024-char field and
-	// 6000-char aggregate embed limits.
-	configPersonasPerPage = 5
+	// 6000-char aggregate embed limits. Personas use 3 per page so full
+	// instructions and appearance fit without aggressive truncation.
+	configPersonasPerPage = 3
 	configEventsPerPage   = 6
 	configCatalogPerPage  = 10
 
-	// maxConfigItemPreviewRunes caps long persona instructions, event
-	// descriptions, and front goals inside config browser pages.
+	// maxConfigItemPreviewRunes caps long event descriptions and front goals
+	// inside config browser pages.
 	maxConfigItemPreviewRunes = 140
+
+	// maxConfigPersonaInstructionsRunes and maxConfigPersonaAppearanceRunes cap
+	// persona instructions and appearance inside /campaign-config show so 3
+	// personas per page render in full without hitting Discord's 1024-char field
+	// or 6000-char aggregate embed limits (meta ~100 + 650 + 240 <= 1024).
+	maxConfigPersonaInstructionsRunes = 650
+	maxConfigPersonaAppearanceRunes   = 240
 
 	// maxConfigSlugRunes bounds the sanitized campaign slug used in exported
 	// JSON filenames so attachment names stay short and filesystem-safe.
@@ -845,10 +853,14 @@ func buildConfigPersonasFields(pack *campaignpack.Pack, page int) ([]discord.Emb
 		}
 		if instr := strings.TrimSpace(p.Instructions); instr != "" {
 			collapsed := strings.Join(strings.Fields(instr), " ")
-			details = append(details, discordfmt.Truncate(collapsed, maxConfigItemPreviewRunes))
+			details = append(details, discordfmt.Truncate(collapsed, maxConfigPersonaInstructionsRunes))
+		}
+		if app := strings.TrimSpace(p.Appearance); app != "" {
+			collapsed := strings.Join(strings.Fields(app), " ")
+			details = append(details, "Appearance: "+discordfmt.Truncate(collapsed, maxConfigPersonaAppearanceRunes))
 		}
 		if len(details) == 0 {
-			details = append(details, "*(no style or instructions)*")
+			details = append(details, "*(no style, instructions, or appearance)*")
 		}
 		fields = append(fields, discord.EmbedField{
 			Name:   fmt.Sprintf("`%s` — %s", k, name),

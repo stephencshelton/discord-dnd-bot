@@ -89,7 +89,7 @@ func TestBuildEventListViewHierarchyVisibilityAndSelectMenu(t *testing.T) {
 	status := "❤️ hp **28/32**\n💰 120 gp · ⏳ Downtime Actions: **2/3**\n⚠️ Statuses: fatigued"
 
 	// Non-DM view: dm_only hidden in both embed and select menu.
-	embed, comps := buildEventListView("Kyonin", pack, recent, status, false)
+	embed, comps := buildEventListView("Kyonin", pack, recent, nil, status, false)
 	if embed.Color != colorIndigo {
 		t.Errorf("event list color = 0x%x, want 0x%x", embed.Color, colorIndigo)
 	}
@@ -125,12 +125,15 @@ func TestBuildEventListViewHierarchyVisibilityAndSelectMenu(t *testing.T) {
 		t.Errorf("Active & Recent Events must omit raw UUIDs:\n%s", embed.Fields[1].Value)
 	}
 
-	// Available Downtime hides dm_only for non-DM and uses compact 1-line format.
+	// Available Downtime hides dm_only for non-DM and uses concise costs (stripping "_actions").
 	avail := embed.Fields[2].Value
-	for _, want := range []string{"`carouse` — **Carouse** · 🧵 5 turns · free", "`craft` — **Workshop Session** · 🎲 roll · 2 downtime, 1 downtime_actions"} {
+	for _, want := range []string{"`carouse` — **Carouse** · 🧵 5 turns · free", "`craft` — **Workshop Session** · 🎲 roll · 2 downtime, 1 downtime"} {
 		if !strings.Contains(avail, want) {
 			t.Errorf("Available Downtime missing %q:\n%s", want, avail)
 		}
+	}
+	if strings.Contains(avail, "downtime_actions") {
+		t.Errorf("Available Downtime should strip noisy _actions suffix:\n%s", avail)
 	}
 	if strings.Contains(avail, "patron_summons") || strings.Contains(avail, "Patron Summons") {
 		t.Errorf("non-DM Available Downtime must hide dm_only event:\n%s", avail)
@@ -149,11 +152,21 @@ func TestBuildEventListViewHierarchyVisibilityAndSelectMenu(t *testing.T) {
 		t.Fatalf("non-DM select options = %+v, want [carouse, craft]", menu.Options)
 	}
 
-	// DM view: dm_only event IS visible and tagged with 🔒.
-	dmEmbed, dmComps := buildEventListView("Kyonin", pack, recent, status, true)
+	// DM view: dm_only event renders in its own "🔒 Invite-Only Events (DM)" field,
+	// never mixed into Available Downtime.
+	dmEmbed, dmComps := buildEventListView("Kyonin", pack, recent, nil, status, true)
 	assertEmbedWithinDiscordLimits(t, dmEmbed)
-	if !strings.Contains(dmEmbed.Fields[2].Value, "patron_summons") || !strings.Contains(dmEmbed.Fields[2].Value, "🔒") {
-		t.Errorf("DM Available Downtime should include dm_only event with 🔒:\n%s", dmEmbed.Fields[2].Value)
+	if len(dmEmbed.Fields) != 4 {
+		t.Fatalf("DM view expected 4 fields, got %d: %+v", len(dmEmbed.Fields), dmEmbed.Fields)
+	}
+	if strings.Contains(dmEmbed.Fields[2].Value, "patron_summons") {
+		t.Errorf("DM Available Downtime must not mix dm_only events:\n%s", dmEmbed.Fields[2].Value)
+	}
+	if dmEmbed.Fields[3].Name != "🔒 Invite-Only Events (DM)" {
+		t.Fatalf("DM field[3].Name = %q, want %q", dmEmbed.Fields[3].Name, "🔒 Invite-Only Events (DM)")
+	}
+	if !strings.Contains(dmEmbed.Fields[3].Value, "patron_summons") || !strings.Contains(dmEmbed.Fields[3].Value, "Patron Summons") {
+		t.Errorf("DM Invite-Only field missing patron_summons:\n%s", dmEmbed.Fields[3].Value)
 	}
 	dmMenu := dmComps[0].(discord.ActionRowComponent).Components[0].(discord.StringSelectMenuComponent)
 	if len(dmMenu.Options) != 3 || dmMenu.Options[2].Value != "patron_summons" {
@@ -166,7 +179,7 @@ func TestBuildEventListViewHierarchyVisibilityAndSelectMenu(t *testing.T) {
 			"secret": {Label: "Secret", Mode: campaignpack.EventModeFormulaScene, Access: campaignpack.EventAccessDMOnly},
 		},
 	}
-	_, zeroComps := buildEventListView("Kyonin", dmOnlyPack, nil, "", false)
+	_, zeroComps := buildEventListView("Kyonin", dmOnlyPack, nil, nil, "", false)
 	if len(zeroComps) != 0 {
 		t.Errorf("expected 0 components when 0 activities visible, got %d", len(zeroComps))
 	}
@@ -174,6 +187,79 @@ func TestBuildEventListViewHierarchyVisibilityAndSelectMenu(t *testing.T) {
 	unk := formatUnknownEventType("missing", pack.Events)
 	if !strings.Contains(unk, "`craft`") {
 		t.Fatalf("formatUnknownEventType should list available keys, got: %s", unk)
+	}
+}
+
+// TestBuildEventListViewPendingInvitations verifies /event list surfaces a
+// player's pending offered dm_only invitations right under Character Status
+// (before Active & Recent Events) and attaches evoffer:accept/decline buttons
+// capped at maxEventListOfferButtons (2 offers = 4 buttons) on Action Row 2 (#102).
+func TestBuildEventListViewPendingInvitations(t *testing.T) {
+	pack := &campaignpack.Pack{
+		Version: campaignpack.SupportedVersion,
+		Events: map[string]campaignpack.EventTypeSpec{
+			"carouse": {Label: "Carouse", Mode: campaignpack.EventModePersonaThread, MaxTurns: 4},
+			"show_a":  {Label: "Odette's Talk Show", Mode: campaignpack.EventModePersonaThread, Access: campaignpack.EventAccessDMOnly},
+			"show_b":  {Label: "Shadow Broker Desk", Mode: campaignpack.EventModePersonaThread, Access: campaignpack.EventAccessDMOnly},
+			"show_c":  {Label: "Late Night Spotlight", Mode: campaignpack.EventModePersonaThread, Access: campaignpack.EventAccessDMOnly},
+		},
+	}
+	now := time.Date(2026, 4, 2, 20, 0, 0, 0, time.UTC)
+	offers := []db.EventInvite{
+		{ID: uuid.New(), EventTypeKey: "show_a", TargetUserID: "p1", HookNote: "Audience loved your boss kill.", Status: db.EventInviteStatusOffered, CreatedAt: now},
+		{ID: uuid.New(), EventTypeKey: "show_b", TargetUserID: "p1", Status: db.EventInviteStatusOffered, CreatedAt: now.Add(-time.Hour)},
+		{ID: uuid.New(), EventTypeKey: "show_c", TargetUserID: "p1", HookNote: "Bonus third offer.", Status: db.EventInviteStatusOffered, CreatedAt: now.Add(-2 * time.Hour)},
+	}
+
+	embed, comps := buildEventListView("Kyonin", pack, nil, offers, "❤️ Health **10/10**", false)
+	assertEmbedWithinDiscordLimits(t, embed)
+	if len(embed.Fields) != 4 {
+		t.Fatalf("expected 4 fields (Character Status, Pending Invitations, Active & Recent Events, Available Downtime), got %d: %+v", len(embed.Fields), embed.Fields)
+	}
+	if embed.Fields[0].Name != "Character Status" {
+		t.Errorf("field[0].Name = %q, want Character Status", embed.Fields[0].Name)
+	}
+	if embed.Fields[1].Name != "📬 Pending Invitations" {
+		t.Fatalf("field[1].Name = %q, want 📬 Pending Invitations", embed.Fields[1].Name)
+	}
+	if embed.Fields[2].Name != "Active & Recent Events" {
+		t.Errorf("field[2].Name = %q, want Active & Recent Events", embed.Fields[2].Name)
+	}
+	for _, want := range []string{
+		"• ✨ **Odette's Talk Show**",
+		"*Audience loved your boss kill.*",
+		fmt.Sprintf("<t:%d:R>", now.Unix()),
+		"• ✨ **Shadow Broker Desk**",
+		"• ✨ **Late Night Spotlight**",
+	} {
+		if !strings.Contains(embed.Fields[1].Value, want) {
+			t.Errorf("Pending Invitations field missing %q:\n%s", want, embed.Fields[1].Value)
+		}
+	}
+
+	// Row 1 = Inspect select menu, Row 2 = Accept/Decline buttons for up to 2 offers (4 buttons <= 5).
+	if len(comps) != 2 {
+		t.Fatalf("expected 2 action rows (select menu + offer buttons), got %d", len(comps))
+	}
+	row2, ok := comps[1].(discord.ActionRowComponent)
+	if !ok {
+		t.Fatalf("row 2 is %T, want ActionRowComponent", comps[1])
+	}
+	if len(row2.Components) != maxEventListOfferButtons*2 {
+		t.Fatalf("row 2 button count = %d, want %d", len(row2.Components), maxEventListOfferButtons*2)
+	}
+	btn0 := row2.Components[0].(discord.ButtonComponent)
+	btn1 := row2.Components[1].(discord.ButtonComponent)
+	btn2 := row2.Components[2].(discord.ButtonComponent)
+	btn3 := row2.Components[3].(discord.ButtonComponent)
+	if btn0.CustomID != "evoffer:accept:"+offers[0].ID.String() || !strings.Contains(btn0.Label, "Odette's Talk Show") {
+		t.Errorf("btn0 = (%q, %q)", btn0.Label, btn0.CustomID)
+	}
+	if btn1.CustomID != "evoffer:decline:"+offers[0].ID.String() {
+		t.Errorf("btn1 customID = %q", btn1.CustomID)
+	}
+	if btn2.CustomID != "evoffer:accept:"+offers[1].ID.String() || btn3.CustomID != "evoffer:decline:"+offers[1].ID.String() {
+		t.Errorf("offer 2 button IDs = (%q, %q)", btn2.CustomID, btn3.CustomID)
 	}
 }
 
@@ -201,7 +287,7 @@ func TestBuildEventListEmbedBoundsLargeLists(t *testing.T) {
 			CreatedAt:    time.Now().UTC(),
 		})
 	}
-	embed, comps := buildEventListView("Kyonin", &campaignpack.Pack{Events: events}, recent, "", false)
+	embed, comps := buildEventListView("Kyonin", &campaignpack.Pack{Events: events}, recent, nil, "", false)
 	assertEmbedWithinDiscordLimits(t, embed)
 	if len(comps) != 1 {
 		t.Fatalf("expected 1 select action row, got %d", len(comps))
@@ -329,6 +415,7 @@ func TestBuildEventInviteReviewViewBoundsAndControls(t *testing.T) {
 		Events: map[string]campaignpack.EventTypeSpec{
 			"patron_summons": {
 				Label:        "Patron Summons",
+				Description:  "A private audience with your patron in the velvet parlor where favors and debts are weighed.",
 				Mode:         campaignpack.EventModePersonaThread,
 				Access:       campaignpack.EventAccessDMOnly,
 				InviteWeight: 2,
@@ -368,6 +455,10 @@ func TestBuildEventInviteReviewViewBoundsAndControls(t *testing.T) {
 	}
 	if !strings.Contains(embed.Description, "Showing **4** of **6**") {
 		t.Errorf("review description should note capped count, got: %q", embed.Description)
+	}
+	// Each invite field must surface both the event's 1-line premise and the session hook note (#102).
+	if len(embed.Fields) == 0 || !strings.Contains(embed.Fields[0].Value, "*A private audience with your patron") || !strings.Contains(embed.Fields[0].Value, "> Negotiated with the harbor guildmaster.") {
+		t.Errorf("invite review field should show both event description premise and hook note, got:\n%s", embed.Fields[0].Value)
 	}
 	for i, comp := range comps {
 		row, ok := comp.(discord.ActionRowComponent)
