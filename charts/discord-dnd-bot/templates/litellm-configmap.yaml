@@ -1,0 +1,12 @@
+{{- if .Values.litellmProxy.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "discord-dnd-bot.fullname" . }}-litellm
+  labels:
+    {{- include "discord-dnd-bot.labels" . | nindent 4 }}
+    app.kubernetes.io/component: litellm
+data:
+  config.yaml: |
+    {{- tpl .Values.litellmProxy.config . | nindent 4 }}
+{{- end }}

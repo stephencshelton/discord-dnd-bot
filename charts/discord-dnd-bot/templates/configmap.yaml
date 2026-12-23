@@ -37,7 +37,7 @@ data:
   STORAGE_BUCKET: {{ .Values.config.storage.bucket | quote }}
   STORAGE_USE_PATH_STYLE: {{ .Values.config.storage.usePathStyle | quote }}
 
-  LITELLM_BASE_URL: {{ .Values.config.litellm.baseURL | quote }}
+  LITELLM_BASE_URL: {{ include "discord-dnd-bot.litellmBaseURL" . | quote }}
   {{- with .Values.config.litellm.transcribeBaseURL }}
   LITELLM_TRANSCRIBE_BASE_URL: {{ . | quote }}
   {{- end }}
