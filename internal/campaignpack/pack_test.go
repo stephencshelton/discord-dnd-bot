@@ -541,3 +541,106 @@ func TestParseBroadcastRejectsInvalid(t *testing.T) {
 		})
 	}
 }
+
+// TestParsePromptTuningValidAndCompat verifies per-campaign prompt tuning
+// round-trips cleanly through Parse/Marshal, IsEmpty handles nil/blank/populated
+// receivers, and packs omitting "prompts" remain backward compatible.
+func TestParsePromptTuningValidAndCompat(t *testing.T) {
+	empty, err := Parse([]byte(`{}`))
+	if err != nil {
+		t.Fatalf("Parse({}) unexpected error: %v", err)
+	}
+	if empty.Prompts != nil {
+		t.Fatalf("expected nil Prompts on {}, got %+v", empty.Prompts)
+	}
+	if !empty.Prompts.IsEmpty() {
+		t.Error("nil PromptTuning.IsEmpty() = false, want true")
+	}
+	if !(&PromptTuning{VoiceStyle: "   \t\n  "}).IsEmpty() {
+		t.Error("whitespace-only PromptTuning.IsEmpty() = false, want true")
+	}
+
+	raw := `{
+		"version": 1,
+		"prompts": {
+			"voice_style": "Dry, grounded frontier chronicle.",
+			"art_style": "ink wash woodblock print, muted ochre palette",
+			"notes_focus": "Track faction debts and supply attrition.",
+			"prep_focus": "Highlight unresolved travel hazards.",
+			"recap_tone": "Crisp tactical briefing.",
+			"extract_focus": "Pay special attention to ship repairs and crew morale.",
+			"critic_focus": "Keep any change to patron standing."
+		}
+	}`
+	pack, err := Parse([]byte(raw))
+	if err != nil {
+		t.Fatalf("Parse(valid prompts) unexpected error: %v", err)
+	}
+	if pack.Prompts == nil || pack.Prompts.IsEmpty() {
+		t.Fatal("expected populated Prompts")
+	}
+	if pack.Prompts.VoiceStyle != "Dry, grounded frontier chronicle." ||
+		pack.Prompts.ArtStyle != "ink wash woodblock print, muted ochre palette" ||
+		pack.Prompts.NotesFocus != "Track faction debts and supply attrition." ||
+		pack.Prompts.PrepFocus != "Highlight unresolved travel hazards." ||
+		pack.Prompts.RecapTone != "Crisp tactical briefing." ||
+		pack.Prompts.ExtractFocus != "Pay special attention to ship repairs and crew morale." ||
+		pack.Prompts.CriticFocus != "Keep any change to patron standing." {
+		t.Errorf("parsed Prompts mismatch: %+v", pack.Prompts)
+	}
+
+	marshaled, err := pack.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal failed: %v", err)
+	}
+	reparsed, err := Parse(marshaled)
+	if err != nil {
+		t.Fatalf("re-Parse after Marshal failed: %v", err)
+	}
+	if reparsed.Prompts == nil || *reparsed.Prompts != *pack.Prompts {
+		t.Errorf("round-trip mismatch: got %+v, want %+v", reparsed.Prompts, pack.Prompts)
+	}
+
+	// Exact-at-cap multibyte rune values must be accepted (rune count, not bytes).
+	atCap := &Pack{
+		Version: SupportedVersion,
+		Prompts: &PromptTuning{
+			VoiceStyle:   strings.Repeat("é", MaxPromptVoiceStyleRunes),
+			ArtStyle:     strings.Repeat("é", MaxPromptArtStyleRunes),
+			NotesFocus:   strings.Repeat("é", MaxPromptFocusRunes),
+			PrepFocus:    strings.Repeat("é", MaxPromptFocusRunes),
+			RecapTone:    strings.Repeat("é", MaxPromptRecapToneRunes),
+			ExtractFocus: strings.Repeat("é", MaxPromptFocusRunes),
+			CriticFocus:  strings.Repeat("é", MaxPromptCriticFocusRunes),
+		},
+	}
+	if err := Validate(atCap); err != nil {
+		t.Fatalf("Validate(exact-at-cap multibyte prompts) unexpected error: %v", err)
+	}
+}
+
+// TestParsePromptTuningRejectsCapsAndUnknownFields guards strict decoding and
+// per-field rune caps on prompts so typos or oversized prompt blocks fail at
+// import time.
+func TestParsePromptTuningRejectsCapsAndUnknownFields(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"unknown_field", `{"prompts":{"bogus_field":"hi"}}`},
+		{"voice_style_over_cap", `{"prompts":{"voice_style":"` + strings.Repeat("a", MaxPromptVoiceStyleRunes+1) + `"}}`},
+		{"art_style_over_cap", `{"prompts":{"art_style":"` + strings.Repeat("a", MaxPromptArtStyleRunes+1) + `"}}`},
+		{"notes_focus_over_cap", `{"prompts":{"notes_focus":"` + strings.Repeat("a", MaxPromptFocusRunes+1) + `"}}`},
+		{"prep_focus_over_cap", `{"prompts":{"prep_focus":"` + strings.Repeat("a", MaxPromptFocusRunes+1) + `"}}`},
+		{"recap_tone_over_cap", `{"prompts":{"recap_tone":"` + strings.Repeat("a", MaxPromptRecapToneRunes+1) + `"}}`},
+		{"extract_focus_over_cap", `{"prompts":{"extract_focus":"` + strings.Repeat("a", MaxPromptFocusRunes+1) + `"}}`},
+		{"critic_focus_over_cap", `{"prompts":{"critic_focus":"` + strings.Repeat("a", MaxPromptCriticFocusRunes+1) + `"}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Parse([]byte(tc.raw)); err == nil {
+				t.Errorf("Parse(%s) succeeded, want error", tc.name)
+			}
+		})
+	}
+}

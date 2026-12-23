@@ -98,12 +98,14 @@ func (w *Worker) handleExtractState(ctx context.Context, raw json.RawMessage, la
 		}
 	}
 
+	tuning := campaignPromptTuning(camp, log)
+
 	// Ask the model for strict JSON. Use the state route (falls back to chat).
 	// chatComplete (not Chat) because the reply is JSON: if the model runs out of
 	// output tokens the JSON is cut mid-structure and NOTHING parses, which threw
 	// away every proposal from long sessions.
 	rawJSON, err := w.chatComplete(ctx, "extract", w.cfg.LiteLLM.State(), []litellm.Message{
-		{Role: "system", Content: prompts.StateExtractionSystem},
+		{Role: "system", Content: prompts.ApplyTuning(prompts.StateExtractionSystem, "", tuning.ExtractFocus)},
 		{Role: "user", Content: prompts.StateExtractionUser(camp.Name, camp.System, camp.Premise, charLines, entityLines, sess.Notes, sess.Transcript)},
 	}, w.cfg.LiteLLM.StateTokens())
 	if err != nil {
@@ -138,7 +140,7 @@ func (w *Worker) handleExtractState(ctx context.Context, raw json.RawMessage, la
 	rawCount := len(proposals)
 	proposals = extract.FilterByConfidence(proposals, w.cfg.Extraction.MinConfidence)
 	if w.cfg.Extraction.Critic && len(proposals) > 0 {
-		proposals = w.criticFilter(ctx, proposals)
+		proposals = w.criticFilter(ctx, proposals, tuning.CriticFocus)
 	}
 	if dropped := rawCount - len(proposals); dropped > 0 {
 		w.log.Info("state extraction filtered low-value proposals",
@@ -198,13 +200,13 @@ func (w *Worker) notifyExtractionFailed(ctx context.Context, p queue.ExtractStat
 // so a reply cut off at the token limit doesn't error — it fails open and every
 // candidate survives, silently disabling the filtering. chatComplete repairs the
 // truncation instead, and the budget is configurable.
-func (w *Worker) criticFilter(ctx context.Context, proposals []db.StateProposal) []db.StateProposal {
+func (w *Worker) criticFilter(ctx context.Context, proposals []db.StateProposal, criticFocus string) []db.StateProposal {
 	candidates := make([]string, len(proposals))
 	for i, p := range proposals {
 		candidates[i] = extract.CriticCandidate(p)
 	}
 	raw, err := w.chatComplete(ctx, "extract_critic", w.cfg.LiteLLM.Recap(), []litellm.Message{
-		{Role: "system", Content: prompts.CriticSystem},
+		{Role: "system", Content: prompts.ApplyTuning(prompts.CriticSystem, "", criticFocus)},
 		{Role: "user", Content: prompts.CriticUser(candidates)},
 	}, w.cfg.LiteLLM.CriticTokens())
 	if err != nil {

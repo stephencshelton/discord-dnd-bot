@@ -3,12 +3,14 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/google/uuid"
 
+	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
 	"github.com/stephencshelton/discord-dnd-bot/internal/discordfmt"
 	"github.com/stephencshelton/discord-dnd-bot/internal/litellm"
@@ -61,8 +63,9 @@ func (g *Gateway) handleLore(ctx context.Context, ic *ictx) error {
 	}
 	defer cancel()
 	characters, knownEntities := g.nameRoster(ctx, camp.ID)
+	tuning := campaignPromptTuning(camp, logging.FromContext(ctx, g.log))
 	msgs := []litellm.Message{
-		{Role: "system", Content: prompts.LoreSystem},
+		{Role: "system", Content: prompts.ApplyTuning(prompts.LoreSystem, tuning.VoiceStyle, "")},
 		{Role: "user", Content: prompts.LoreUser(camp.Name, camp.System, camp.Premise, prompt, characters, knownEntities)},
 	}
 	answer, truncated, err := g.chat(ctx, "lore", g.cfg.LiteLLM.Lore(), msgs, g.cfg.LiteLLM.LoreTokens())
@@ -102,8 +105,9 @@ func (g *Gateway) handleRecap(ctx context.Context, ic *ictx) error {
 	} else {
 		recentLedger = formatLedgerForPrompt(entries)
 	}
+	tuning := campaignPromptTuning(camp, logging.FromContext(ctx, g.log))
 	msgs := []litellm.Message{
-		{Role: "system", Content: prompts.RecapSystem},
+		{Role: "system", Content: prompts.ApplyTuning(prompts.RecapSystem, "", tuning.RecapTone)},
 		{Role: "user", Content: prompts.RecapUser(camp.Name, notes, characters, knownEntities, recentLedger)},
 	}
 	recap, truncated, err := g.chat(ctx, "recap", g.cfg.LiteLLM.Recap(), msgs, g.cfg.LiteLLM.RecapTokens())
@@ -273,8 +277,9 @@ func (g *Gateway) handlePrep(ctx context.Context, ic *ictx) error {
 		return ic.followup("There's nothing to prep from yet — record a session with `/session start`, or add quests/NPCs/characters with `/world add` and `/character add`.")
 	}
 
+	tuning := campaignPromptTuning(camp, log)
 	msgs := []litellm.Message{
-		{Role: "system", Content: prompts.PrepSystem},
+		{Role: "system", Content: prompts.ApplyTuning(prompts.PrepSystem, "", tuning.PrepFocus)},
 		{Role: "user", Content: prompts.PrepUser(camp.Name, camp.System, lastDate, lastNotes, activeQuests, openHooks, keyEntities, characters, activeFronts, recentLedger)},
 	}
 	briefing, truncated, err := g.chat(ctx, "prep", g.cfg.LiteLLM.Recap(), msgs, g.cfg.LiteLLM.PrepTokens())
@@ -289,6 +294,26 @@ func (g *Gateway) handlePrep(ctx context.Context, ic *ictx) error {
 		Color:       0x0ea5e9,
 	}
 	return ic.followupEmbedLong(e, overflow)
+}
+
+// campaignPromptTuning parses optional PromptTuning from camp.Config. A nil
+// campaign or invalid stored pack logs a warning and falls back to zero tuning
+// so a bad pack never crashes a slash command.
+func campaignPromptTuning(camp *db.Campaign, log *slog.Logger) campaignpack.PromptTuning {
+	if camp == nil {
+		return campaignpack.PromptTuning{}
+	}
+	pack, err := campaignpack.Parse(camp.Config)
+	if err != nil {
+		if log != nil {
+			log.Warn("parse campaign pack for prompt tuning; using defaults", "campaign", camp.ID, "err", err)
+		}
+		return campaignpack.PromptTuning{}
+	}
+	if pack.Prompts == nil {
+		return campaignpack.PromptTuning{}
+	}
+	return *pack.Prompts
 }
 
 // nameRoster loads the campaign's canonical names for prompts that read session

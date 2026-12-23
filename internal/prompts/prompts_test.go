@@ -396,3 +396,60 @@ func TestNonEmpty(t *testing.T) {
 		t.Errorf("nonEmpty(empty) = %q, want fallback", got)
 	}
 }
+
+// TestApplyTuningIdentityAndSubordinateFraming protects two invariants:
+// (1) empty or whitespace-only tuning leaves the base system prompt byte-for-byte
+// unchanged so existing campaigns see zero drift, and (2) populated tuning is
+// appended strictly under the subordinate framing clause.
+func TestApplyTuningIdentityAndSubordinateFraming(t *testing.T) {
+	if got := ApplyTuning(SessionNotesSystem, "", ""); got != SessionNotesSystem {
+		t.Errorf("empty tuning mutated baseSystem")
+	}
+	if got := ApplyTuning(SessionNotesSystem, "   \t\n ", "  "); got != SessionNotesSystem {
+		t.Errorf("whitespace-only tuning mutated baseSystem")
+	}
+
+	voiceOnly := ApplyTuning(LoreSystem, "Dry noir voice.", "")
+	if !strings.HasPrefix(voiceOnly, LoreSystem+"\n\n") {
+		t.Errorf("voiceOnly should preserve LoreSystem prefix")
+	}
+	if !strings.Contains(voiceOnly, promptTuningHeader) || !strings.Contains(voiceOnly, "- Voice/style: Dry noir voice.") {
+		t.Errorf("voiceOnly missing header or voice line:\n%s", voiceOnly)
+	}
+	if strings.Contains(voiceOnly, "- Surface focus:") {
+		t.Errorf("voiceOnly should not include Surface focus line:\n%s", voiceOnly)
+	}
+
+	focusOnly := ApplyTuning(PrepSystem, "", "Highlight faction deadlines.")
+	if !strings.Contains(focusOnly, promptTuningHeader) || !strings.Contains(focusOnly, "- Surface focus: Highlight faction deadlines.") {
+		t.Errorf("focusOnly missing header or focus line:\n%s", focusOnly)
+	}
+	if strings.Contains(focusOnly, "- Voice/style:") {
+		t.Errorf("focusOnly should not include Voice/style line:\n%s", focusOnly)
+	}
+
+	both := ApplyTuning(SessionNotesSystem, "Crisp chronicle.", "Track ship repairs.")
+	if !strings.Contains(both, "- Voice/style: Crisp chronicle.") || !strings.Contains(both, "- Surface focus: Track ship repairs.") {
+		t.Errorf("both missing expected lines:\n%s", both)
+	}
+}
+
+// TestArtPromptWithStyle verifies custom art_style overrides the built-in
+// system-based style branch, while empty or whitespace art_style falls back
+// byte-for-byte to ArtPrompt.
+func TestArtPromptWithStyle(t *testing.T) {
+	if got, want := ArtPromptWithStyle("D&D 5e", "a tavern", ""), ArtPrompt("D&D 5e", "a tavern"); got != want {
+		t.Errorf("empty artStyle fallback = %q, want %q", got, want)
+	}
+	if got, want := ArtPromptWithStyle("Cyberpunk RED", "an alley", "   "), ArtPrompt("Cyberpunk RED", "an alley"); got != want {
+		t.Errorf("blank artStyle fallback = %q, want %q", got, want)
+	}
+
+	custom := ArtPromptWithStyle("Cyberpunk RED", "an alley", "watercolor storybook, warm pastels")
+	if !strings.Contains(custom, "an alley. Style: watercolor storybook, warm pastels. No text or watermarks.") {
+		t.Errorf("custom artStyle prompt = %q", custom)
+	}
+	if strings.Contains(custom, "neon cyberpunk") {
+		t.Errorf("custom artStyle should override default cyberpunk hint: %q", custom)
+	}
+}

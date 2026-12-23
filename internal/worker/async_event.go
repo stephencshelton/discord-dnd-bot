@@ -96,6 +96,33 @@ func loadCampaignContext(ctx context.Context, store any, camp *db.Campaign, log 
 	return cc
 }
 
+// campaignPromptTuning extracts optional PromptTuning from camp.Config. A nil
+// campaign or invalid stored pack logs a warning and falls back to zero tuning
+// so a bad pack never crashes a worker job.
+func campaignPromptTuning(camp *db.Campaign, log *slog.Logger) campaignpack.PromptTuning {
+	if camp == nil {
+		return campaignpack.PromptTuning{}
+	}
+	pack, err := campaignpack.Parse(camp.Config)
+	if err != nil {
+		if log != nil {
+			log.Warn("parse campaign pack for prompt tuning; using defaults", "campaign", camp.ID, "err", err)
+		}
+		return campaignpack.PromptTuning{}
+	}
+	if pack.Prompts == nil {
+		return campaignpack.PromptTuning{}
+	}
+	return *pack.Prompts
+}
+
+func packVoiceStyle(pack *campaignpack.Pack) string {
+	if pack == nil || pack.Prompts == nil {
+		return ""
+	}
+	return pack.Prompts.VoiceStyle
+}
+
 func (w *Worker) handleAsyncEventTurn(ctx context.Context, raw json.RawMessage) error {
 	return w.handleAsyncEventTurnWithStore(ctx, w.store, raw)
 }
@@ -253,7 +280,10 @@ func (w *Worker) runFormulaScene(
 				playerNote = t.Content
 			}
 		}
-		sysPrompt := prompts.AsyncEventFormulaNarrationSystem(persona.Name, persona.Instructions, persona.Style)
+		sysPrompt := prompts.ApplyTuning(
+			prompts.AsyncEventFormulaNarrationSystem(persona.Name, persona.Instructions, persona.Style),
+			packVoiceStyle(pack), "",
+		)
 		userPrompt := prompts.AsyncEventFormulaNarrationUser(
 			camp.Name, spec.Label, characterName, mechSummary, outcomeSummary, playerNote, highlights, ledgerExcerpts, campCtx,
 		)
@@ -364,9 +394,12 @@ func (w *Worker) runPersonaThreadTurn(
 				Content: t.Content,
 			})
 		}
-		sysPrompt := prompts.AsyncEventPersonaTurnSystem(
-			persona.Name, persona.Instructions, persona.Style, spec.OutcomePrompt,
-			displayTurn, ev.MaxTurns, isFinal,
+		sysPrompt := prompts.ApplyTuning(
+			prompts.AsyncEventPersonaTurnSystem(
+				persona.Name, persona.Instructions, persona.Style, spec.OutcomePrompt,
+				displayTurn, ev.MaxTurns, isFinal,
+			),
+			packVoiceStyle(pack), "",
 		)
 		userPrompt := prompts.AsyncEventPersonaTurnUser(
 			camp.Name, spec.Label, characterName, highlights, ledgerExcerpts, promptTurns, campCtx,

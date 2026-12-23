@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
 	"github.com/stephencshelton/discord-dnd-bot/internal/logging"
@@ -22,6 +23,10 @@ const (
 	// maxAttachmentRedirects caps HTTP redirect hops when fetching a Discord
 	// CDN attachment. Every hop is re-validated against Discord CDN hosts.
 	maxAttachmentRedirects = 3
+
+	// maxPromptPreviewRunes bounds each prompt-tuning field preview rendered by
+	// /campaign-config show so the summary stays scannable in Discord.
+	maxPromptPreviewRunes = 80
 )
 
 var (
@@ -422,7 +427,42 @@ func formatCampaignConfigSummary(campaignName string, pack *campaignpack.Pack) s
 		}
 	}
 
+	if pack.Prompts != nil && !pack.Prompts.IsEmpty() {
+		b.WriteString("\n**Prompt Tuning**\n")
+		fields := []struct {
+			name string
+			val  string
+		}{
+			{"voice_style", pack.Prompts.VoiceStyle},
+			{"art_style", pack.Prompts.ArtStyle},
+			{"notes_focus", pack.Prompts.NotesFocus},
+			{"prep_focus", pack.Prompts.PrepFocus},
+			{"recap_tone", pack.Prompts.RecapTone},
+			{"extract_focus", pack.Prompts.ExtractFocus},
+			{"critic_focus", pack.Prompts.CriticFocus},
+		}
+		for _, f := range fields {
+			trimmed := strings.TrimSpace(f.val)
+			if trimmed == "" {
+				continue
+			}
+			n := utf8.RuneCountInString(trimmed)
+			fmt.Fprintf(&b, "• `%s` (%d runes): %s\n", f.name, n, formatPromptTuningPreview(trimmed))
+		}
+	}
+
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// formatPromptTuningPreview collapses whitespace to a single line and truncates
+// s to maxPromptPreviewRunes on a rune boundary for /campaign-config show.
+func formatPromptTuningPreview(s string) string {
+	collapsed := strings.Join(strings.Fields(s), " ")
+	r := []rune(collapsed)
+	if len(r) <= maxPromptPreviewRunes {
+		return collapsed
+	}
+	return string(r[:maxPromptPreviewRunes]) + "…"
 }
 
 func sortedMapKeys[V any](m map[string]V) []string {
