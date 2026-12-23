@@ -148,15 +148,21 @@ func TestValidatePlayerTurn(t *testing.T) {
 }
 
 type fakeCostStore struct {
-	spendCalls    int
-	refundCalls   int
-	currencyCalls int
-	mutationCalls int
-	spendErr      error
-	currencyErr   error
-	lastSpendIdem string
-	lastRefIdem   string
-	lastRefundMut vtt.Mutation
+	spendCalls        int
+	refundCalls       int
+	meterSpendCalls   int
+	meterRefundCalls  int
+	currencyCalls     int
+	mutationCalls     int
+	spendErr          error
+	meterSpendErr     error
+	currencyErr       error
+	lastSpendIdem     string
+	lastRefIdem       string
+	lastMeterIdem     string
+	lastMeterRefIdem  string
+	lastMeterRefDelta int64
+	lastRefundMut     vtt.Mutation
 }
 
 func (f *fakeCostStore) SpendClock(_ context.Context, _ uuid.UUID, _ string, _ int64, _, _, _, idem string) (*trackers.Clock, *trackers.LedgerEntry, error) {
@@ -174,6 +180,22 @@ func (f *fakeCostStore) TickClock(_ context.Context, _ uuid.UUID, _ string, _ in
 	return &trackers.Clock{}, &trackers.LedgerEntry{}, nil
 }
 
+func (f *fakeCostStore) SpendCharacterTracker(_ context.Context, _, _ uuid.UUID, _ string, _ int64, _, _, _, idem, _ string) (*trackers.CharacterTracker, *trackers.LedgerEntry, error) {
+	f.meterSpendCalls++
+	f.lastMeterIdem = idem
+	if f.meterSpendErr != nil {
+		return nil, nil, f.meterSpendErr
+	}
+	return &trackers.CharacterTracker{}, &trackers.LedgerEntry{}, nil
+}
+
+func (f *fakeCostStore) UpsertAndAdjustCharacterTracker(_ context.Context, p db.TrackerUpsertAdjustParams) (*trackers.CharacterTracker, *trackers.LedgerEntry, error) {
+	f.meterRefundCalls++
+	f.lastMeterRefIdem = p.IdempotencyKey
+	f.lastMeterRefDelta = p.Delta
+	return &trackers.CharacterTracker{}, &trackers.LedgerEntry{}, nil
+}
+
 func (f *fakeCostStore) EnqueueCurrencySpend(_ context.Context, _ vtt.Mutation) (*vtt.Mutation, error) {
 	f.currencyCalls++
 	if f.currencyErr != nil {
@@ -188,27 +210,36 @@ func (f *fakeCostStore) EnqueueMutation(_ context.Context, m vtt.Mutation) (*vtt
 	return &vtt.Mutation{ID: uuid.New()}, nil
 }
 
-// TestRefundCostsRestoresClockAndCurrency verifies that RefundCosts restores
-// both startup clock spend and VTT currency spend using deterministic
-// idempotency keys when enqueue fails after ChargeCosts.
+// TestRefundCostsRestoresClockMeterAndCurrency verifies that RefundCosts
+// restores startup clock spend, character meter spend, and VTT currency spend
+// using deterministic idempotency keys when enqueue fails after ChargeCosts.
 func TestRefundCostsRestoresClockAndCurrency(t *testing.T) {
 	store := &fakeCostStore{}
 	campID := uuid.New()
 	evID := uuid.New()
+	charID := uuid.New()
 	spec := campaignpack.EventTypeSpec{
 		Label:        "Sponsor Audition",
 		Mode:         campaignpack.EventModePersonaThread,
 		ClockKey:     "downtime",
 		ClockCost:    4,
+		MeterCostKey: "downtime_actions",
+		MeterCost:    1,
 		CurrencyKey:  "gold",
 		CurrencyCost: 50,
 	}
 
-	if err := RefundCosts(context.Background(), store, campID, evID, "u1", "actor-1", "audition", spec); err != nil {
+	if err := RefundCosts(context.Background(), store, campID, evID, &charID, "u1", "actor-1", "audition", spec); err != nil {
 		t.Fatalf("RefundCosts unexpected error: %v", err)
 	}
 	if store.refundCalls != 1 {
 		t.Fatalf("clock refund calls = %d, want 1", store.refundCalls)
+	}
+	if store.meterRefundCalls != 1 || store.lastMeterRefDelta != 1 {
+		t.Fatalf("meter refund calls=%d delta=%d, want 1/1", store.meterRefundCalls, store.lastMeterRefDelta)
+	}
+	if wantMeterIdem := "event:" + evID.String() + ":meter_refund"; store.lastMeterRefIdem != wantMeterIdem {
+		t.Fatalf("meter refund idempotency_key = %q, want %q", store.lastMeterRefIdem, wantMeterIdem)
 	}
 	if store.mutationCalls != 1 {
 		t.Fatalf("currency refund mutation calls = %d, want 1", store.mutationCalls)
@@ -223,32 +254,81 @@ func TestRefundCostsRestoresClockAndCurrency(t *testing.T) {
 }
 
 // TestChargeCostsRefundsClockOnCurrencyFailure verifies atomic cost gating:
-// if the VTT currency debit fails after the campaign clock was spent, the
-// clock cost is immediately refunded using a deterministic idempotency key.
+// if the VTT currency debit fails after the campaign clock and character meter
+// were spent, both earlier charges are immediately refunded using deterministic
+// idempotency keys.
 func TestChargeCostsRefundsClockOnCurrencyFailure(t *testing.T) {
 	store := &fakeCostStore{currencyErr: vtt.ErrInsufficientFunds}
 	campID := uuid.New()
 	evID := uuid.New()
+	charID := uuid.New()
 	spec := campaignpack.EventTypeSpec{
 		Label:        "Sponsor Audition",
 		Mode:         campaignpack.EventModePersonaThread,
 		ClockKey:     "downtime",
 		ClockCost:    4,
+		MeterCostKey: "downtime_actions",
+		MeterCost:    1,
 		CurrencyKey:  "gold",
 		CurrencyCost: 50,
 	}
 
-	err := ChargeCosts(context.Background(), store, campID, evID, "u1", "actor-1", "audition", spec)
+	err := ChargeCosts(context.Background(), store, campID, evID, &charID, "u1", "actor-1", "audition", spec)
 	if !errors.Is(err, vtt.ErrInsufficientFunds) {
 		t.Fatalf("ChargeCosts err = %v, want ErrInsufficientFunds", err)
 	}
-	if store.spendCalls != 1 || store.currencyCalls != 1 || store.refundCalls != 1 {
-		t.Fatalf("calls spend=%d currency=%d refund=%d, want 1/1/1",
-			store.spendCalls, store.currencyCalls, store.refundCalls)
+	if store.spendCalls != 1 || store.meterSpendCalls != 1 || store.currencyCalls != 1 ||
+		store.refundCalls != 1 || store.meterRefundCalls != 1 {
+		t.Fatalf("calls clockSpend=%d meterSpend=%d currency=%d clockRefund=%d meterRefund=%d, want 1/1/1/1/1",
+			store.spendCalls, store.meterSpendCalls, store.currencyCalls, store.refundCalls, store.meterRefundCalls)
 	}
 	if store.lastSpendIdem == "" || store.lastRefIdem == "" || store.lastSpendIdem == store.lastRefIdem {
-		t.Fatalf("expected distinct non-empty idempotency keys, got spend=%q refund=%q",
+		t.Fatalf("expected distinct non-empty clock idempotency keys, got spend=%q refund=%q",
 			store.lastSpendIdem, store.lastRefIdem)
+	}
+	if store.lastMeterIdem == "" || store.lastMeterRefIdem == "" || store.lastMeterIdem == store.lastMeterRefIdem {
+		t.Fatalf("expected distinct non-empty meter idempotency keys, got spend=%q refund=%q",
+			store.lastMeterIdem, store.lastMeterRefIdem)
+	}
+}
+
+// TestChargeCostsMeterFailureRefundsClock verifies that an insufficient meter
+// balance (or missing character) rejects the event and refunds any already-spent
+// campaign clock without charging currency.
+func TestChargeCostsMeterFailureRefundsClock(t *testing.T) {
+	campID := uuid.New()
+	evID := uuid.New()
+	charID := uuid.New()
+	spec := campaignpack.EventTypeSpec{
+		Label:        "Downtime Craft",
+		Mode:         campaignpack.EventModeFormulaScene,
+		ClockKey:     "downtime",
+		ClockCost:    2,
+		MeterCostKey: "downtime_actions",
+		MeterCost:    1,
+		CurrencyKey:  "gp",
+		CurrencyCost: 10,
+	}
+
+	store := &fakeCostStore{meterSpendErr: trackers.ErrInsufficientMeter}
+	err := ChargeCosts(context.Background(), store, campID, evID, &charID, "u1", "actor-1", "craft", spec)
+	if !errors.Is(err, trackers.ErrInsufficientMeter) {
+		t.Fatalf("ChargeCosts err = %v, want ErrInsufficientMeter", err)
+	}
+	if store.spendCalls != 1 || store.refundCalls != 1 || store.currencyCalls != 0 {
+		t.Fatalf("expected clock refunded and currency untouched, got clockSpend=%d clockRefund=%d currency=%d",
+			store.spendCalls, store.refundCalls, store.currencyCalls)
+	}
+
+	// Missing character -> ErrNoCharacter + clock refunded.
+	noCharStore := &fakeCostStore{}
+	err = ChargeCosts(context.Background(), noCharStore, campID, evID, nil, "u1", "actor-1", "craft", spec)
+	if !errors.Is(err, ErrNoCharacter) {
+		t.Fatalf("ChargeCosts(nil char) err = %v, want ErrNoCharacter", err)
+	}
+	if noCharStore.spendCalls != 1 || noCharStore.refundCalls != 1 || noCharStore.meterSpendCalls != 0 {
+		t.Fatalf("expected clock refunded without meter call, got spend=%d refund=%d meter=%d",
+			noCharStore.spendCalls, noCharStore.refundCalls, noCharStore.meterSpendCalls)
 	}
 }
 
@@ -358,5 +438,92 @@ func TestRouteOutcomeDMReviewVsAuto(t *testing.T) {
 	if len(autoStore.proposals) != 0 || len(autoStore.ledgers) != 1 || len(autoStore.trackers) != 1 || len(autoStore.mutations) != 2 {
 		t.Fatalf("unexpected auto side effects: proposals=%d ledgers=%d trackers=%d mutations=%d",
 			len(autoStore.proposals), len(autoStore.ledgers), len(autoStore.trackers), len(autoStore.mutations))
+	}
+}
+
+// TestRouteOutcomeApplyAndRemoveStatus verifies that auto-mode event outcomes
+// enqueue idempotent vtt.MutationApplyStatus mutations (active=true for
+// apply_status, active=false for remove_status, supporting both plain IDs and
+// Compendium UUIDs), and skip gracefully when no synced VTT actor exists.
+func TestRouteOutcomeApplyAndRemoveStatus(t *testing.T) {
+	ev := Event{
+		ID:           uuid.New(),
+		CampaignID:   uuid.New(),
+		UserID:       "u1",
+		EventTypeKey: "carouse",
+		Mode:         campaignpack.EventModeFormulaScene,
+	}
+	spec := campaignpack.EventTypeSpec{
+		Label: "Carouse",
+		Mode:  campaignpack.EventModeFormulaScene,
+	}
+	outcome := &campaignpack.EventOutcomeSpec{
+		LedgerSummary: "Recovered from exhaustion but caught a chill.",
+		ApplyStatus:   "fatigued",
+		RemoveStatus:  "Compendium.pf2e.conditionitems.ActiveEffect.ABC1234567890",
+	}
+	autoPack := &campaignpack.Pack{
+		Version: campaignpack.SupportedVersion,
+		ApprovalPolicies: map[string]campaignpack.ApprovalMode{
+			"async_event": campaignpack.ApprovalModeAuto,
+		},
+	}
+
+	// With synced ExternalActorID: enqueues both apply and remove mutations.
+	store := &fakeOutcomeStore{}
+	receipt, err := RouteOutcome(context.Background(), store, OutcomeRequest{
+		Event:           ev,
+		Spec:            spec,
+		Pack:            autoPack,
+		Outcome:         outcome,
+		ExternalActorID: "Actor.abc123",
+	})
+	if err != nil {
+		t.Fatalf("RouteOutcome(auto with status) error: %v", err)
+	}
+	if receipt.LedgerID == nil || len(store.ledgers) != 1 {
+		t.Fatalf("expected 1 ledger entry, got %d", len(store.ledgers))
+	}
+	if len(store.mutations) != 2 {
+		t.Fatalf("expected 2 apply_status mutations, got %d: %+v", len(store.mutations), store.mutations)
+	}
+
+	applyMut := store.mutations[0]
+	if applyMut.Kind != vtt.MutationApplyStatus ||
+		applyMut.IdempotencyKey != "event:"+ev.ID.String()+":apply_status" ||
+		applyMut.Payload["status"] != "fatigued" ||
+		applyMut.Payload["active"] != true {
+		t.Fatalf("unexpected apply_status mutation: %+v", applyMut)
+	}
+	if err := vtt.ValidateMutation(applyMut); err != nil {
+		t.Fatalf("apply_status mutation failed ValidateMutation: %v", err)
+	}
+
+	removeMut := store.mutations[1]
+	if removeMut.Kind != vtt.MutationApplyStatus ||
+		removeMut.IdempotencyKey != "event:"+ev.ID.String()+":remove_status" ||
+		removeMut.Payload["status"] != "Compendium.pf2e.conditionitems.ActiveEffect.ABC1234567890" ||
+		removeMut.Payload["active"] != false {
+		t.Fatalf("unexpected remove_status mutation: %+v", removeMut)
+	}
+	if err := vtt.ValidateMutation(removeMut); err != nil {
+		t.Fatalf("remove_status mutation failed ValidateMutation: %v", err)
+	}
+
+	// Without ExternalActorID: ledger still succeeds, zero VTT mutations enqueued.
+	noActorStore := &fakeOutcomeStore{}
+	receipt, err = RouteOutcome(context.Background(), noActorStore, OutcomeRequest{
+		Event:           ev,
+		Spec:            spec,
+		Pack:            autoPack,
+		Outcome:         outcome,
+		ExternalActorID: "",
+	})
+	if err != nil {
+		t.Fatalf("RouteOutcome(no actor) unexpected error: %v", err)
+	}
+	if receipt.LedgerID == nil || len(noActorStore.ledgers) != 1 || len(noActorStore.mutations) != 0 {
+		t.Fatalf("no-actor outcome should write ledger and skip status mutations: ledgers=%d mutations=%d",
+			len(noActorStore.ledgers), len(noActorStore.mutations))
 	}
 }

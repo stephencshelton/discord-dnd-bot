@@ -8,8 +8,10 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/stephencshelton/discord-dnd-bot/internal/asyncevents"
 	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
+	"github.com/stephencshelton/discord-dnd-bot/internal/trackers"
 )
 
 // TestParseEventButtonCustomID verifies strict parsing of ev:<verb>:<uuid>
@@ -39,10 +41,12 @@ func TestBuildEventListEmbedAndUnknownType(t *testing.T) {
 		Version: campaignpack.SupportedVersion,
 		Events: map[string]campaignpack.EventTypeSpec{
 			"craft": {
-				Label:     "Workshop Session",
-				Mode:      campaignpack.EventModeFormulaScene,
-				ClockKey:  "downtime",
-				ClockCost: 2,
+				Label:        "Workshop Session",
+				Mode:         campaignpack.EventModeFormulaScene,
+				ClockKey:     "downtime",
+				ClockCost:    2,
+				MeterCostKey: "downtime_actions",
+				MeterCost:    1,
 			},
 		},
 	}
@@ -58,11 +62,15 @@ func TestBuildEventListEmbedAndUnknownType(t *testing.T) {
 			CreatedAt:    created,
 		},
 	}
-	embed := buildEventListEmbed("Kyonin", pack, recent)
+	status := "hp **28/32** · 120 gp\nStatuses: fatigued · Downtime Actions: **2/3**"
+	embed := buildEventListEmbed("Kyonin", pack, recent, status)
 	if embed.Color != colorIndigo {
 		t.Errorf("event list color = 0x%x, want 0x%x", embed.Color, colorIndigo)
 	}
 	assertEmbedWithinDiscordLimits(t, embed)
+	if len(embed.Fields) == 0 || embed.Fields[0].Name != "Character Status" || embed.Fields[0].Value != status {
+		t.Fatalf("expected Character Status as first embed field, got %+v", embed.Fields)
+	}
 
 	var joined strings.Builder
 	for _, f := range embed.Fields {
@@ -70,7 +78,7 @@ func TestBuildEventListEmbedAndUnknownType(t *testing.T) {
 	}
 	out := joined.String()
 	wantTS := fmt.Sprintf("<t:%d:R>", created.Unix())
-	for _, want := range []string{"`craft`", "Workshop Session", "cost 2 downtime", wantTS, "<#998877665544>"} {
+	for _, want := range []string{"`craft`", "Workshop Session", "cost 2 downtime", "cost 1 downtime_actions", wantTS, "<#998877665544>"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("event list embed missing %q:\n%s", want, out)
 		}
@@ -105,7 +113,7 @@ func TestBuildEventListEmbedBoundsLargeLists(t *testing.T) {
 			CreatedAt:    time.Now().UTC(),
 		})
 	}
-	embed := buildEventListEmbed("Kyonin", &campaignpack.Pack{Events: events}, recent)
+	embed := buildEventListEmbed("Kyonin", &campaignpack.Pack{Events: events}, recent, "")
 	assertEmbedWithinDiscordLimits(t, embed)
 }
 
@@ -176,5 +184,23 @@ func TestFormatEventStartConfirmationMentionsInvitedPlayer(t *testing.T) {
 	})
 	if !strings.Contains(fmsg, "<@424242>") || !strings.Contains(fmsg, "Solo Trial") {
 		t.Errorf("invite formula_scene confirmation = %q, want mention and label", fmsg)
+	}
+}
+
+// TestFormatCostErrorMeterAndNoCharacter verifies actionable user-facing error
+// messages when a player lacks sufficient downtime budget or has no linked PC.
+func TestFormatCostErrorMeterAndNoCharacter(t *testing.T) {
+	spec := campaignpack.EventTypeSpec{
+		Label:        "Carouse",
+		MeterCostKey: "downtime_actions",
+		MeterCost:    1,
+	}
+	msg := formatCostError(spec, trackers.ErrInsufficientMeter)
+	if !strings.Contains(msg, "downtime_actions") || !strings.Contains(msg, "Carouse") {
+		t.Errorf("insufficient meter msg = %q, want meter key and label", msg)
+	}
+	noCharMsg := formatCostError(spec, asyncevents.ErrNoCharacter)
+	if !strings.Contains(noCharMsg, "/character add") || !strings.Contains(noCharMsg, "downtime_actions") {
+		t.Errorf("no character msg = %q, want /character add guidance", noCharMsg)
 	}
 }

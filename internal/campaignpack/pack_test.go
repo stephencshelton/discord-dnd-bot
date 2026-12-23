@@ -664,3 +664,90 @@ func TestParsePromptTuningRejectsCapsAndUnknownFields(t *testing.T) {
 		})
 	}
 }
+
+// TestParseDowntimeBudgetMeterCostAndStatuses verifies that downtime_budget,
+// event meter_cost_key/meter_cost, and outcome apply_status/remove_status
+// (including Foundry Compendium UUIDs) parse and round-trip cleanly.
+func TestParseDowntimeBudgetMeterCostAndStatuses(t *testing.T) {
+	raw := `{
+		"version": 1,
+		"downtime_budget": {
+			"meter_key": "downtime_actions",
+			"label": "Downtime Actions",
+			"refill_amount": 2,
+			"max_amount": 3
+		},
+		"events": {
+			"carouse": {
+				"label": "Carouse",
+				"mode": "formula_scene",
+				"meter_cost_key": "downtime_actions",
+				"meter_cost": 1,
+				"success_outcome": {
+					"ledger_summary": "Made a useful contact.",
+					"remove_status": "Compendium.pf2e.conditionitems.ActiveEffect.ABC1234567890"
+				},
+				"failure_outcome": {
+					"ledger_summary": "Overdid it at the tavern.",
+					"apply_status": "fatigued"
+				}
+			}
+		}
+	}`
+	pack, err := Parse([]byte(raw))
+	if err != nil {
+		t.Fatalf("Parse(valid downtime budget + status outcomes) unexpected error: %v", err)
+	}
+	if pack.DowntimeBudget == nil || pack.DowntimeBudget.MeterKey != "downtime_actions" ||
+		pack.DowntimeBudget.EffectiveLabel() != "Downtime Actions" ||
+		pack.DowntimeBudget.RefillAmount != 2 || pack.DowntimeBudget.MaxAmount != 3 {
+		t.Fatalf("unexpected DowntimeBudget: %+v", pack.DowntimeBudget)
+	}
+	ev := pack.Events["carouse"]
+	if ev.MeterCostKey != "downtime_actions" || ev.MeterCost != 1 {
+		t.Fatalf("unexpected meter cost: key=%q cost=%d", ev.MeterCostKey, ev.MeterCost)
+	}
+	if ev.SuccessOutcome == nil || ev.SuccessOutcome.RemoveStatus != "Compendium.pf2e.conditionitems.ActiveEffect.ABC1234567890" {
+		t.Fatalf("unexpected success outcome: %+v", ev.SuccessOutcome)
+	}
+	if ev.FailureOutcome == nil || ev.FailureOutcome.ApplyStatus != "fatigued" {
+		t.Fatalf("unexpected failure outcome: %+v", ev.FailureOutcome)
+	}
+
+	marshaled, err := pack.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal failed: %v", err)
+	}
+	if _, err := Parse(marshaled); err != nil {
+		t.Fatalf("re-Parse after Marshal failed: %v", err)
+	}
+}
+
+// TestParseDowntimeBudgetAndStatusValidationRejectsInvalid guards validation
+// bounds on downtime_budget, event meter costs, and outcome status refs.
+func TestParseDowntimeBudgetAndStatusValidationRejectsInvalid(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"negative_meter_cost", `{"events":{"a":{"label":"A","mode":"formula_scene","meter_cost_key":"dt","meter_cost":-1}}}`},
+		{"meter_cost_missing_key", `{"events":{"a":{"label":"A","mode":"formula_scene","meter_cost":1}}}`},
+		{"meter_cost_invalid_key", `{"events":{"a":{"label":"A","mode":"formula_scene","meter_cost_key":"bad key!","meter_cost":1}}}`},
+		{"budget_missing_meter_key", `{"downtime_budget":{"refill_amount":2}}`},
+		{"budget_zero_refill", `{"downtime_budget":{"meter_key":"dt","refill_amount":0}}`},
+		{"budget_negative_refill", `{"downtime_budget":{"meter_key":"dt","refill_amount":-1}}`},
+		{"budget_negative_max", `{"downtime_budget":{"meter_key":"dt","refill_amount":2,"max_amount":-1}}`},
+		{"budget_max_below_refill", `{"downtime_budget":{"meter_key":"dt","refill_amount":3,"max_amount":2}}`},
+		{"whitespace_apply_status", `{"events":{"a":{"label":"A","mode":"formula_scene","failure_outcome":{"apply_status":"   "}}}}`},
+		{"whitespace_remove_status", `{"events":{"a":{"label":"A","mode":"formula_scene","success_outcome":{"remove_status":" \t "}}}}`},
+		{"oversized_apply_status", `{"events":{"a":{"label":"A","mode":"formula_scene","failure_outcome":{"apply_status":"` + strings.Repeat("a", MaxStatusRefLen+1) + `"}}}}`},
+		{"budget_unknown_field", `{"downtime_budget":{"meter_key":"dt","refill_amount":2,"bogus":true}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Parse([]byte(tc.raw)); err == nil {
+				t.Errorf("Parse(%s) succeeded, want error", tc.name)
+			}
+		})
+	}
+}

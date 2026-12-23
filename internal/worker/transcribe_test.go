@@ -1,8 +1,16 @@
 package worker
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
+
+	"github.com/google/uuid"
+
+	"github.com/stephencshelton/discord-dnd-bot/internal/db"
+	"github.com/stephencshelton/discord-dnd-bot/internal/trackers"
 )
 
 // TestChunkMarkdownPreservesLines is the regression test for unreadable session
@@ -64,5 +72,89 @@ func TestChunkMarkdownEdgeCases(t *testing.T) {
 	}
 	if strings.Join(chunks, "") != long {
 		t.Error("hard-split lost or reordered content")
+	}
+}
+
+type fakeDowntimeRefillStore struct {
+	pcs         []db.PlayerCharacter
+	failCharID  uuid.UUID
+	seenIdem    map[string]bool
+	balances    map[uuid.UUID]int64
+	refillCalls []db.TrackerRefillParams
+}
+
+func (f *fakeDowntimeRefillStore) ListPCs(_ context.Context, _ uuid.UUID) ([]db.PlayerCharacter, error) {
+	return f.pcs, nil
+}
+
+func (f *fakeDowntimeRefillStore) RefillCharacterTracker(_ context.Context, p db.TrackerRefillParams) (*trackers.CharacterTracker, *trackers.LedgerEntry, error) {
+	f.refillCalls = append(f.refillCalls, p)
+	if p.CharacterID == f.failCharID {
+		return nil, nil, errors.New("simulated transient db error")
+	}
+	if f.seenIdem[p.IdempotencyKey] {
+		return &trackers.CharacterTracker{Value: f.balances[p.CharacterID]}, &trackers.LedgerEntry{}, nil
+	}
+	f.seenIdem[p.IdempotencyKey] = true
+	d, next, err := trackers.ComputeMeterRefill(f.balances[p.CharacterID], p.Amount, p.MaxAmount)
+	if err != nil {
+		return nil, nil, err
+	}
+	f.balances[p.CharacterID] = next
+	return &trackers.CharacterTracker{Value: next}, &trackers.LedgerEntry{Delta: d, ResultingValue: next}, nil
+}
+
+// TestRefillDowntimeBudgetsIdempotentAndBestEffort verifies that post-session
+// downtime budget refill updates all PCs with session-scoped idempotency keys
+// (so retries never double-refill), continues past per-character errors without
+// failing the completed session, and is a no-op when downtime_budget is unset.
+func TestRefillDowntimeBudgetsIdempotentAndBestEffort(t *testing.T) {
+	campID := uuid.New()
+	sessID := uuid.New()
+	pc1 := db.PlayerCharacter{ID: uuid.New(), CampaignID: campID, Name: "Lyra"}
+	pc2 := db.PlayerCharacter{ID: uuid.New(), CampaignID: campID, Name: "Throck"}
+
+	cfg := json.RawMessage(`{"version":1,"downtime_budget":{"meter_key":"downtime_actions","label":"Downtime Actions","refill_amount":2,"max_amount":3}}`)
+	camp := &db.Campaign{ID: campID, Config: cfg}
+
+	store := &fakeDowntimeRefillStore{
+		pcs:      []db.PlayerCharacter{pc1, pc2},
+		seenIdem: map[string]bool{},
+		balances: map[uuid.UUID]int64{pc1.ID: 0, pc2.ID: 2},
+	}
+
+	got := refillDowntimeBudgets(context.Background(), store, camp, sessID, nil)
+	if got != 2 {
+		t.Fatalf("first refill count = %d, want 2", got)
+	}
+	if store.balances[pc1.ID] != 2 || store.balances[pc2.ID] != 3 {
+		t.Fatalf("balances after first refill = %v, want pc1=2 pc2=3", store.balances)
+	}
+
+	// Retry with same sessionID must NOT double-refill.
+	got = refillDowntimeBudgets(context.Background(), store, camp, sessID, nil)
+	if got != 2 {
+		t.Fatalf("retry refill count = %d, want 2", got)
+	}
+	if store.balances[pc1.ID] != 2 || store.balances[pc2.ID] != 3 {
+		t.Fatalf("balances after retry = %v, want unchanged pc1=2 pc2=3", store.balances)
+	}
+
+	// Error on one PC must not stop refilling the other PC.
+	sess2 := uuid.New()
+	store.failCharID = pc1.ID
+	got = refillDowntimeBudgets(context.Background(), store, camp, sess2, nil)
+	if got != 1 {
+		t.Fatalf("partial-failure refill count = %d, want 1", got)
+	}
+
+	// Campaign without downtime_budget is a clean no-op.
+	emptyCamp := &db.Campaign{ID: campID, Config: json.RawMessage(`{}`)}
+	beforeCalls := len(store.refillCalls)
+	if got := refillDowntimeBudgets(context.Background(), store, emptyCamp, sess2, nil); got != 0 {
+		t.Fatalf("empty pack refill count = %d, want 0", got)
+	}
+	if len(store.refillCalls) != beforeCalls {
+		t.Fatalf("empty pack should not invoke RefillCharacterTracker")
 	}
 }

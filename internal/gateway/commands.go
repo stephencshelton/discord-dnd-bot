@@ -460,6 +460,14 @@ func allCommandSpecs() []commandSpec {
 						discord.ApplicationCommandOptionString{Name: "reason", Description: "Optional reason recorded in the ledger"},
 					},
 				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "refill",
+					Description: "Refill the campaign's downtime budget meter for all PCs or one character (requires Manage Server)",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionInt{Name: "amount", Description: "Optional override refill amount (defaults to pack downtime_budget.refill_amount)"},
+						discord.ApplicationCommandOptionString{Name: "character", Description: "Optional single character name (omit to refill all PCs)", Autocomplete: true},
+					},
+				},
 			},
 		}},
 

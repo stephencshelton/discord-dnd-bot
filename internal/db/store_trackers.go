@@ -722,6 +722,298 @@ func (s *Store) UpsertAndAdjustCharacterTracker(
 	return updated, entry, nil
 }
 
+// SpendCharacterTracker atomically deducts a positive amount from an existing
+// character tracker, enforcing a non-negative (and min_value) floor via
+// trackers.ApplyMeterSpend. Returns trackers.ErrInsufficientMeter if the
+// tracker does not exist yet or lacks sufficient balance, and replays cleanly
+// on duplicate idempotency_key.
+func (s *Store) SpendCharacterTracker(
+	ctx context.Context,
+	campaignID, characterID uuid.UUID,
+	key string,
+	amount int64,
+	actorUserID, source, reason, idempotencyKey, correlationID string,
+) (*trackers.CharacterTracker, *trackers.LedgerEntry, error) {
+	key = strings.TrimSpace(key)
+	idempotencyKey = strings.TrimSpace(idempotencyKey)
+	if key == "" {
+		return nil, nil, fmt.Errorf("%w: tracker key is required", trackers.ErrInvalidInput)
+	}
+	if idempotencyKey == "" {
+		return nil, nil, fmt.Errorf("%w: idempotency_key is required", trackers.ErrInvalidInput)
+	}
+	if amount <= 0 {
+		return nil, nil, fmt.Errorf("%w: spend amount must be positive (got %d)", trackers.ErrInvalidInput, amount)
+	}
+
+	tx, err := s.db.Pool.Begin(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("begin spend character tracker tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Lock the tracker row FIRST to serialize concurrent spends and retries.
+	tr, err := scanCharacterTracker(tx.QueryRow(ctx,
+		`SELECT `+characterTrackerCols+`
+		 FROM character_trackers
+		 WHERE campaign_id = $1 AND character_id = $2 AND key = $3
+		 FOR UPDATE`,
+		campaignID, characterID, key))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil, fmt.Errorf("%w: meter %q has not been initialized (balance 0, requires %d)",
+			trackers.ErrInsufficientMeter, key, amount)
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("lock character tracker for spend: %w", err)
+	}
+
+	// Idempotency check AFTER acquiring the row lock.
+	existing, err := scanTrackerLedgerEntry(tx.QueryRow(ctx,
+		`SELECT `+trackerLedgerCols+`
+		 FROM tracker_ledger
+		 WHERE campaign_id = $1 AND idempotency_key = $2`,
+		campaignID, idempotencyKey))
+	if err == nil {
+		if cerr := tx.Commit(ctx); cerr != nil {
+			return nil, nil, fmt.Errorf("commit idempotent spend tracker tx: %w", cerr)
+		}
+		return tr, existing, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil, fmt.Errorf("check existing spend tracker ledger entry: %w", err)
+	}
+
+	nextVal, err := trackers.ApplyMeterSpend(*tr, amount)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	updated, err := scanCharacterTracker(tx.QueryRow(ctx,
+		`UPDATE character_trackers
+		 SET value = $1, updated_at = now()
+		 WHERE id = $2
+		 RETURNING `+characterTrackerCols,
+		nextVal, tr.ID))
+	if err != nil {
+		return nil, nil, fmt.Errorf("update character tracker spend value: %w", err)
+	}
+
+	cleanReason := trimReason(reason)
+	entry, err := scanTrackerLedgerEntry(tx.QueryRow(ctx,
+		`INSERT INTO tracker_ledger
+		   (campaign_id, target_kind, target_key, character_id, actor_user_id,
+		    source, delta, resulting_value, reason, idempotency_key)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		 RETURNING `+trackerLedgerCols,
+		campaignID, string(trackers.TargetKindCharacterTracker), key, characterID,
+		strings.TrimSpace(actorUserID), strings.TrimSpace(source),
+		-amount, nextVal, cleanReason, idempotencyKey))
+	if err != nil {
+		return nil, nil, fmt.Errorf("insert spend character tracker ledger entry: %w", err)
+	}
+
+	if vttMeter := strings.TrimSpace(updated.VTTMeterKey); vttMeter != "" {
+		if err := enqueueTrackerVTTMeterTx(ctx, tx, campaignID, characterID, vttMeter, -amount, nextVal, cleanReason, idempotencyKey, correlationID); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, nil, fmt.Errorf("commit spend character tracker tx: %w", err)
+	}
+	return updated, entry, nil
+}
+
+// TrackerRefillParams describes an atomic, idempotent character meter refill
+// (creating the meter on first use, clamping at MaxAmount when MaxAmount > 0).
+type TrackerRefillParams struct {
+	CampaignID     uuid.UUID
+	CharacterID    uuid.UUID
+	Key            string
+	Label          string
+	Amount         int64
+	MaxAmount      int64
+	ActorUserID    string
+	Source         string
+	Reason         string
+	IdempotencyKey string
+	CorrelationID  string
+}
+
+// RefillCharacterTracker atomically refills a character meter by Amount up to
+// MaxAmount (when MaxAmount > 0), creating the meter with min_value=0 if it
+// does not yet exist. Locking the parent player_characters row FOR UPDATE
+// serializes concurrent refills and guarantees idempotent replay on duplicate
+// idempotency_key (e.g. post-session worker retries).
+func (s *Store) RefillCharacterTracker(
+	ctx context.Context,
+	p TrackerRefillParams,
+) (*trackers.CharacterTracker, *trackers.LedgerEntry, error) {
+	key := strings.TrimSpace(p.Key)
+	idempotencyKey := strings.TrimSpace(p.IdempotencyKey)
+	if key == "" {
+		return nil, nil, fmt.Errorf("%w: tracker key is required", trackers.ErrInvalidInput)
+	}
+	if idempotencyKey == "" {
+		return nil, nil, fmt.Errorf("%w: idempotency_key is required", trackers.ErrInvalidInput)
+	}
+
+	tx, err := s.db.Pool.Begin(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("begin refill character tracker tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var discordUserID string
+	err = tx.QueryRow(ctx,
+		`SELECT COALESCE(discord_user_id, '')
+		 FROM player_characters
+		 WHERE id = $1 AND campaign_id = $2
+		 FOR UPDATE`,
+		p.CharacterID, p.CampaignID).Scan(&discordUserID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil, trackers.ErrNotFound
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("lock character for tracker refill: %w", err)
+	}
+
+	existingEntry, err := scanTrackerLedgerEntry(tx.QueryRow(ctx,
+		`SELECT `+trackerLedgerCols+`
+		 FROM tracker_ledger
+		 WHERE campaign_id = $1 AND idempotency_key = $2`,
+		p.CampaignID, idempotencyKey))
+	if err == nil {
+		cur, ferr := scanCharacterTracker(tx.QueryRow(ctx,
+			`SELECT `+characterTrackerCols+`
+			 FROM character_trackers
+			 WHERE campaign_id = $1 AND character_id = $2 AND key = $3`,
+			p.CampaignID, p.CharacterID, key))
+		if ferr != nil {
+			return nil, nil, fmt.Errorf("fetch tracker for idempotent refill replay: %w", ferr)
+		}
+		if cerr := tx.Commit(ctx); cerr != nil {
+			return nil, nil, fmt.Errorf("commit idempotent refill tracker tx: %w", cerr)
+		}
+		return cur, existingEntry, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil, fmt.Errorf("check existing refill tracker ledger entry: %w", err)
+	}
+
+	existingTr, err := scanCharacterTracker(tx.QueryRow(ctx,
+		`SELECT `+characterTrackerCols+`
+		 FROM character_trackers
+		 WHERE campaign_id = $1 AND character_id = $2 AND key = $3
+		 FOR UPDATE`,
+		p.CampaignID, p.CharacterID, key))
+	if errors.Is(err, pgx.ErrNoRows) {
+		existingTr = nil
+	} else if err != nil {
+		return nil, nil, fmt.Errorf("lock existing character tracker for refill: %w", err)
+	}
+
+	var currentVal int64
+	if existingTr != nil {
+		currentVal = existingTr.Value
+	}
+	appliedDelta, nextVal, err := trackers.ComputeMeterRefill(currentVal, p.Amount, p.MaxAmount)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	zero := int64(0)
+	var candidate trackers.CharacterTracker
+	if existingTr == nil {
+		lbl := strings.TrimSpace(p.Label)
+		if lbl == "" {
+			lbl = key
+		}
+		candidate = trackers.CharacterTracker{
+			CampaignID:  p.CampaignID,
+			CharacterID: p.CharacterID,
+			Key:         key,
+			Label:       lbl,
+			Value:       nextVal,
+			MinValue:    &zero,
+		}
+		if p.MaxAmount > 0 && nextVal <= p.MaxAmount {
+			maxCopy := p.MaxAmount
+			candidate.MaxValue = &maxCopy
+		}
+	} else {
+		candidate = *existingTr
+		if lbl := strings.TrimSpace(p.Label); lbl != "" {
+			candidate.Label = lbl
+		}
+		candidate.Value = nextVal
+		if candidate.MinValue == nil {
+			candidate.MinValue = &zero
+		}
+		if p.MaxAmount > 0 && nextVal <= p.MaxAmount {
+			maxCopy := p.MaxAmount
+			candidate.MaxValue = &maxCopy
+		}
+	}
+	if err := trackers.ValidateCharacterTracker(candidate); err != nil {
+		return nil, nil, err
+	}
+
+	var updated *trackers.CharacterTracker
+	if existingTr == nil {
+		updated, err = scanCharacterTracker(tx.QueryRow(ctx,
+			`INSERT INTO character_trackers
+			   (campaign_id, character_id, key, label, value, min_value, max_value, vtt_meter_key)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			 RETURNING `+characterTrackerCols,
+			candidate.CampaignID, candidate.CharacterID, candidate.Key, candidate.Label,
+			candidate.Value, candidate.MinValue, candidate.MaxValue, candidate.VTTMeterKey))
+		if err != nil {
+			return nil, nil, fmt.Errorf("insert refilled character tracker: %w", err)
+		}
+	} else {
+		updated, err = scanCharacterTracker(tx.QueryRow(ctx,
+			`UPDATE character_trackers
+			 SET label = $1,
+			     value = $2,
+			     min_value = $3,
+			     max_value = $4,
+			     updated_at = now()
+			 WHERE id = $5
+			 RETURNING `+characterTrackerCols,
+			candidate.Label, candidate.Value, candidate.MinValue, candidate.MaxValue,
+			existingTr.ID))
+		if err != nil {
+			return nil, nil, fmt.Errorf("update refilled character tracker: %w", err)
+		}
+	}
+
+	cleanReason := trimReason(p.Reason)
+	entry, err := scanTrackerLedgerEntry(tx.QueryRow(ctx,
+		`INSERT INTO tracker_ledger
+		   (campaign_id, target_kind, target_key, character_id, actor_user_id,
+		    source, delta, resulting_value, reason, idempotency_key)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		 RETURNING `+trackerLedgerCols,
+		p.CampaignID, string(trackers.TargetKindCharacterTracker), key, p.CharacterID,
+		strings.TrimSpace(p.ActorUserID), strings.TrimSpace(p.Source),
+		appliedDelta, updated.Value, cleanReason, idempotencyKey))
+	if err != nil {
+		return nil, nil, fmt.Errorf("insert refill tracker ledger entry: %w", err)
+	}
+
+	if vttMeter := strings.TrimSpace(updated.VTTMeterKey); vttMeter != "" && appliedDelta != 0 && strings.TrimSpace(discordUserID) != "" {
+		if err := enqueueTrackerVTTMeterForUserTx(ctx, tx, p.CampaignID, discordUserID, vttMeter, appliedDelta, updated.Value, cleanReason, idempotencyKey, p.CorrelationID); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, nil, fmt.Errorf("commit refill character tracker tx: %w", err)
+	}
+	return updated, entry, nil
+}
+
 // enqueueTrackerVTTMeterTx enqueues an idempotent VTT adjust_meter outbox
 // mutation within the caller's transaction when the character has a linked
 // Discord user with a synced VTT character snapshot in this campaign.

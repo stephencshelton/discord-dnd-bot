@@ -12,8 +12,10 @@ import (
 	"github.com/disgoorg/disgo/events"
 	"github.com/google/uuid"
 
+	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
 	"github.com/stephencshelton/discord-dnd-bot/internal/discordfmt"
+	"github.com/stephencshelton/discord-dnd-bot/internal/trackers"
 )
 
 const (
@@ -229,7 +231,7 @@ func (g *Gateway) handleCharacterShow(ctx context.Context, ic *ictx, camp *db.Ca
 		pc = found
 	}
 
-	embed, overflow := characterEmbed(*pc)
+	embed, overflow := characterEmbedWithStatus(*pc, g.characterSheetStatus(ctx, camp, *pc))
 	var comps []discord.LayoutComponent
 	if ic.guildID() != "" {
 		comps = shareButtonRow(shareCharCustomID(pc.ID))
@@ -237,16 +239,46 @@ func (g *Gateway) handleCharacterShow(ctx context.Context, ic *ictx, camp *db.Ca
 	return ic.replyEmbedLongComponents(embed, overflow, comps, true)
 }
 
-// characterEmbed renders a player character as a detail card, returning any
-// notes overflow for the caller to post as follow-ups.
+// characterSheetStatus performs a best-effort lookup of a character's synced
+// Foundry VTT snapshot (and optional downtime budget meter) for display on
+// /character show. Returns "" when no synced snapshot exists.
+func (g *Gateway) characterSheetStatus(ctx context.Context, camp *db.Campaign, pc db.PlayerCharacter) string {
+	if g.store == nil || camp == nil || strings.TrimSpace(pc.DiscordUserID) == "" {
+		return ""
+	}
+	snap, err := g.store.GetCharacterSnapshotByUser(ctx, camp.ID, pc.DiscordUserID)
+	if err != nil || snap == nil {
+		return ""
+	}
+	var budget *campaignpack.DowntimeBudgetSpec
+	var downtimeMeter *trackers.CharacterTracker
+	if pack, perr := campaignpack.Parse(camp.Config); perr == nil && pack.DowntimeBudget != nil && strings.TrimSpace(pack.DowntimeBudget.MeterKey) != "" {
+		budget = pack.DowntimeBudget
+		if m, merr := g.store.GetCharacterTracker(ctx, camp.ID, pc.ID, budget.MeterKey); merr == nil {
+			downtimeMeter = m
+		}
+	}
+	return formatCompactSheetStatus(snap, downtimeMeter, budget)
+}
+
+// characterEmbed renders a player character as a detail card without synced
+// VTT sheet status, returning any notes overflow for the caller to post as
+// follow-ups.
 func characterEmbed(pc db.PlayerCharacter) (discord.Embed, string) {
+	return characterEmbedWithStatus(pc, "")
+}
+
+// characterEmbedWithStatus renders a player character as a detail card,
+// including an optional synced VTT sheet status field when sheetStatus is
+// non-empty.
+func characterEmbedWithStatus(pc db.PlayerCharacter, sheetStatus string) (discord.Embed, string) {
 	notes := strings.TrimSpace(pc.Notes)
 	if notes == "" {
 		notes = "_No notes yet. Recorded deeds are added here when a `/review-session` proposal is approved._"
 	}
 	body, overflow := splitForShow(notes, showDescBudget)
 
-	fields := make([]discord.EmbedField, 0, 4)
+	fields := make([]discord.EmbedField, 0, 5)
 	if strings.TrimSpace(pc.Class) != "" {
 		fields = append(fields, discord.EmbedField{Name: "Class", Value: pc.Class, Inline: boolPtr(true)})
 	}
@@ -258,6 +290,9 @@ func characterEmbed(pc db.PlayerCharacter) (discord.Embed, string) {
 	}
 	if pc.DiscordUserID != "" {
 		fields = append(fields, discord.EmbedField{Name: "Player", Value: "<@" + pc.DiscordUserID + ">", Inline: boolPtr(true)})
+	}
+	if status := strings.TrimSpace(sheetStatus); status != "" {
+		fields = append(fields, discord.EmbedField{Name: "Synced Sheet Status", Value: status, Inline: boolPtr(false)})
 	}
 
 	title := "Character · " + pc.Name
@@ -406,7 +441,7 @@ func (g *Gateway) handleShareButton(ctx context.Context, e *events.ComponentInte
 			})
 			return
 		}
-		embed, overflow := characterEmbed(*pc)
+		embed, overflow := characterEmbedWithStatus(*pc, g.characterSheetStatus(ctx, camp, *pc))
 		g.postSharedEmbed(e, embed, overflow)
 	}
 }
@@ -580,7 +615,7 @@ func (g *Gateway) handleInspectSelectMenu(ctx context.Context, e *events.Compone
 			})
 			return
 		}
-		embed, overflow := characterEmbed(*pc)
+		embed, overflow := characterEmbedWithStatus(*pc, g.characterSheetStatus(ctx, camp, *pc))
 		var comps []discord.LayoutComponent
 		if e.GuildID() != nil {
 			comps = shareButtonRow(shareCharCustomID(pc.ID))

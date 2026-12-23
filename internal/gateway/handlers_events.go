@@ -207,7 +207,7 @@ func (g *Gateway) launchAsyncEvent(
 		return ic.followup(fmt.Sprintf("Event `%s` is already running (`%s`).", spec.Label, ev.ID))
 	}
 
-	if err := asyncevents.ChargeCosts(ctx, g.store, camp.ID, ev.ID, target.userID, externalActorID, typeKey, spec); err != nil {
+	if err := asyncevents.ChargeCosts(ctx, g.store, camp.ID, ev.ID, charID, target.userID, externalActorID, typeKey, spec); err != nil {
 		_, _, _ = g.store.TransitionAsyncEventStatus(ctx, ev.ID, ev.Status, string(asyncevents.StatusCancelled), ev.TurnCount, ev.State)
 		log.Warn("async event cost check failed", "event_id", ev.ID, "event_type", typeKey, "err", err)
 		return ic.followup(formatCostError(spec, err))
@@ -232,7 +232,7 @@ func (g *Gateway) launchAsyncEvent(
 	forceResolve := spec.Mode == campaignpack.EventModeFormulaScene
 	reserved, ok, err := g.store.ReserveAsyncEventTurn(ctx, ev.ID, note, incrementTurn, forceResolve, now)
 	if err != nil || !ok {
-		if rerr := asyncevents.RefundCosts(ctx, g.store, camp.ID, ev.ID, target.userID, externalActorID, typeKey, spec); rerr != nil {
+		if rerr := asyncevents.RefundCosts(ctx, g.store, camp.ID, ev.ID, charID, target.userID, externalActorID, typeKey, spec); rerr != nil {
 			log.Error("failed to refund async event costs after reserve failure", "event_id", ev.ID, "err", rerr)
 		}
 		_, _, _ = g.store.TransitionAsyncEventStatus(ctx, ev.ID, ev.Status, string(asyncevents.StatusCancelled), ev.TurnCount, ev.State)
@@ -249,7 +249,7 @@ func (g *Gateway) launchAsyncEvent(
 		TurnNumber: reserved.WorkerSeq,
 		Resolve:    reserved.ShouldClose,
 	}); err != nil {
-		if rerr := asyncevents.RefundCosts(ctx, g.store, camp.ID, ev.ID, target.userID, externalActorID, typeKey, spec); rerr != nil {
+		if rerr := asyncevents.RefundCosts(ctx, g.store, camp.ID, ev.ID, charID, target.userID, externalActorID, typeKey, spec); rerr != nil {
 			log.Error("failed to refund async event costs after enqueue failure", "event_id", ev.ID, "err", rerr)
 		}
 		_, _, _ = g.store.TransitionAsyncEventStatus(ctx, ev.ID, reserved.Event.Status, string(asyncevents.StatusCancelled), reserved.Event.TurnCount, reserved.Event.State)
@@ -295,7 +295,20 @@ func (g *Gateway) handleEventList(ctx context.Context, ic *ictx) error {
 	if err != nil {
 		return fmt.Errorf("list async events: %w", err)
 	}
-	return ic.replyEmbedEphemeral(buildEventListEmbed(camp.Name, pack, recent))
+	var snap *vtt.SheetSnapshot
+	if s, serr := g.store.GetCharacterSnapshotByUser(ctx, camp.ID, ic.userID()); serr == nil {
+		snap = s
+	}
+	var downtimeMeter *trackers.CharacterTracker
+	if pack.DowntimeBudget != nil && strings.TrimSpace(pack.DowntimeBudget.MeterKey) != "" {
+		if pc, perr := g.userCharacter(ctx, camp.ID, ic.userID()); perr == nil && pc != nil {
+			if m, merr := g.store.GetCharacterTracker(ctx, camp.ID, pc.ID, pack.DowntimeBudget.MeterKey); merr == nil {
+				downtimeMeter = m
+			}
+		}
+	}
+	sheetStatus := formatCompactSheetStatus(snap, downtimeMeter, pack.DowntimeBudget)
+	return ic.replyEmbedEphemeral(buildEventListEmbed(camp.Name, pack, recent, sheetStatus))
 }
 
 func (g *Gateway) handleEventCancel(ctx context.Context, ic *ictx) error {
@@ -505,6 +518,10 @@ func formatCostError(spec campaignpack.EventTypeSpec, err error) string {
 	switch {
 	case errors.Is(err, trackers.ErrInsufficientClock):
 		return fmt.Sprintf("Could not start **%s**: not enough `%s` clock remaining (requires %d).", spec.Label, spec.ClockKey, spec.ClockCost)
+	case errors.Is(err, trackers.ErrInsufficientMeter):
+		return fmt.Sprintf("Could not start **%s**: not enough `%s` remaining (requires %d).", spec.Label, spec.MeterCostKey, spec.MeterCost)
+	case errors.Is(err, asyncevents.ErrNoCharacter):
+		return fmt.Sprintf("Could not start **%s**: requires %d `%s`, but no character is linked to your Discord account. Add one with `/character add`.", spec.Label, spec.MeterCost, spec.MeterCostKey)
 	case errors.Is(err, trackers.ErrNotFound):
 		return fmt.Sprintf("Could not start **%s**: required campaign clock `%s` has not been set up yet.", spec.Label, spec.ClockKey)
 	case errors.Is(err, vtt.ErrInsufficientFunds):
@@ -554,8 +571,10 @@ func formatUnknownEventType(got string, defs map[string]campaignpack.EventTypeSp
 
 // buildEventListEmbed renders configured between-session event types and the
 // player's recent events as an indigo embed with relative <t:UNIX:R> timestamps
-// and clickable <#thread_id> links where present.
-func buildEventListEmbed(campaignName string, pack *campaignpack.Pack, recent []db.AsyncEvent) discord.Embed {
+// and clickable <#thread_id> links where present. When sheetStatus is non-empty,
+// it is shown at the top so players see their HP, debuffs, currencies, and
+// remaining downtime budget before running /event start.
+func buildEventListEmbed(campaignName string, pack *campaignpack.Pack, recent []db.AsyncEvent, sheetStatus string) discord.Embed {
 	const title = "🎭 Between-Session Events"
 	var footer *discord.EmbedFooter
 	var footerLen int
@@ -565,6 +584,13 @@ func buildEventListEmbed(campaignName string, pack *campaignpack.Pack, recent []
 	}
 
 	var fields []discord.EmbedField
+	if status := strings.TrimSpace(sheetStatus); status != "" {
+		fields = append(fields, discord.EmbedField{
+			Name:   "Character Status",
+			Value:  status,
+			Inline: boolPtr(false),
+		})
+	}
 
 	if pack == nil || len(pack.Events) == 0 {
 		fields = append(fields, discord.EmbedField{
@@ -588,6 +614,9 @@ func buildEventListEmbed(campaignName string, pack *campaignpack.Pack, recent []
 			}
 			if spec.ClockCost > 0 {
 				fmt.Fprintf(&b, ", cost %d %s", spec.ClockCost, spec.ClockKey)
+			}
+			if spec.MeterCost > 0 {
+				fmt.Fprintf(&b, ", cost %d %s", spec.MeterCost, spec.MeterCostKey)
 			}
 			if spec.CurrencyCost > 0 {
 				fmt.Fprintf(&b, ", cost %d %s", spec.CurrencyCost, spec.CurrencyKey)

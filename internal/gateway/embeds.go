@@ -2,10 +2,15 @@ package gateway
 
 import (
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/disgoorg/disgo/discord"
 
+	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
 	"github.com/stephencshelton/discord-dnd-bot/internal/discordfmt"
+	"github.com/stephencshelton/discord-dnd-bot/internal/trackers"
+	"github.com/stephencshelton/discord-dnd-bot/internal/vtt"
 )
 
 // Domain color palette for Discord embeds so each command family has a
@@ -94,4 +99,164 @@ func fitEmbedFields(baseLen int, fields []discord.EmbedField) []discord.EmbedFie
 		})
 	}
 	return out
+}
+
+// formatCompactSheetStatus renders a concise, 1-2 line RPG-system-agnostic
+// summary of a character's synced VTT sheet snapshot (meters/resources,
+// currencies, active statuses) and optional downtime budget meter.
+// Returns "" when neither a synced snapshot with displayable state nor a
+// downtime budget/meter is present.
+func formatCompactSheetStatus(
+	snap *vtt.SheetSnapshot,
+	downtimeMeter *trackers.CharacterTracker,
+	budget *campaignpack.DowntimeBudgetSpec,
+) string {
+	var line1Parts []string
+	var line2Parts []string
+
+	if snap != nil {
+		if meters := formatSnapshotMeters(snap.Meters); meters != "" {
+			line1Parts = append(line1Parts, meters)
+		}
+		if currencies := formatSnapshotCurrencies(snap.Currencies); currencies != "" {
+			line1Parts = append(line1Parts, currencies)
+		}
+		if statuses := formatSnapshotStatuses(snap.Statuses); statuses != "" {
+			line2Parts = append(line2Parts, "Statuses: "+statuses)
+		}
+	}
+
+	if budgetLine := formatDowntimeBudgetStatus(downtimeMeter, budget); budgetLine != "" {
+		line2Parts = append(line2Parts, budgetLine)
+	}
+
+	var lines []string
+	if len(line1Parts) > 0 {
+		lines = append(lines, strings.Join(line1Parts, " · "))
+	}
+	if len(line2Parts) > 0 {
+		lines = append(lines, strings.Join(line2Parts, " · "))
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return discordfmt.Truncate(strings.Join(lines, "\n"), discordfmt.EmbedFieldValueLimit)
+}
+
+// formatSnapshotMeters pairs "<key>" with "<key>_max" when both exist (e.g.
+// hp 28/32) and renders standalone meters as "<key> <val>", sorted by key.
+func formatSnapshotMeters(meters map[string]int64) string {
+	if len(meters) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(meters))
+	for k := range meters {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	consumed := make(map[string]bool, len(meters))
+	var parts []string
+	for _, k := range keys {
+		if consumed[k] {
+			continue
+		}
+		// Skip "<base>_max" if "<base>" is also present; it will be paired.
+		if strings.HasSuffix(k, "_max") {
+			base := strings.TrimSuffix(k, "_max")
+			if base != "" {
+				if _, hasBase := meters[base]; hasBase {
+					continue
+				}
+			}
+		}
+		val := meters[k]
+		maxKey := k + "_max"
+		if maxVal, hasMax := meters[maxKey]; hasMax {
+			consumed[maxKey] = true
+			parts = append(parts, fmt.Sprintf("%s **%d/%d**", k, val, maxVal))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s **%d**", k, val))
+		}
+	}
+	return strings.Join(parts, " · ")
+}
+
+// formatSnapshotCurrencies renders sorted currency balances, hiding zero
+// denominations when at least one non-zero denomination is present so common
+// multi-coin sheets stay compact.
+func formatSnapshotCurrencies(currencies map[string]int64) string {
+	if len(currencies) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(currencies))
+	hasNonZero := false
+	for k, v := range currencies {
+		keys = append(keys, k)
+		if v != 0 {
+			hasNonZero = true
+		}
+	}
+	slices.Sort(keys)
+
+	var parts []string
+	for _, k := range keys {
+		v := currencies[k]
+		if hasNonZero && v == 0 {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%d %s", v, k))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatSnapshotStatuses(statuses []string) string {
+	if len(statuses) == 0 {
+		return ""
+	}
+	var cleaned []string
+	for _, s := range statuses {
+		if t := strings.TrimSpace(s); t != "" {
+			cleaned = append(cleaned, t)
+		}
+	}
+	return strings.Join(cleaned, ", ")
+}
+
+func formatDowntimeBudgetStatus(meter *trackers.CharacterTracker, budget *campaignpack.DowntimeBudgetSpec) string {
+	if meter == nil && budget == nil {
+		return ""
+	}
+	var label string
+	var val int64
+	var maxVal int64
+	var hasMax bool
+
+	if budget != nil {
+		label = budget.EffectiveLabel()
+		if budget.MaxAmount > 0 {
+			maxVal = budget.MaxAmount
+			hasMax = true
+		}
+	}
+	if meter != nil {
+		val = meter.Value
+		if label == "" {
+			label = strings.TrimSpace(meter.Label)
+			if label == "" {
+				label = strings.TrimSpace(meter.Key)
+			}
+		}
+		if !hasMax && meter.MaxValue != nil && *meter.MaxValue > 0 {
+			maxVal = *meter.MaxValue
+			hasMax = true
+		}
+	}
+	if label == "" {
+		return ""
+	}
+	if hasMax {
+		return fmt.Sprintf("%s: **%d/%d**", label, val, maxVal)
+	}
+	return fmt.Sprintf("%s: **%d**", label, val)
 }

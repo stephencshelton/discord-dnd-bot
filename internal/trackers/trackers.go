@@ -21,6 +21,10 @@ var (
 	// current_value outside [0, max_value].
 	ErrInsufficientClock = errors.New("trackers: insufficient clock capacity")
 
+	// ErrInsufficientMeter indicates a spend on a character meter exceeds the
+	// character's available balance (below 0 or below configured min_value).
+	ErrInsufficientMeter = errors.New("trackers: insufficient character meter balance")
+
 	// ErrOutOfBounds indicates a tracker value or delta violates min/max bounds
 	// or overflows int64 arithmetic.
 	ErrOutOfBounds = errors.New("trackers: value out of bounds")
@@ -244,6 +248,58 @@ func ApplyTrackerDelta(t CharacterTracker, delta int64) (int64, error) {
 		return 0, fmt.Errorf("%w: tracker %q value %d above max %d", ErrOutOfBounds, t.Key, next, *t.MaxValue)
 	}
 	return next, nil
+}
+
+// ApplyMeterSpend computes the next value for a character tracker after
+// deducting a positive spend amount. Unlike ApplyTrackerDelta (which allows
+// arbitrary negative values when MinValue is nil), a meter spend enforces a
+// floor of max(0, MinValue) and returns ErrInsufficientMeter if the character
+// lacks sufficient balance.
+func ApplyMeterSpend(t CharacterTracker, amount int64) (int64, error) {
+	if amount <= 0 {
+		return 0, fmt.Errorf("%w: spend amount must be positive (got %d)", ErrInvalidInput, amount)
+	}
+	next, err := CheckedSubInt64(t.Value, amount)
+	if err != nil {
+		return 0, err
+	}
+	floor := int64(0)
+	if t.MinValue != nil && *t.MinValue > floor {
+		floor = *t.MinValue
+	}
+	if next < floor {
+		return 0, fmt.Errorf("%w: meter %q has %d, requires %d (min %d)",
+			ErrInsufficientMeter, t.Key, t.Value, amount, floor)
+	}
+	return next, nil
+}
+
+// ComputeMeterRefill calculates the applied delta and resulting value when
+// adding refillAmount to a character meter with an optional positive maxAmount
+// cap. When maxAmount > 0 and current is already at or above maxAmount, it
+// returns (0, current) so a refill never reduces an existing balance.
+func ComputeMeterRefill(current, refillAmount, maxAmount int64) (delta, next int64, err error) {
+	if refillAmount <= 0 {
+		return 0, current, fmt.Errorf("%w: refill amount must be positive (got %d)", ErrInvalidInput, refillAmount)
+	}
+	if maxAmount < 0 {
+		return 0, current, fmt.Errorf("%w: max amount must be non-negative (got %d)", ErrInvalidInput, maxAmount)
+	}
+	if maxAmount > 0 && current >= maxAmount {
+		return 0, current, nil
+	}
+	target, ok := checkedAddInt64(current, refillAmount)
+	if !ok {
+		return 0, current, fmt.Errorf("%w: meter refill %d + %d overflows int64", ErrOutOfBounds, current, refillAmount)
+	}
+	if maxAmount > 0 && target > maxAmount {
+		target = maxAmount
+	}
+	applied, err := CheckedSubInt64(target, current)
+	if err != nil {
+		return 0, current, err
+	}
+	return applied, target, nil
 }
 
 // ResetTargetValue returns the value a clock resets to: MaxValue for count_down
