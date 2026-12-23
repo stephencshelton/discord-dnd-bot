@@ -1,18 +1,19 @@
 {{/*
 Event-driven autoscaling via KEDA (https://keda.sh).
 
-Both the worker and the (optional) STT deployment scale on the SAME Redis job
-queue backlog. Every asynchronous job the worker performs — transcribe_session,
-generate_art, reindex_campaign — is enqueued by the gateway onto a single Redis
-list ("discord-dnd-bot:jobs"). So the list length is an exact measure of pending
-work: when it is empty there is nothing to do and both deployments can scale to
-ZERO, eliminating their idle CPU/RAM reservations (the worker's 2cpu/3Gi and the
-STT server's multi-cpu/multi-Gi in particular).
+Work is split across two Redis job lists so GPU STT only scales for voice
+transcription:
+  * "discord-dnd-bot:jobs"            — general background worker jobs
+    (generate_art, reindex_campaign, extract_state, embed_canon, world_tick,
+    generate_broadcast, and any in-flight fallback turns).
+  * "discord-dnd-bot:jobs:transcribe" — dedicated voice transcription list
+    (transcribe_session).
 
-STT is not a queue consumer itself (the worker reaches it through LiteLLM during
-transcribe_session jobs), but the same backlog signal drives it: pending jobs
-imply imminent transcription. The worker's retry/requeue logic tolerates STT's
-slow cold start.
+Each list has a matching ":processing" list for in-flight reliable-queue
+bookkeeping. The worker ScaledObject watches BOTH pending lists and BOTH
+processing lists so any pending or in-flight job keeps the worker awake. The
+STT ScaledObject watches ONLY the ":transcribe" pending and processing lists so
+non-transcription jobs never provision an expensive GPU node.
 
 Requires the KEDA operator installed cluster-wide. When a service's keda.enabled
 is true, its plain CPU HorizontalPodAutoscaler in hpa.yaml is suppressed (KEDA
@@ -67,15 +68,41 @@ spec:
       authenticationRef:
         name: {{ include "discord-dnd-bot.fullname" . }}-redis
       {{- end }}
-    # Second trigger on the in-flight (processing) list: a job is atomically moved
-    # there the instant it's dequeued, so the pending list above reads empty while
-    # a long job is still running. KEDA activates if ANY trigger is active, so
-    # this keeps the worker scaled up until in-flight jobs actually finish — the
-    # fix for scaling to zero (and killing the pod) mid-job.
+    # Dedicated voice-transcription pending list: wakes the worker from zero
+    # whenever a transcribe_session job is enqueued.
+    - type: redis
+      metadata:
+        address: {{ include "discord-dnd-bot.redisAddr" . | quote }}
+        listName: "discord-dnd-bot:jobs:transcribe"
+        listLength: {{ .Values.worker.keda.listLength | quote }}
+        activationListLength: {{ .Values.worker.keda.activationListLength | quote }}
+        databaseIndex: {{ .Values.config.redis.db | quote }}
+        enableTLS: "false"
+      {{- if $redisAuth }}
+      authenticationRef:
+        name: {{ include "discord-dnd-bot.fullname" . }}-redis
+      {{- end }}
+    # In-flight (processing) list triggers: a job is atomically moved there the
+    # instant it's dequeued, so the pending lists above read empty while a long
+    # job is still running. KEDA activates if ANY trigger is active, so these
+    # keep the worker scaled up until in-flight jobs actually finish — the fix
+    # for scaling to zero (and killing the pod) mid-job.
     - type: redis
       metadata:
         address: {{ include "discord-dnd-bot.redisAddr" . | quote }}
         listName: "discord-dnd-bot:jobs:processing"
+        listLength: "1"
+        activationListLength: "0"
+        databaseIndex: {{ .Values.config.redis.db | quote }}
+        enableTLS: "false"
+      {{- if $redisAuth }}
+      authenticationRef:
+        name: {{ include "discord-dnd-bot.fullname" . }}-redis
+      {{- end }}
+    - type: redis
+      metadata:
+        address: {{ include "discord-dnd-bot.redisAddr" . | quote }}
+        listName: "discord-dnd-bot:jobs:transcribe:processing"
         listLength: "1"
         activationListLength: "0"
         databaseIndex: {{ .Values.config.redis.db | quote }}
@@ -105,10 +132,12 @@ spec:
   pollingInterval: {{ .Values.stt.keda.pollingInterval }}
   cooldownPeriod: {{ .Values.stt.keda.cooldownPeriod }}
   triggers:
+    # Scale GPU STT strictly on the dedicated transcribe queue so general jobs
+    # (art, embeddings, state extraction, world ticks) never wake a GPU node.
     - type: redis
       metadata:
         address: {{ include "discord-dnd-bot.redisAddr" . | quote }}
-        listName: "discord-dnd-bot:jobs"
+        listName: "discord-dnd-bot:jobs:transcribe"
         listLength: {{ .Values.stt.keda.listLength | quote }}
         activationListLength: {{ .Values.stt.keda.activationListLength | quote }}
         databaseIndex: {{ .Values.config.redis.db | quote }}
@@ -117,13 +146,13 @@ spec:
       authenticationRef:
         name: {{ include "discord-dnd-bot.fullname" . }}-redis
       {{- end }}
-    # In-flight (processing) list trigger — see the worker ScaledObject above.
-    # Keeps STT scaled up while a transcription job is running even after the
-    # pending queue drains, so STT isn't torn down mid-transcription.
+    # Dedicated in-flight transcribe processing list trigger: keeps GPU STT
+    # scaled up while a transcription job is running even after the pending
+    # transcribe queue drains, without waking STT for general jobs.
     - type: redis
       metadata:
         address: {{ include "discord-dnd-bot.redisAddr" . | quote }}
-        listName: "discord-dnd-bot:jobs:processing"
+        listName: "discord-dnd-bot:jobs:transcribe:processing"
         listLength: "1"
         activationListLength: "0"
         databaseIndex: {{ .Values.config.redis.db | quote }}

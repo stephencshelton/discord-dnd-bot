@@ -29,11 +29,11 @@ func newTestQueue(t *testing.T) *Queue {
 		t.Skipf("cannot reach TEST_REDIS_ADDR: %v", err)
 	}
 	// Clean slate.
-	if err := q.rdb.Del(ctx, queueKey, processingKey).Err(); err != nil {
+	if err := q.rdb.Del(ctx, queueKey, transcribeQueueKey, processingKey, transcribeProcessingKey).Err(); err != nil {
 		t.Fatalf("flush: %v", err)
 	}
 	t.Cleanup(func() {
-		_ = q.rdb.Del(context.Background(), queueKey, processingKey).Err()
+		_ = q.rdb.Del(context.Background(), queueKey, transcribeQueueKey, processingKey, transcribeProcessingKey).Err()
 		_ = q.Close()
 	})
 	return q
@@ -56,12 +56,12 @@ func TestReliableQueueAckRemovesInflight(t *testing.T) {
 	if err != nil || job == nil {
 		t.Fatalf("dequeue: job=%v err=%v", job, err)
 	}
-	// The job left the pending list but is still OUTSTANDING (in flight).
-	if n, _ := q.rdb.LLen(ctx, queueKey).Result(); n != 0 {
-		t.Errorf("pending list should be empty after dequeue, got %d", n)
+	// The job left the transcribe pending list and is still OUTSTANDING (in flight).
+	if n, _ := q.rdb.LLen(ctx, transcribeQueueKey).Result(); n != 0 {
+		t.Errorf("transcribe pending list should be empty after dequeue, got %d", n)
 	}
-	if n, _ := q.rdb.LLen(ctx, processingKey).Result(); n != 1 {
-		t.Errorf("processing list should hold the in-flight job, got %d", n)
+	if n, _ := q.rdb.LLen(ctx, transcribeProcessingKey).Result(); n != 1 {
+		t.Errorf("transcribe processing list should hold the in-flight job, got %d", n)
 	}
 	if d, _ := q.Depth(ctx); d != 1 {
 		t.Errorf("Depth should still be 1 while the job is in flight, got %d", d)

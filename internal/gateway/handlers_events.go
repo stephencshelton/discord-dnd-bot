@@ -402,7 +402,7 @@ func (g *Gateway) launchAsyncEventCore(
 		return nil, "", false, "Could not start the event right now. Please try again.", nil
 	}
 
-	if err := g.queue.Enqueue(ctx, queue.JobAsyncEventTurn, queue.AsyncEventTurnPayload{
+	if err := g.dispatchAsyncEventTurn(ctx, queue.AsyncEventTurnPayload{
 		EventID:    ev.ID.String(),
 		GuildID:    guildID,
 		ChannelID:  postChannel,
@@ -740,7 +740,7 @@ func (g *Gateway) handleEventThreadMessage(ctx context.Context, guildID string, 
 		return true
 	}
 
-	if err := g.queue.Enqueue(ctx, queue.JobAsyncEventTurn, queue.AsyncEventTurnPayload{
+	if err := g.dispatchAsyncEventTurn(ctx, queue.AsyncEventTurnPayload{
 		EventID:    ev.ID.String(),
 		GuildID:    guildID,
 		ChannelID:  threadID,
@@ -816,7 +816,7 @@ func (g *Gateway) handleEventButton(ctx context.Context, e *events.ComponentInte
 		if e.GuildID() != nil {
 			guildID = e.GuildID().String()
 		}
-		if err := g.queue.Enqueue(ctx, queue.JobAsyncEventTurn, queue.AsyncEventTurnPayload{
+		if err := g.dispatchAsyncEventTurn(ctx, queue.AsyncEventTurnPayload{
 			EventID:    ev.ID.String(),
 			GuildID:    guildID,
 			ChannelID:  targetCh,
