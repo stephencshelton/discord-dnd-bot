@@ -142,6 +142,9 @@ config:
     # because it must be conservative and emit strict JSON. Empty falls back to
     # chatModel, exactly like the other task-specific routes above.
     stateModel: "claude-opus-4-5"   # state extraction — accuracy over cost
+    # Optional dedicated tool-calling model for /copilot (both DM and player
+    # modes). Leave empty ("") to fall back to chatModel.
+    copilotModel: ""
     # NOTE: no speech-to-text route exists in the LiteLLM inventory, and Bedrock
     # cannot serve one via LiteLLM. This deployment enables the self-hosted `stt`
     # service (below) and expects a matching LiteLLM route named "voice-transcribe":
@@ -207,7 +210,11 @@ config:
     #                   follow-up messages).
     #   prepMaxTokens   /prep   — embed description plus follow-ups; five
     #                   sections, the longest of the interactive replies.
-    #   chatMaxTokens   conversational @mention / DM reply — message surface.
+    #   chatMaxTokens    conversational @mention / DM reply — message surface.
+    #   copilotMaxTokens /copilot tool-calling turns — must cover thinking
+    #                    headroom plus structured tool-call JSON (up to 5 plan
+    #                    actions) and the Discord reply; must stay inside
+    #                    requestTimeout above.
     notesMaxTokens: 6000
     stateMaxTokens: 12000
     criticMaxTokens: 4000
@@ -216,6 +223,7 @@ config:
     recapMaxTokens: 4200
     prepMaxTokens: 5400
     chatMaxTokens: 3800
+    copilotMaxTokens: 6000
 
   # Recording / transcription tuning.
   audio:

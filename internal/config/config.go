@@ -178,6 +178,11 @@ type LiteLLMConfig struct {
 	// back to ChatModel, exactly like the other task-specific routes, so a
 	// single-model deployment keeps working with no extra configuration.
 	StateModel string `envconfig:"LITELLM_STATE_MODEL"`
+	// CopilotModel powers the /copilot tool-calling assistant (both DM and
+	// player modes). A strong tool-calling model pays off here because it must
+	// respect strict JSON schemas and multi-step tool loops. Empty falls back
+	// to ChatModel via CopilotModelRoute().
+	CopilotModel string `envconfig:"LITELLM_COPILOT_MODEL"`
 
 	TranscribeModel string `envconfig:"LITELLM_TRANSCRIBE_MODEL" default:"voice-transcribe"`
 	ImageModel      string `envconfig:"LITELLM_IMAGE_MODEL" default:"dnd-image"`
@@ -235,6 +240,12 @@ type LiteLLMConfig struct {
 	// ChatMaxTokens caps the conversational @mention / DM reply. Rendered as a
 	// message.
 	ChatMaxTokens int `envconfig:"LITELLM_CHAT_MAX_TOKENS" default:"3800"`
+	// CopilotMaxTokens caps each /copilot tool-calling turn. It must cover
+	// thinking headroom plus structured tool-call JSON (including multi-action
+	// propose_plan payloads) and the final Discord reply; a cut-off tool-call
+	// response truncates JSON mid-object and fails the turn. Must finish inside
+	// LITELLM_REQUEST_TIMEOUT.
+	CopilotMaxTokens int `envconfig:"LITELLM_COPILOT_MAX_TOKENS" default:"6000"`
 }
 
 // Building blocks for the default budgets. These are derivations, not knobs:
@@ -262,6 +273,9 @@ const (
 	chatReplyTokens = 800
 	// criticReplyTokens is the critic's visible JSON index list.
 	criticReplyTokens = 1000
+	// copilotReplyTokens covers a structured multi-action tool call (up to 5
+	// actions in propose_plan) or a full Discord reply alongside thinking.
+	copilotReplyTokens = 3000
 )
 
 // Default per-task token budgets, used when the configured value is unset or
@@ -275,14 +289,15 @@ const (
 // there rather than a cut-off answer, and a larger single reply would risk the
 // same request timeout.
 const (
-	defaultNotesMaxTokens  = 6000
-	defaultStateMaxTokens  = 12000
-	defaultCriticMaxTokens = criticReplyTokens + thinkingHeadroomTokens
-	defaultLoreMaxTokens   = messageReplyTokens + thinkingHeadroomTokens
-	defaultAskMaxTokens    = messageReplyTokens + thinkingHeadroomTokens
-	defaultRecapMaxTokens  = embedReplyTokens + thinkingHeadroomTokens
-	defaultPrepMaxTokens   = 2*embedReplyTokens + thinkingHeadroomTokens
-	defaultChatMaxTokens   = chatReplyTokens + thinkingHeadroomTokens
+	defaultNotesMaxTokens   = 6000
+	defaultStateMaxTokens   = 12000
+	defaultCriticMaxTokens  = criticReplyTokens + thinkingHeadroomTokens
+	defaultLoreMaxTokens    = messageReplyTokens + thinkingHeadroomTokens
+	defaultAskMaxTokens     = messageReplyTokens + thinkingHeadroomTokens
+	defaultRecapMaxTokens   = embedReplyTokens + thinkingHeadroomTokens
+	defaultPrepMaxTokens    = 2*embedReplyTokens + thinkingHeadroomTokens
+	defaultChatMaxTokens    = chatReplyTokens + thinkingHeadroomTokens
+	defaultCopilotMaxTokens = copilotReplyTokens + thinkingHeadroomTokens
 )
 
 // Token-budget resolvers. Each falls back to its default when unset or
@@ -298,6 +313,9 @@ func (c LiteLLMConfig) AskTokens() int   { return positiveOr(c.AskMaxTokens, def
 func (c LiteLLMConfig) RecapTokens() int { return positiveOr(c.RecapMaxTokens, defaultRecapMaxTokens) }
 func (c LiteLLMConfig) PrepTokens() int  { return positiveOr(c.PrepMaxTokens, defaultPrepMaxTokens) }
 func (c LiteLLMConfig) ChatTokens() int  { return positiveOr(c.ChatMaxTokens, defaultChatMaxTokens) }
+func (c LiteLLMConfig) CopilotTokens() int {
+	return positiveOr(c.CopilotMaxTokens, defaultCopilotMaxTokens)
+}
 
 func positiveOr(v, fallback int) int {
 	if v > 0 {
@@ -321,6 +339,12 @@ func (c LiteLLMConfig) Ask() string { return firstNonEmpty(c.AskModel, c.ChatMod
 // State returns the model for post-session campaign-state extraction, falling
 // back to ChatModel (same pattern as the other task-specific routes).
 func (c LiteLLMConfig) State() string { return firstNonEmpty(c.StateModel, c.ChatModel) }
+
+// CopilotModelRoute returns the model for /copilot tool-calling turns, falling
+// back to ChatModel when LITELLM_COPILOT_MODEL is unset or blank.
+func (c LiteLLMConfig) CopilotModelRoute() string {
+	return firstNonEmpty(c.CopilotModel, c.ChatModel)
+}
 
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {

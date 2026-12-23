@@ -91,10 +91,48 @@ type usage struct {
 	} `json:"completion_tokens_details,omitempty"`
 }
 
-// Message is a single chat message.
+// Tool describes a callable function exposed to the model via OpenAI-compatible
+// tool calling.
+type Tool struct {
+	Type     string       `json:"type"` // "function"
+	Function ToolFunction `json:"function"`
+}
+
+// ToolFunction is the JSON Schema specification of one callable tool.
+type ToolFunction struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Parameters  json.RawMessage `json:"parameters"`
+}
+
+// ToolCall is a single function invocation requested by the assistant.
+// ExtraContent and ProviderSpecificFields are preserved verbatim so providers
+// that attach opaque continuity metadata (such as Gemini 3.1 Pro's
+// thought_signature via LiteLLM) round-trip cleanly across multi-step tool
+// loops.
+type ToolCall struct {
+	ID                     string           `json:"id"`
+	Type                   string           `json:"type"` // "function"
+	Function               ToolCallFunction `json:"function"`
+	ExtraContent           json.RawMessage  `json:"extra_content,omitempty"`
+	ProviderSpecificFields json.RawMessage  `json:"provider_specific_fields,omitempty"`
+}
+
+// ToolCallFunction carries the tool name and raw JSON arguments emitted by the
+// model.
+type ToolCallFunction struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+// Message is a single chat message. Tool-calling fields use omitempty so plain
+// Chat requests serialize identically to before tool calling was added.
 type Message struct {
-	Role    string `json:"role"` // system|user|assistant
-	Content string `json:"content"`
+	Role       string     `json:"role"` // system|user|assistant|tool
+	Content    string     `json:"content"`
+	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string     `json:"tool_call_id,omitempty"`
+	Name       string     `json:"name,omitempty"`
 }
 
 type chatRequest struct {
@@ -102,6 +140,8 @@ type chatRequest struct {
 	Messages    []Message `json:"messages"`
 	Temperature float64   `json:"temperature,omitempty"`
 	MaxTokens   int       `json:"max_tokens,omitempty"`
+	Tools       []Tool    `json:"tools,omitempty"`
+	ToolChoice  any       `json:"tool_choice,omitempty"`
 }
 
 type chatResponse struct {
@@ -128,8 +168,11 @@ type apiError struct {
 // result, not optional metadata.
 type ChatResult struct {
 	Content string
-	// FinishReason is the provider's stop reason ("stop", "length", ...). Empty
-	// when the provider omits it.
+	// ToolCalls holds any function calls requested by the assistant on a
+	// tool-calling completion. When non-empty, Content may legitimately be "".
+	ToolCalls []ToolCall
+	// FinishReason is the provider's stop reason ("stop", "length", "tool_calls", ...).
+	// Empty when the provider omits it.
 	FinishReason string
 	// Truncated is true when generation stopped because it ran out of tokens.
 	Truncated bool
@@ -147,12 +190,34 @@ type ChatResult struct {
 // max_tokens. It powers bot mentions, DM chat, session notes, and the
 // campaign-state extraction.
 func (c *Client) Chat(ctx context.Context, model string, msgs []Message, maxTokens int) (ChatResult, error) {
-	body, err := json.Marshal(chatRequest{
+	return c.chat(ctx, chatRequest{
 		Model:       model,
 		Messages:    msgs,
 		Temperature: 0.7,
 		MaxTokens:   maxTokens,
 	})
+}
+
+// ChatWithTools sends an OpenAI-compatible tool-calling chat completion through
+// the standard retry, metrics, and truncation-detection path. When tools is
+// non-empty, tool_choice is set to "auto". A response containing tool_calls may
+// have empty Content and is returned without error.
+func (c *Client) ChatWithTools(ctx context.Context, model string, msgs []Message, tools []Tool, maxTokens int) (ChatResult, error) {
+	req := chatRequest{
+		Model:       model,
+		Messages:    msgs,
+		Temperature: 0.7,
+		MaxTokens:   maxTokens,
+	}
+	if len(tools) > 0 {
+		req.Tools = tools
+		req.ToolChoice = "auto"
+	}
+	return c.chat(ctx, req)
+}
+
+func (c *Client) chat(ctx context.Context, req chatRequest) (ChatResult, error) {
+	body, err := json.Marshal(req)
 	if err != nil {
 		return ChatResult{}, err
 	}
@@ -170,6 +235,7 @@ func (c *Client) Chat(ctx context.Context, model string, msgs []Message, maxToke
 	reason := out.Choices[0].FinishReason
 	res := ChatResult{
 		Content:      out.Choices[0].Message.Content,
+		ToolCalls:    out.Choices[0].Message.ToolCalls,
 		FinishReason: reason,
 		// Providers spell the token-limit stop differently: OpenAI/LiteLLM use
 		// "length", Anthropic-style routes surface "max_tokens".
@@ -183,7 +249,7 @@ func (c *Client) Chat(ctx context.Context, model string, msgs []Message, maxToke
 	}
 	if res.Truncated {
 		c.log.Warn("model output hit the token limit and was cut off",
-			"model", model, "max_tokens", maxTokens, "finish_reason", reason,
+			"model", req.Model, "max_tokens", req.MaxTokens, "finish_reason", reason,
 			"completion_tokens", res.CompletionTokens, "reasoning_tokens", res.ReasoningTokens)
 	}
 	return res, nil
