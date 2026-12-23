@@ -45,6 +45,11 @@ type Worker struct {
 	storage      *storage.Store
 	discord      rest.Rest // REST-only client for posting results (never a gateway)
 
+	// threadAutoArchiver is an optional test seam overriding the Discord
+	// UpdateChannel call that lowers a completed event thread's auto-archive
+	// timer to 1h. Nil in production (uses w.discord directly).
+	threadAutoArchiver func(ctx context.Context, threadID string) error
+
 	mu       sync.RWMutex
 	handlers map[queue.JobType]JobHandler
 }

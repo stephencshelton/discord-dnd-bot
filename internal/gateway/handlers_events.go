@@ -659,6 +659,10 @@ func (g *Gateway) handleEventCancel(ctx context.Context, ic *ictx) error {
 	if !updated {
 		return ic.reply("Event state changed before cancellation completed.", true)
 	}
+	if strings.TrimSpace(ev.ThreadID) != "" {
+		g.postEventThreadNotice(ev.ThreadID, fmt.Sprintf("🚫 Event **%s** was cancelled.", ev.EventTypeKey))
+		g.scheduleEventThreadAutoArchive(ctx, ev.ThreadID)
+	}
 	return ic.reply(fmt.Sprintf("Cancelled event `%s` (`%s`).", ev.EventTypeKey, ev.ID), true)
 }
 
@@ -757,11 +761,15 @@ func (g *Gateway) handleEventButton(ctx context.Context, e *events.ComponentInte
 
 	switch verb {
 	case "cancel":
-		_, _, err = g.store.TransitionAsyncEventStatus(ctx, ev.ID, ev.Status, string(asyncevents.StatusCancelled), ev.TurnCount, ev.State)
+		_, updated, err := g.store.TransitionAsyncEventStatus(ctx, ev.ID, ev.Status, string(asyncevents.StatusCancelled), ev.TurnCount, ev.State)
 		if err != nil {
 			log.Error("cancel async event button failed", "event_id", ev.ID, "err", err)
 			_ = e.CreateMessage(discord.MessageCreate{Content: "Failed to cancel event.", Flags: discord.MessageFlagEphemeral})
 			return
+		}
+		if updated && strings.TrimSpace(ev.ThreadID) != "" {
+			g.postEventThreadNotice(ev.ThreadID, fmt.Sprintf("🚫 Event **%s** was cancelled.", ev.EventTypeKey))
+			g.scheduleEventThreadAutoArchive(ctx, ev.ThreadID)
 		}
 		_ = e.CreateMessage(discord.MessageCreate{
 			Content: fmt.Sprintf("Cancelled event `%s`.", ev.EventTypeKey),
@@ -833,6 +841,28 @@ func (g *Gateway) postEventThreadNotice(threadID, content string) {
 	}
 	if _, err := g.client.Rest.CreateMessage(tid, discord.MessageCreate{Content: content}); err != nil {
 		g.logger().Warn("post event invite notice failed", "thread_id", threadID, "err", err)
+	}
+}
+
+// scheduleEventThreadAutoArchive lowers a cancelled event thread's Discord
+// auto-archive duration to 1 hour (best-effort) so players can see the closing
+// notice before Discord auto-tucks the thread out of the active sidebar. Never
+// fails the interaction.
+func (g *Gateway) scheduleEventThreadAutoArchive(ctx context.Context, threadID string) {
+	threadID = strings.TrimSpace(threadID)
+	if g.client == nil || threadID == "" {
+		return
+	}
+	tid, err := snowflake.Parse(threadID)
+	if err != nil {
+		logging.FromContext(ctx, g.logger()).Warn("invalid event thread id for auto-archive", "thread_id", threadID, "err", err)
+		return
+	}
+	oneHour := discord.AutoArchiveDuration1h
+	if _, err := g.client.Rest.UpdateChannel(tid, discord.GuildThreadUpdate{
+		AutoArchiveDuration: &oneHour,
+	}); err != nil {
+		logging.FromContext(ctx, g.logger()).Warn("set event thread auto-archive duration failed", "thread_id", threadID, "err", err)
 	}
 }
 

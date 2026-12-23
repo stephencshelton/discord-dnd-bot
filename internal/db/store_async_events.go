@@ -444,6 +444,59 @@ func (s *Store) ExpireStaleAsyncEvents(ctx context.Context, now time.Time) (int6
 	return tag.RowsAffected(), nil
 }
 
+// defaultArchivableThreadBatchLimit caps how many terminal event threads one
+// reaper sweep fetches when the caller does not specify a positive limit.
+const defaultArchivableThreadBatchLimit = 25
+
+// ListArchivableAsyncEventThreads returns terminal async events that still have
+// an unarchived Discord thread older than cutoff (updated_at < cutoff), oldest
+// first, bounded by limit.
+func (s *Store) ListArchivableAsyncEventThreads(ctx context.Context, cutoff time.Time, limit int) ([]AsyncEvent, error) {
+	if limit <= 0 {
+		limit = defaultArchivableThreadBatchLimit
+	}
+	rows, err := s.db.Pool.Query(ctx,
+		`SELECT `+asyncEventCols+`
+		 FROM async_events
+		 WHERE status IN ('completed','cancelled','expired')
+		   AND COALESCE(thread_id, '') <> ''
+		   AND updated_at < $1
+		   AND COALESCE(state->>'thread_archived', '') <> 'true'
+		 ORDER BY updated_at ASC
+		 LIMIT $2`,
+		cutoff, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list archivable async event threads: %w", err)
+	}
+	defer rows.Close()
+
+	var out []AsyncEvent
+	for rows.Next() {
+		ev, err := scanAsyncEvent(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *ev)
+	}
+	return out, rows.Err()
+}
+
+// MarkAsyncEventThreadArchived records state.thread_archived=true on an async
+// event so the background thread reaper will not attempt to archive it again.
+func (s *Store) MarkAsyncEventThreadArchived(ctx context.Context, id uuid.UUID) error {
+	_, err := s.db.Pool.Exec(ctx,
+		`UPDATE async_events
+		 SET state = jsonb_set(COALESCE(state, '{}'::jsonb), '{thread_archived}', 'true'::jsonb, true)
+		 WHERE id = $1`,
+		id,
+	)
+	if err != nil {
+		return fmt.Errorf("mark async event thread archived %s: %w", id, err)
+	}
+	return nil
+}
+
 func marshalJSONObject(m map[string]any) ([]byte, error) {
 	if len(m) == 0 {
 		return []byte("{}"), nil

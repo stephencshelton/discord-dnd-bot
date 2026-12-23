@@ -44,7 +44,7 @@ func TestCampaignConfigCommandRegistered(t *testing.T) {
 			subs[sub.Name] = sub
 		}
 	}
-	for _, want := range []string{"show", "import", "toggle-module", "set-approval"} {
+	for _, want := range []string{"show", "export", "import", "toggle-module", "set-approval"} {
 		if _, ok := subs[want]; !ok {
 			t.Errorf("campaign-config missing subcommand %q", want)
 		}
@@ -298,54 +298,353 @@ func TestSanitizeURLErrorAndUserMessage(t *testing.T) {
 	}
 }
 
-// TestBuildCampaignConfigEmbedStructuredFieldsAndLimits verifies
-// /campaign-config show renders an indigo embed with all 7 expected structured
-// fields and stays strictly inside Discord's 1024-char field and 6000-char
-// total caps even on large packs.
-func TestBuildCampaignConfigEmbedStructuredFieldsAndLimits(t *testing.T) {
+// TestBuildCampaignConfigSectionViewAllSectionsAndLimits verifies every section
+// of the interactive /campaign-config show browser renders an indigo embed with
+// the expected title, footer, active select option, export button, and stays
+// strictly within Discord's field/total limits on both empty and oversized packs.
+func TestBuildCampaignConfigSectionViewAllSectionsAndLimits(t *testing.T) {
 	pack := &campaignpack.Pack{
 		Version: campaignpack.SupportedVersion,
-		Modules: map[string]bool{"catalog": true, "events": false},
+		Modules: map[string]bool{"catalog": true, "events": true, "world_sim": false},
 		Channels: campaignpack.ChannelBindings{
 			BroadcastChannelID: "111",
 			DowntimeChannelID:  "222",
 			AuditLogChannelID:  "333",
 		},
 		ApprovalPolicies: map[string]campaignpack.ApprovalMode{"catalog_order": campaignpack.ApprovalModeDMReview},
-		Personas:         map[string]campaignpack.Persona{"herald": {Name: "Town Crier", Style: "booming"}},
-		Formulas:         map[string]string{"craft_dc": "10 + level"},
-		Prompts:          &campaignpack.PromptTuning{VoiceStyle: "Noir tone."},
-		Broadcast:        &campaignpack.BroadcastSpec{ScheduleIntervalHours: 24, Title: "Gazette"},
+		Personas: map[string]campaignpack.Persona{
+			"herald": {Name: "Town Crier", Style: "booming", Instructions: "Speak loudly.", Color: 0x336699},
+		},
+		Formulas: map[string]string{"craft_dc": "10 + level"},
+		Events: map[string]campaignpack.EventTypeSpec{
+			"tavern": {Label: "Tavern Rumors", Mode: campaignpack.EventModePersonaThread, PersonaKey: "herald", MaxTurns: 4},
+			"summon": {Label: "Secret Summons", Mode: campaignpack.EventModeFormulaScene, Access: campaignpack.EventAccessDMOnly, FormulaKey: "craft_dc", InviteWeight: 3},
+		},
+		Catalog: &campaignpack.CatalogSpec{
+			Items: map[string]campaignpack.CatalogItemSpec{
+				"potion": {Name: "Healing Potion", Category: "Alchemy", CurrencyKey: "gp", Price: 50, VTTItemRef: "ref-1"},
+			},
+			Recipes: map[string]campaignpack.CatalogRecipeSpec{
+				"salve": {Name: "Herbal Salve", Category: "Alchemy", Inputs: []campaignpack.RecipeInputSpec{{Name: "Herb", Quantity: 2}}, OutputItemRef: "ref-2"},
+			},
+		},
+		Broadcast: &campaignpack.BroadcastSpec{ScheduleIntervalHours: 24, Title: "Gazette", PersonaKey: "herald", IncludeFronts: true, BackgroundTemplates: []string{"Rainy dusk"}},
+		Prompts: &campaignpack.PromptTuning{
+			VoiceStyle: "Noir tone.",
+			NotesFocus: "Track faction debts.",
+		},
+		DowntimeBudget: &campaignpack.DowntimeBudgetSpec{MeterKey: "dt", Label: "Downtime Actions", RefillAmount: 2, MaxAmount: 4},
+		InviteRoll:     &campaignpack.InviteRollSpec{ChancePercent: 35, MaxPerSession: 2},
+		Fronts: map[string]campaignpack.FrontSpec{
+			"cult": {Name: "Ash Cult", Goal: "Unseal the gate", MaxProgress: 6, ScheduleIntervalHours: 48, DifficultyFormula: "craft_dc"},
+		},
 	}
 
-	embed := buildCampaignConfigEmbed("Kyonin", pack)
-	if embed.Color != colorIndigo {
-		t.Errorf("campaign config embed color = 0x%x, want 0x%x", embed.Color, colorIndigo)
-	}
-	assertEmbedWithinDiscordLimits(t, embed)
+	for _, sec := range configSectionSpecs {
+		embed, comps := buildCampaignConfigSectionView("Kyonin", pack, sec.key, 0)
+		if embed.Color != colorIndigo {
+			t.Errorf("section %q color = 0x%x, want 0x%x", sec.key, embed.Color, colorIndigo)
+		}
+		wantTitle := fmt.Sprintf("⚙️ Campaign Config — Kyonin · %s", sec.label)
+		if embed.Title != wantTitle {
+			t.Errorf("section %q title = %q, want %q", sec.key, embed.Title, wantTitle)
+		}
+		if embed.Footer == nil || embed.Footer.Text != "Schema v1" {
+			t.Errorf("section %q footer = %+v, want Schema v1", sec.key, embed.Footer)
+		}
+		assertEmbedWithinDiscordLimits(t, embed)
+		assertConfigBrowserComponents(t, comps, sec.key, false)
 
-	gotFields := map[string]string{}
-	for _, f := range embed.Fields {
-		gotFields[f.Name] = f.Value
+		// Empty pack must also render cleanly for every section.
+		emptyEmbed, emptyComps := buildCampaignConfigSectionView("Empty", campaignpack.Default(), sec.key, 0)
+		assertEmbedWithinDiscordLimits(t, emptyEmbed)
+		assertConfigBrowserComponents(t, emptyComps, sec.key, false)
 	}
-	for _, wantName := range []string{"Modules", "Channel Bindings", "Approval Policies", "Personas", "Formulas", "Prompts", "Broadcast"} {
-		if _, ok := gotFields[wantName]; !ok {
-			t.Errorf("campaign config embed missing field %q", wantName)
+
+	// Events section must tag dm_only events with 🔒 and omit it on player events.
+	eventsEmbed, _ := buildCampaignConfigSectionView("Kyonin", pack, configSectionEvents, 0)
+	var sawPlayer, sawDMOnly bool
+	for _, f := range eventsEmbed.Fields {
+		if strings.Contains(f.Name, "tavern") {
+			sawPlayer = true
+			if strings.Contains(f.Name, "🔒") {
+				t.Errorf("player event field should not have lock icon: %q", f.Name)
+			}
+		}
+		if strings.Contains(f.Name, "summon") {
+			sawDMOnly = true
+			if !strings.Contains(f.Name, "🔒") {
+				t.Errorf("dm_only event field missing lock icon: %q", f.Name)
+			}
+		}
+	}
+	if !sawPlayer || !sawDMOnly {
+		t.Fatalf("events section missing expected events (player=%v, dmOnly=%v)", sawPlayer, sawDMOnly)
+	}
+
+	// Broadcasts & Prompts section must list all 7 PromptTuning fields.
+	bcastEmbed, _ := buildCampaignConfigSectionView("Kyonin", pack, configSectionBroadcasts, 0)
+	var promptJoined strings.Builder
+	for _, f := range bcastEmbed.Fields {
+		promptJoined.WriteString(f.Value)
+		promptJoined.WriteByte('\n')
+	}
+	for _, fieldName := range []string{"voice_style", "art_style", "notes_focus", "prep_focus", "recap_tone", "extract_focus", "critic_focus"} {
+		if !strings.Contains(promptJoined.String(), "`"+fieldName+"`") {
+			t.Errorf("broadcasts section missing PromptTuning field %q", fieldName)
 		}
 	}
 
-	// Stress test with oversized formulas and personas.
+	// Stress test Discord limits on an oversized pack across all 7 sections.
 	big := &campaignpack.Pack{
 		Version:  campaignpack.SupportedVersion,
 		Formulas: make(map[string]string, 40),
-		Personas: make(map[string]campaignpack.Persona, 40),
+		Personas: make(map[string]campaignpack.Persona, 16),
+		Events:   make(map[string]campaignpack.EventTypeSpec, 20),
+		Fronts:   make(map[string]campaignpack.FrontSpec, 20),
+		Catalog: &campaignpack.CatalogSpec{
+			Items:   make(map[string]campaignpack.CatalogItemSpec, 25),
+			Recipes: make(map[string]campaignpack.CatalogRecipeSpec, 15),
+		},
 	}
 	for i := 0; i < 40; i++ {
-		big.Formulas[strings.Repeat("f", 20)+string(rune('a'+i%26))+string(rune('0'+i/26))] = strings.Repeat("1d20 + ", 10) + "5"
-		big.Personas[strings.Repeat("p", 20)+string(rune('a'+i%26))+string(rune('0'+i/26))] = campaignpack.Persona{
-			Name:  "Persona " + strings.Repeat("X", 40),
-			Style: strings.Repeat("dramatic ", 15),
+		big.Formulas[fmt.Sprintf("formula_%02d", i)] = strings.Repeat("1 + ", 10) + "5"
+	}
+	for i := 0; i < 16; i++ {
+		big.Personas[fmt.Sprintf("persona_%02d", i)] = campaignpack.Persona{
+			Name:         "Persona " + strings.Repeat("X", 40),
+			Style:        strings.Repeat("dramatic ", 15),
+			Instructions: strings.Repeat("Speak in riddles. ", 40),
 		}
 	}
-	assertEmbedWithinDiscordLimits(t, buildCampaignConfigEmbed("Kyonin", big))
+	for i := 0; i < 20; i++ {
+		big.Events[fmt.Sprintf("event_%02d", i)] = campaignpack.EventTypeSpec{
+			Label:       "Event " + strings.Repeat("Y", 30),
+			Mode:        campaignpack.EventModePersonaThread,
+			Description: strings.Repeat("A very long description. ", 20),
+		}
+		big.Fronts[fmt.Sprintf("front_%02d", i)] = campaignpack.FrontSpec{
+			Name: "Front " + strings.Repeat("Z", 30),
+			Goal: strings.Repeat("Conquer the realm. ", 15),
+		}
+	}
+	for i := 0; i < 25; i++ {
+		big.Catalog.Items[fmt.Sprintf("item_%02d", i)] = campaignpack.CatalogItemSpec{
+			Name: "Item " + strings.Repeat("I", 30), Category: "Gear", CurrencyKey: "gp", Price: 10, VTTItemRef: "ref",
+		}
+	}
+	for i := 0; i < 15; i++ {
+		big.Catalog.Recipes[fmt.Sprintf("recipe_%02d", i)] = campaignpack.CatalogRecipeSpec{
+			Name: "Recipe " + strings.Repeat("R", 30), Category: "Craft", OutputItemRef: "ref",
+		}
+	}
+	for _, sec := range configSectionSpecs {
+		embed, _ := buildCampaignConfigSectionView("Kyonin", big, sec.key, 0)
+		assertEmbedWithinDiscordLimits(t, embed)
+	}
+}
+
+// TestBuildCampaignConfigPagination verifies page sizing (5 personas, 6 events,
+// 10 catalog), Prev/Next button disable states, footer page numbering, and
+// out-of-bounds page clamping.
+func TestBuildCampaignConfigPagination(t *testing.T) {
+	pack := &campaignpack.Pack{
+		Version:  campaignpack.SupportedVersion,
+		Personas: make(map[string]campaignpack.Persona, 12),       // 3 pages (5+5+2)
+		Events:   make(map[string]campaignpack.EventTypeSpec, 13), // 3 pages (6+6+1)
+		Catalog: &campaignpack.CatalogSpec{
+			Items:   make(map[string]campaignpack.CatalogItemSpec, 12),
+			Recipes: make(map[string]campaignpack.CatalogRecipeSpec, 9), // 21 total -> 3 pages (10+10+1)
+		},
+	}
+	for i := 0; i < 12; i++ {
+		pack.Personas[fmt.Sprintf("p%02d", i)] = campaignpack.Persona{Name: fmt.Sprintf("Persona %02d", i)}
+		pack.Catalog.Items[fmt.Sprintf("i%02d", i)] = campaignpack.CatalogItemSpec{Name: fmt.Sprintf("Item %02d", i), VTTItemRef: "ref"}
+	}
+	for i := 0; i < 13; i++ {
+		pack.Events[fmt.Sprintf("e%02d", i)] = campaignpack.EventTypeSpec{Label: fmt.Sprintf("Event %02d", i), Mode: campaignpack.EventModeFormulaScene}
+	}
+	for i := 0; i < 9; i++ {
+		pack.Catalog.Recipes[fmt.Sprintf("r%02d", i)] = campaignpack.CatalogRecipeSpec{Name: fmt.Sprintf("Recipe %02d", i), OutputItemRef: "ref"}
+	}
+
+	for _, sec := range []string{configSectionPersonas, configSectionEvents, configSectionCatalog} {
+		// Page 0: Prev disabled, Next enabled.
+		e0, c0 := buildCampaignConfigSectionView("Test", pack, sec, 0)
+		if e0.Footer == nil || e0.Footer.Text != "Schema v1 · Page 1/3" {
+			t.Errorf("%s page 0 footer = %+v, want Schema v1 · Page 1/3", sec, e0.Footer)
+		}
+		assertConfigBrowserComponents(t, c0, sec, true)
+		row2 := c0[1].(discord.ActionRowComponent)
+		if !row2.Components[0].(discord.ButtonComponent).Disabled {
+			t.Errorf("%s page 0 Prev button must be disabled", sec)
+		}
+		if row2.Components[1].(discord.ButtonComponent).Disabled {
+			t.Errorf("%s page 0 Next button must be enabled", sec)
+		}
+
+		// Middle page (page 1): both enabled.
+		e1, c1 := buildCampaignConfigSectionView("Test", pack, sec, 1)
+		if e1.Footer == nil || e1.Footer.Text != "Schema v1 · Page 2/3" {
+			t.Errorf("%s page 1 footer = %+v, want Schema v1 · Page 2/3", sec, e1.Footer)
+		}
+		assertConfigBrowserComponents(t, c1, sec, true)
+		row2 = c1[1].(discord.ActionRowComponent)
+		if row2.Components[0].(discord.ButtonComponent).Disabled || row2.Components[1].(discord.ButtonComponent).Disabled {
+			t.Errorf("%s page 1 Prev and Next buttons must both be enabled", sec)
+		}
+
+		// Out-of-bounds high page clamps to last page (page 2): Prev enabled, Next disabled.
+		eLast, cLast := buildCampaignConfigSectionView("Test", pack, sec, 99)
+		if eLast.Footer == nil || eLast.Footer.Text != "Schema v1 · Page 3/3" {
+			t.Errorf("%s clamped last page footer = %+v, want Schema v1 · Page 3/3", sec, eLast.Footer)
+		}
+		assertConfigBrowserComponents(t, cLast, sec, true)
+		row2 = cLast[1].(discord.ActionRowComponent)
+		if row2.Components[0].(discord.ButtonComponent).Disabled {
+			t.Errorf("%s last page Prev button must be enabled", sec)
+		}
+		if !row2.Components[1].(discord.ButtonComponent).Disabled {
+			t.Errorf("%s last page Next button must be disabled", sec)
+		}
+	}
+}
+
+func assertConfigBrowserComponents(t *testing.T, comps []discord.LayoutComponent, activeSection string, expectPagination bool) {
+	t.Helper()
+	if comps == nil {
+		t.Fatal("components slice must never be nil")
+	}
+	if len(comps) != 2 {
+		t.Fatalf("expected 2 action rows, got %d", len(comps))
+	}
+	seenIDs := map[string]bool{}
+
+	row1, ok := comps[0].(discord.ActionRowComponent)
+	if !ok || len(row1.Components) != 1 {
+		t.Fatalf("row 1 must be an action row with 1 select menu, got %#v", comps[0])
+	}
+	sel, ok := row1.Components[0].(discord.StringSelectMenuComponent)
+	if !ok {
+		t.Fatalf("row 1 component must be StringSelectMenuComponent, got %T", row1.Components[0])
+	}
+	if sel.CustomID != configSectionCustomID {
+		t.Errorf("select custom ID = %q, want %q", sel.CustomID, configSectionCustomID)
+	}
+	seenIDs[sel.CustomID] = true
+	if len(sel.Options) != len(configSectionSpecs) {
+		t.Fatalf("select menu options = %d, want %d", len(sel.Options), len(configSectionSpecs))
+	}
+	defaultCount := 0
+	for _, opt := range sel.Options {
+		if opt.Default {
+			defaultCount++
+			if opt.Value != activeSection {
+				t.Errorf("default select option = %q, want %q", opt.Value, activeSection)
+			}
+		}
+	}
+	if defaultCount != 1 {
+		t.Errorf("expected exactly 1 default select option, got %d", defaultCount)
+	}
+
+	row2, ok := comps[1].(discord.ActionRowComponent)
+	if !ok {
+		t.Fatalf("row 2 must be ActionRowComponent, got %T", comps[1])
+	}
+	wantBtns := 1
+	if expectPagination {
+		wantBtns = 3
+	}
+	if len(row2.Components) != wantBtns {
+		t.Fatalf("row 2 button count = %d, want %d", len(row2.Components), wantBtns)
+	}
+	var sawExport bool
+	for _, c := range row2.Components {
+		btn, ok := c.(discord.ButtonComponent)
+		if !ok {
+			t.Fatalf("row 2 component must be ButtonComponent, got %T", c)
+		}
+		if len(btn.CustomID) > maxDiscordCustomIDBytes {
+			t.Errorf("button custom ID %q exceeds Discord limit (%d bytes)", btn.CustomID, maxDiscordCustomIDBytes)
+		}
+		if seenIDs[btn.CustomID] {
+			t.Errorf("duplicate component custom ID %q", btn.CustomID)
+		}
+		seenIDs[btn.CustomID] = true
+		if btn.CustomID == configExportCustomID {
+			sawExport = true
+		}
+	}
+	if !sawExport {
+		t.Error("row 2 missing cfg:export button")
+	}
+}
+
+// TestParseConfigButtonCustomID verifies button custom ID parsing accepts valid
+// export and page IDs and rejects unknown sections or negative pages.
+func TestParseConfigButtonCustomID(t *testing.T) {
+	if act, _, _, ok := parseConfigButtonCustomID("cfg:export"); !ok || act != "export" {
+		t.Errorf("parseConfigButtonCustomID(cfg:export) = (%q, %v), want export/true", act, ok)
+	}
+	if act, sec, page, ok := parseConfigButtonCustomID("cfg:page:personas:2"); !ok || act != "page" || sec != "personas" || page != 2 {
+		t.Errorf("parseConfigButtonCustomID(cfg:page:personas:2) = (%q, %q, %d, %v)", act, sec, page, ok)
+	}
+	for _, bad := range []string{"cfg:unknown", "cfg:page:bogus:0", "cfg:page:personas:-1", "cfg:page:personas:abc", "other:export"} {
+		if _, _, _, ok := parseConfigButtonCustomID(bad); ok {
+			t.Errorf("parseConfigButtonCustomID(%q) succeeded, want false", bad)
+		}
+	}
+}
+
+// TestFormatConfigExportPayloadAndSlug verifies campaign names sanitize into
+// safe filenames and exported JSON is pretty-printed and round-trips cleanly.
+func TestFormatConfigExportPayloadAndSlug(t *testing.T) {
+	if got := sanitizeConfigSlug("Kyonin: Rise of the Fallen!"); got != "kyonin-rise-of-the-fallen" {
+		t.Errorf("sanitizeConfigSlug = %q", got)
+	}
+	if got := sanitizeConfigSlug("   !!!   "); got != "campaign" {
+		t.Errorf("sanitizeConfigSlug(punctuation only) = %q, want campaign", got)
+	}
+
+	pack := &campaignpack.Pack{
+		Version: campaignpack.SupportedVersion,
+		Modules: map[string]bool{"events": true},
+	}
+	filename, content, data, err := formatConfigExportPayload("My Campaign!", pack)
+	if err != nil {
+		t.Fatalf("formatConfigExportPayload failed: %v", err)
+	}
+	if filename != "campaign-config-my-campaign.json" {
+		t.Errorf("filename = %q, want campaign-config-my-campaign.json", filename)
+	}
+	if !strings.Contains(content, "**My Campaign!**") || !strings.Contains(content, "Schema v1") || !strings.Contains(content, "/campaign-config import") {
+		t.Errorf("unexpected export content: %q", content)
+	}
+	if !strings.Contains(string(data), "\n  \"version\"") {
+		t.Errorf("exported JSON should be pretty-printed:\n%s", string(data))
+	}
+	roundTrip, err := campaignpack.Parse(data)
+	if err != nil {
+		t.Fatalf("campaignpack.Parse(exported) failed: %v", err)
+	}
+	if !roundTrip.ModuleEnabled("events") {
+		t.Error("round-tripped pack lost events module")
+	}
+}
+
+// TestConfigRoutesRegistered guards that registerDefaultRoutes wires both the
+// cfg: select menu and cfg: buttons into the gateway event router.
+func TestConfigRoutesRegistered(t *testing.T) {
+	g := &Gateway{router: newEventRouter()}
+	g.registerDefaultRoutes()
+	if g.router.matchSelectMenu(configSectionCustomID) == nil {
+		t.Error("cfg:section select menu route not registered")
+	}
+	if g.router.matchButton(configExportCustomID) == nil {
+		t.Error("cfg:export button route not registered")
+	}
+	if g.router.matchButton("cfg:page:personas:1") == nil {
+		t.Error("cfg:page button route not registered")
+	}
 }
