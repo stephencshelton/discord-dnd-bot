@@ -24,6 +24,7 @@ const (
 	colorIndigo  = 0x6366f1 // campaign config, async events, sealed drops
 	colorGreen   = 0x22c55e // dice rolls, player characters, success
 	colorCrimson = 0xef4444 // fumble d20 rolls, order errors/alerts
+	colorSlate   = 0x64748b // neutral / declined offers, inactive cards
 
 	// maxEmbedTitleRunes and maxEmbedFooterRunes are Discord's embed title
 	// (256) and footer text (2048) limits, fixed by Discord's API rather than
@@ -101,9 +102,11 @@ func fitEmbedFields(baseLen int, fields []discord.EmbedField) []discord.EmbedFie
 	return out
 }
 
-// formatCompactSheetStatus renders a concise, 1-2 line RPG-system-agnostic
-// summary of a character's synced VTT sheet snapshot (meters/resources,
-// currencies, active statuses) and optional downtime budget meter.
+// formatCompactSheetStatus renders a crisp multi-line RPG-system-agnostic
+// summary of a character's synced VTT sheet snapshot (vitals/meters, economy &
+// downtime budget, active statuses) capped at Discord's 1024-char field limit.
+// Empty lines are omitted. When snap is nil but a downtime budget/meter is
+// present, it renders the budget line plus a subtle unsynced-sheet note.
 // Returns "" when neither a synced snapshot with displayable state nor a
 // downtime budget/meter is present.
 func formatCompactSheetStatus(
@@ -111,32 +114,38 @@ func formatCompactSheetStatus(
 	downtimeMeter *trackers.CharacterTracker,
 	budget *campaignpack.DowntimeBudgetSpec,
 ) string {
-	var line1Parts []string
-	var line2Parts []string
+	var lines []string
 
+	// Line 1: Vitals / Meters
 	if snap != nil {
 		if meters := formatSnapshotMeters(snap.Meters); meters != "" {
-			line1Parts = append(line1Parts, meters)
+			lines = append(lines, meters)
 		}
+	}
+
+	// Line 2: Economy & Downtime
+	var line2Parts []string
+	if snap != nil {
 		if currencies := formatSnapshotCurrencies(snap.Currencies); currencies != "" {
-			line1Parts = append(line1Parts, currencies)
-		}
-		if statuses := formatSnapshotStatuses(snap.Statuses); statuses != "" {
-			line2Parts = append(line2Parts, "Statuses: "+statuses)
+			line2Parts = append(line2Parts, "💰 "+currencies)
 		}
 	}
-
 	if budgetLine := formatDowntimeBudgetStatus(downtimeMeter, budget); budgetLine != "" {
-		line2Parts = append(line2Parts, budgetLine)
-	}
-
-	var lines []string
-	if len(line1Parts) > 0 {
-		lines = append(lines, strings.Join(line1Parts, " · "))
+		line2Parts = append(line2Parts, "⏳ "+budgetLine)
 	}
 	if len(line2Parts) > 0 {
 		lines = append(lines, strings.Join(line2Parts, " · "))
 	}
+
+	// Line 3: Active Statuses / Debuffs (or unsynced-sheet fallback when snap == nil)
+	if snap != nil {
+		if statuses := formatSnapshotStatuses(snap.Statuses); statuses != "" {
+			lines = append(lines, "⚠️ Statuses: "+statuses)
+		}
+	} else if len(lines) > 0 {
+		lines = append(lines, "_(No VTT sheet synced yet)_")
+	}
+
 	if len(lines) == 0 {
 		return ""
 	}
@@ -144,7 +153,8 @@ func formatCompactSheetStatus(
 }
 
 // formatSnapshotMeters pairs "<key>" with "<key>_max" when both exist (e.g.
-// hp 28/32) and renders standalone meters as "<key> <val>", sorted by key.
+// ❤️ hp **28/32**) and renders standalone meters as "<key> **<val>**", sorted
+// by key.
 func formatSnapshotMeters(meters map[string]int64) string {
 	if len(meters) == 0 {
 		return ""
@@ -171,12 +181,16 @@ func formatSnapshotMeters(meters map[string]int64) string {
 			}
 		}
 		val := meters[k]
+		prefix := ""
+		if strings.EqualFold(k, "hp") {
+			prefix = "❤️ "
+		}
 		maxKey := k + "_max"
 		if maxVal, hasMax := meters[maxKey]; hasMax {
 			consumed[maxKey] = true
-			parts = append(parts, fmt.Sprintf("%s **%d/%d**", k, val, maxVal))
+			parts = append(parts, fmt.Sprintf("%s%s **%d/%d**", prefix, k, val, maxVal))
 		} else {
-			parts = append(parts, fmt.Sprintf("%s **%d**", k, val))
+			parts = append(parts, fmt.Sprintf("%s%s **%d**", prefix, k, val))
 		}
 	}
 	return strings.Join(parts, " · ")

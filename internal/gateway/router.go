@@ -281,6 +281,18 @@ func (g *Gateway) registerDefaultRoutes() {
 		PrefixCustomID(eventInviteButtonPrefix),
 		g.handleEventInviteButton,
 	)
+	g.router.RegisterSelectMenu(
+		PrefixCustomID(eventListComponentPrefix),
+		g.handleEventListSelectMenu,
+	)
+	g.router.RegisterButton(
+		PrefixCustomID(eventListComponentPrefix),
+		g.handleEventListButton,
+	)
+	g.router.RegisterButton(
+		PrefixCustomID(eventOfferButtonPrefix),
+		g.handleEventOfferButton,
+	)
 	g.router.RegisterButton(
 		PrefixCustomID(shopComponentPrefix),
 		g.handleShopButton,

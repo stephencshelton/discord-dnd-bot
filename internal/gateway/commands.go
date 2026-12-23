@@ -513,6 +513,13 @@ func allCommandSpecs() []commandSpec {
 					Description: "List configured event types and your recent between-session events",
 				},
 				discord.ApplicationCommandOptionSubCommand{
+					Name:        "info",
+					Description: "Inspect details, costs, and stakes for a configured event type",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{Name: "type", Description: "Event type key from your campaign pack", Required: true, Autocomplete: true},
+					},
+				},
+				discord.ApplicationCommandOptionSubCommand{
 					Name:        "cancel",
 					Description: "Cancel an active between-session event",
 					Options: []discord.ApplicationCommandOption{

@@ -11,9 +11,12 @@ import (
 )
 
 // Event invite status constants matching the CHECK constraint in
-// 0013_event_invites.sql.
+// 0013_event_invites.sql and 0014_event_invite_offers.sql.
 const (
 	EventInviteStatusPending    = "pending"
+	EventInviteStatusOffered    = "offered"
+	EventInviteStatusAccepted   = "accepted"
+	EventInviteStatusDeclined   = "declined"
 	EventInviteStatusDispatched = "dispatched"
 	EventInviteStatusRejected   = "rejected"
 
