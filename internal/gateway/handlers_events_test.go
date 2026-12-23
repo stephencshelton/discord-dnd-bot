@@ -34,10 +34,12 @@ func TestParseEventButtonCustomID(t *testing.T) {
 	}
 }
 
-// TestBuildEventListEmbedAndUnknownType verifies /event list renders an indigo
-// embed with configured event types, relative <t:UNIX:R> timestamps, clickable
-// <#thread_id> links, and stays strictly within Discord embed limits.
-func TestBuildEventListEmbedAndUnknownType(t *testing.T) {
+// TestBuildEventListViewHierarchyVisibilityAndSelectMenu verifies /event list
+// renders the Character Status -> Active & Recent Events -> Available Downtime
+// hierarchy, sorts active events ahead of terminal history, omits raw UUIDs,
+// hides dm_only events from non-DMs (showing 🔒 for DMs), and pairs the embed
+// with the evlist:inspect select menu (#93).
+func TestBuildEventListViewHierarchyVisibilityAndSelectMenu(t *testing.T) {
 	pack := &campaignpack.Pack{
 		Version: campaignpack.SupportedVersion,
 		Events: map[string]campaignpack.EventTypeSpec{
@@ -49,41 +51,126 @@ func TestBuildEventListEmbedAndUnknownType(t *testing.T) {
 				MeterCostKey: "downtime_actions",
 				MeterCost:    1,
 			},
+			"patron_summons": {
+				Label:  "Patron Summons",
+				Mode:   campaignpack.EventModePersonaThread,
+				Access: campaignpack.EventAccessDMOnly,
+			},
+			"carouse": {
+				Label:    "Carouse",
+				Mode:     campaignpack.EventModePersonaThread,
+				MaxTurns: 5,
+			},
 		},
 	}
-	created := time.Date(2026, 4, 1, 18, 0, 0, 0, time.UTC)
+	createdOld := time.Date(2026, 4, 1, 18, 0, 0, 0, time.UTC)
+	createdNew := time.Date(2026, 4, 2, 18, 0, 0, 0, time.UTC)
+	completedID := uuid.New()
+	activeID := uuid.New()
 	recent := []db.AsyncEvent{
 		{
-			ID:           uuid.New(),
+			ID:           completedID,
 			EventTypeKey: "craft",
 			Status:       "completed",
-			ThreadID:     "998877665544",
 			TurnCount:    1,
 			MaxTurns:     1,
-			CreatedAt:    created,
+			CreatedAt:    createdNew,
+		},
+		{
+			ID:           activeID,
+			EventTypeKey: "carouse",
+			Status:       "active",
+			ThreadID:     "998877665544",
+			TurnCount:    2,
+			MaxTurns:     5,
+			CreatedAt:    createdOld,
 		},
 	}
-	status := "hp **28/32** · 120 gp\nStatuses: fatigued · Downtime Actions: **2/3**"
-	embed := buildEventListEmbed("Kyonin", pack, recent, status)
+	status := "❤️ hp **28/32**\n💰 120 gp · ⏳ Downtime Actions: **2/3**\n⚠️ Statuses: fatigued"
+
+	// Non-DM view: dm_only hidden in both embed and select menu.
+	embed, comps := buildEventListView("Kyonin", pack, recent, status, false)
 	if embed.Color != colorIndigo {
 		t.Errorf("event list color = 0x%x, want 0x%x", embed.Color, colorIndigo)
 	}
+	if embed.Title != "🎭 Between-Session Events" {
+		t.Errorf("event list title = %q, want %q", embed.Title, "🎭 Between-Session Events")
+	}
 	assertEmbedWithinDiscordLimits(t, embed)
-	if len(embed.Fields) == 0 || embed.Fields[0].Name != "Character Status" || embed.Fields[0].Value != status {
-		t.Fatalf("expected Character Status as first embed field, got %+v", embed.Fields)
+	if len(embed.Fields) != 3 {
+		t.Fatalf("expected 3 fields (Character Status, Active & Recent Events, Available Downtime), got %d: %+v", len(embed.Fields), embed.Fields)
+	}
+	if embed.Fields[0].Name != "Character Status" || embed.Fields[0].Value != status {
+		t.Fatalf("field[0] = %+v, want Character Status", embed.Fields[0])
+	}
+	if embed.Fields[1].Name != "Active & Recent Events" {
+		t.Fatalf("field[1].Name = %q, want Active & Recent Events", embed.Fields[1].Name)
+	}
+	if embed.Fields[2].Name != "Available Downtime" {
+		t.Fatalf("field[2].Name = %q, want Available Downtime", embed.Fields[2].Name)
 	}
 
-	var joined strings.Builder
-	for _, f := range embed.Fields {
-		joined.WriteString(f.Name + "\n" + f.Value + "\n")
+	// Active event must sort ahead of terminal completed event, and raw UUIDs must not appear.
+	recentLines := strings.Split(embed.Fields[1].Value, "\n")
+	if len(recentLines) != 2 {
+		t.Fatalf("expected 2 recent event lines, got %d:\n%s", len(recentLines), embed.Fields[1].Value)
 	}
-	out := joined.String()
-	wantTS := fmt.Sprintf("<t:%d:R>", created.Unix())
-	for _, want := range []string{"`craft`", "Workshop Session", "cost 2 downtime", "cost 1 downtime_actions", wantTS, "<#998877665544>"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("event list embed missing %q:\n%s", want, out)
+	if !strings.Contains(recentLines[0], "⏳ **Carouse** (`carouse`)") || !strings.Contains(recentLines[0], "turns 2/5") || !strings.Contains(recentLines[0], "<#998877665544>") {
+		t.Errorf("active event should appear first with label, turns, and thread link; got: %s", recentLines[0])
+	}
+	if !strings.Contains(recentLines[1], "✅ **Workshop Session** (`craft`)") || strings.Contains(recentLines[1], "<#") {
+		t.Errorf("completed event without thread should omit <#...>; got: %s", recentLines[1])
+	}
+	if strings.Contains(embed.Fields[1].Value, activeID.String()) || strings.Contains(embed.Fields[1].Value, completedID.String()) {
+		t.Errorf("Active & Recent Events must omit raw UUIDs:\n%s", embed.Fields[1].Value)
+	}
+
+	// Available Downtime hides dm_only for non-DM and uses compact 1-line format.
+	avail := embed.Fields[2].Value
+	for _, want := range []string{"`carouse` — **Carouse** · 🧵 5 turns · free", "`craft` — **Workshop Session** · 🎲 roll · 2 downtime, 1 downtime_actions"} {
+		if !strings.Contains(avail, want) {
+			t.Errorf("Available Downtime missing %q:\n%s", want, avail)
 		}
 	}
+	if strings.Contains(avail, "patron_summons") || strings.Contains(avail, "Patron Summons") {
+		t.Errorf("non-DM Available Downtime must hide dm_only event:\n%s", avail)
+	}
+
+	// Select menu must have 2 visible options (carouse, craft) and omit patron_summons.
+	if len(comps) != 1 {
+		t.Fatalf("non-DM components = %d, want 1 action row", len(comps))
+	}
+	row := comps[0].(discord.ActionRowComponent)
+	menu := row.Components[0].(discord.StringSelectMenuComponent)
+	if menu.CustomID != eventListInspectCustomID || menu.Placeholder != "Inspect an activity..." {
+		t.Errorf("select menu = (%q, %q), want (%q, %q)", menu.CustomID, menu.Placeholder, eventListInspectCustomID, "Inspect an activity...")
+	}
+	if len(menu.Options) != 2 || menu.Options[0].Value != "carouse" || menu.Options[1].Value != "craft" {
+		t.Fatalf("non-DM select options = %+v, want [carouse, craft]", menu.Options)
+	}
+
+	// DM view: dm_only event IS visible and tagged with 🔒.
+	dmEmbed, dmComps := buildEventListView("Kyonin", pack, recent, status, true)
+	assertEmbedWithinDiscordLimits(t, dmEmbed)
+	if !strings.Contains(dmEmbed.Fields[2].Value, "patron_summons") || !strings.Contains(dmEmbed.Fields[2].Value, "🔒") {
+		t.Errorf("DM Available Downtime should include dm_only event with 🔒:\n%s", dmEmbed.Fields[2].Value)
+	}
+	dmMenu := dmComps[0].(discord.ActionRowComponent).Components[0].(discord.StringSelectMenuComponent)
+	if len(dmMenu.Options) != 3 || dmMenu.Options[2].Value != "patron_summons" {
+		t.Fatalf("DM select options = %+v, want 3 including patron_summons", dmMenu.Options)
+	}
+
+	// 0 visible activities omits Action Row 1 completely.
+	dmOnlyPack := &campaignpack.Pack{
+		Events: map[string]campaignpack.EventTypeSpec{
+			"secret": {Label: "Secret", Mode: campaignpack.EventModeFormulaScene, Access: campaignpack.EventAccessDMOnly},
+		},
+	}
+	_, zeroComps := buildEventListView("Kyonin", dmOnlyPack, nil, "", false)
+	if len(zeroComps) != 0 {
+		t.Errorf("expected 0 components when 0 activities visible, got %d", len(zeroComps))
+	}
+
 	unk := formatUnknownEventType("missing", pack.Events)
 	if !strings.Contains(unk, "`craft`") {
 		t.Fatalf("formatUnknownEventType should list available keys, got: %s", unk)
@@ -91,8 +178,8 @@ func TestBuildEventListEmbedAndUnknownType(t *testing.T) {
 }
 
 // TestBuildEventListEmbedBoundsLargeLists guards that many configured event
-// types and recent events stay within Discord's 25-field, 1024-char field, and
-// 6000-char aggregate embed limits.
+// types and recent events stay within Discord's 25-field, 1024-char field,
+// 25-option select menu, and 6000-char aggregate embed limits.
 func TestBuildEventListEmbedBoundsLargeLists(t *testing.T) {
 	events := make(map[string]campaignpack.EventTypeSpec, 30)
 	for i := 0; i < 30; i++ {
@@ -114,8 +201,15 @@ func TestBuildEventListEmbedBoundsLargeLists(t *testing.T) {
 			CreatedAt:    time.Now().UTC(),
 		})
 	}
-	embed := buildEventListEmbed("Kyonin", &campaignpack.Pack{Events: events}, recent, "")
+	embed, comps := buildEventListView("Kyonin", &campaignpack.Pack{Events: events}, recent, "", false)
 	assertEmbedWithinDiscordLimits(t, embed)
+	if len(comps) != 1 {
+		t.Fatalf("expected 1 select action row, got %d", len(comps))
+	}
+	menu := comps[0].(discord.ActionRowComponent).Components[0].(discord.StringSelectMenuComponent)
+	if len(menu.Options) != maxDiscordSelectOptions {
+		t.Errorf("select options = %d, want capped at %d", len(menu.Options), maxDiscordSelectOptions)
+	}
 }
 
 // TestCheckEventStartAccessEnforcesDMOnly verifies that dm_only events reject
@@ -356,5 +450,253 @@ func TestInviteDispatchIdempotencyKeyDistinctPerAttempt(t *testing.T) {
 	}
 	if !strings.HasPrefix(k1, "invite:"+invID.String()+":") {
 		t.Errorf("key %q missing expected invite:<uuid>: prefix", k1)
+	}
+}
+
+// TestBuildEventDetailEmbedAndBackRow verifies the Event Detail View used by
+// both the /event list Inspect select menu and /event info type:<key> renders
+// title (with 🔒 for dm_only), persona host/color, costs, formula, stakes, and
+// footer within Discord embed limits.
+func TestBuildEventDetailEmbedAndBackRow(t *testing.T) {
+	pack := &campaignpack.Pack{
+		Version: campaignpack.SupportedVersion,
+		Personas: map[string]campaignpack.Persona{
+			"broker": {Name: "The Gilded Broker", Color: 0x3b82f6},
+		},
+		Formulas: map[string]string{
+			"street_dc": "12 + level",
+		},
+	}
+	spec := campaignpack.EventTypeSpec{
+		Label:        "Back-Alley Audience",
+		Description:  "Meet the syndicate broker under lantern-light.",
+		Mode:         campaignpack.EventModePersonaThread,
+		Access:       campaignpack.EventAccessDMOnly,
+		PersonaKey:   "broker",
+		MeterCostKey: "downtime_actions",
+		MeterCost:    1,
+		CurrencyKey:  "gp",
+		CurrencyCost: 25,
+		FormulaKey:   "street_dc",
+		StatKey:      "cha",
+		MaxTurns:     4,
+		SuccessOutcome: &campaignpack.EventOutcomeSpec{
+			LedgerSummary: "Secured harbor pass",
+			CurrencyKey:   "gp",
+			CurrencyDelta: 50,
+		},
+		FailureOutcome: &campaignpack.EventOutcomeSpec{
+			LedgerSummary: "Rumor spreads on the docks",
+			ApplyStatus:   "Watched",
+		},
+	}
+
+	embed := buildEventDetailEmbed("Kyonin", pack, "back_alley", spec)
+	assertEmbedWithinDiscordLimits(t, embed)
+	if embed.Title != "🎭 Back-Alley Audience 🔒" {
+		t.Errorf("detail title = %q, want %q", embed.Title, "🎭 Back-Alley Audience 🔒")
+	}
+	if embed.Color != 0x3b82f6 {
+		t.Errorf("detail color = 0x%x, want persona color 0x3b82f6", embed.Color)
+	}
+	if embed.Description != spec.Description {
+		t.Errorf("detail description = %q, want %q", embed.Description, spec.Description)
+	}
+	if embed.Footer == nil || embed.Footer.Text != "Key: back_alley · Kyonin" {
+		t.Errorf("detail footer = %+v, want %q", embed.Footer, "Key: back_alley · Kyonin")
+	}
+
+	var joined strings.Builder
+	for _, f := range embed.Fields {
+		joined.WriteString(f.Name + ":" + f.Value + "\n")
+	}
+	out := joined.String()
+	for _, want := range []string{
+		"Mode:🧵 Persona Thread (4 turns)",
+		"Host:The Gilded Broker",
+		"Costs:1 downtime_actions, 25 gp",
+		"Formula:`street_dc` (`12 + level`) · stat `cha`",
+		"✅ On Success:Secured harbor pass · +50 gp",
+		"❌ On Failure:Rumor spreads on the docks · Applies: `Watched`",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("detail embed missing %q:\n%s", want, out)
+		}
+	}
+
+	backRow := eventListBackActionRow()
+	if len(backRow) != 1 {
+		t.Fatalf("backRow len = %d, want 1", len(backRow))
+	}
+	btn := backRow[0].(discord.ActionRowComponent).Components[0].(discord.ButtonComponent)
+	if btn.CustomID != eventListBackCustomID || btn.Label != "⬅️ Back to List" {
+		t.Errorf("back button = (%q, %q), want (%q, %q)", btn.CustomID, btn.Label, eventListBackCustomID, "⬅️ Back to List")
+	}
+}
+
+// TestEventInfoRegisteredInCommandSpecs verifies /event info with required
+// autocomplete string option 'type' is registered in allCommandSpecs.
+func TestEventInfoRegisteredInCommandSpecs(t *testing.T) {
+	for _, sp := range allCommandSpecs() {
+		if sp.def.Name != "event" {
+			continue
+		}
+		for _, opt := range sp.def.Options {
+			sub, ok := opt.(discord.ApplicationCommandOptionSubCommand)
+			if !ok || sub.Name != "info" {
+				continue
+			}
+			for _, subOpt := range sub.Options {
+				if sOpt, ok := subOpt.(discord.ApplicationCommandOptionString); ok && sOpt.Name == "type" {
+					if !sOpt.Required || !sOpt.Autocomplete {
+						t.Fatalf("/event info type: Required=%v Autocomplete=%v, want true/true", sOpt.Required, sOpt.Autocomplete)
+					}
+					return
+				}
+			}
+			t.Fatal("/event info missing string option 'type'")
+		}
+		t.Fatal("/event missing subcommand 'info'")
+	}
+	t.Fatal("command 'event' not found in allCommandSpecs")
+}
+
+// TestParseEventOfferButtonCustomIDAndPlayerOwnership verifies strict parsing
+// of evoffer:<accept|decline>:<uuid> custom IDs and target-player ownership
+// enforcement so bystanders cannot accept or decline another player's offer.
+func TestParseEventOfferButtonCustomIDAndPlayerOwnership(t *testing.T) {
+	id := uuid.New()
+	verb, gotID, ok := parseEventOfferButtonCustomID("evoffer:accept:" + id.String())
+	if !ok || verb != "accept" || gotID != id {
+		t.Fatalf("parse accept = (%q, %v, %v), want (accept, %v, true)", verb, gotID, ok, id)
+	}
+	verb, gotID, ok = parseEventOfferButtonCustomID("evoffer:decline:" + id.String())
+	if !ok || verb != "decline" || gotID != id {
+		t.Fatalf("parse decline = (%q, %v, %v), want (decline, %v, true)", verb, gotID, ok, id)
+	}
+	for _, bad := range []string{"", "evoffer:reject:" + id.String(), "evoffer:accept:not-a-uuid", "evinv:dispatch:" + id.String()} {
+		if _, _, ok := parseEventOfferButtonCustomID(bad); ok {
+			t.Errorf("parseEventOfferButtonCustomID(%q) = true, want false", bad)
+		}
+	}
+
+	inv := &db.EventInvite{ID: id, TargetUserID: "player-42"}
+	if !inviteBelongsToPlayer(inv, "player-42") {
+		t.Error("target player should be allowed")
+	}
+	if inviteBelongsToPlayer(inv, "other-99") {
+		t.Error("non-target player must be rejected")
+	}
+	if inviteBelongsToPlayer(inv, "") || inviteBelongsToPlayer(nil, "player-42") {
+		t.Error("empty user or nil invite must be rejected")
+	}
+}
+
+// TestBuildEventOfferMessageAndTransitions verifies the player-facing Show
+// Offer Card pings outside the embed, applies persona color (or amber fallback),
+// renders Accept/Decline buttons, and formats accepted (green) and declined
+// (slate) in-place card updates within Discord limits.
+func TestBuildEventOfferMessageAndTransitions(t *testing.T) {
+	invID := uuid.New()
+	inv := db.EventInvite{
+		ID:           invID,
+		EventTypeKey: "patron_summons",
+		TargetUserID: "555001",
+		HookNote:     "A wax-sealed raven arrives at dawn.",
+	}
+	pack := &campaignpack.Pack{
+		Personas: map[string]campaignpack.Persona{
+			"patron": {Name: "Lady Vesper", Color: 0x9333ea},
+		},
+	}
+	spec := campaignpack.EventTypeSpec{
+		Label:       "Patron Summons",
+		Description: "Answer the summons in the private parlor.",
+		Mode:        campaignpack.EventModePersonaThread,
+		Access:      campaignpack.EventAccessDMOnly,
+		PersonaKey:  "patron",
+		MaxTurns:    5,
+		SuccessOutcome: &campaignpack.EventOutcomeSpec{
+			LedgerSummary: "Gained patron favor",
+		},
+	}
+
+	content, embed, comps := buildEventOfferMessage(pack, inv, spec, "GameMaster")
+	assertEmbedWithinDiscordLimits(t, embed)
+	if content != "🎬 <@555001> — You've been invited to **Patron Summons**!" {
+		t.Errorf("offer content = %q", content)
+	}
+	if embed.Color != 0x9333ea {
+		t.Errorf("offer color = 0x%x, want persona color 0x9333ea", embed.Color)
+	}
+	if embed.Author == nil || embed.Author.Name != "🎭 Hosted by Lady Vesper" {
+		t.Errorf("offer author = %+v, want Hosted by Lady Vesper", embed.Author)
+	}
+	if embed.Title != "✨ Invitation: Patron Summons" {
+		t.Errorf("offer title = %q", embed.Title)
+	}
+	if !strings.Contains(embed.Description, "> A wax-sealed raven arrives at dawn.") || !strings.Contains(embed.Description, spec.Description) {
+		t.Errorf("offer description = %q, want hook quote + spec description", embed.Description)
+	}
+	if embed.Footer == nil || embed.Footer.Text != "Invited by GameMaster · Single-use offer" {
+		t.Errorf("offer footer = %+v", embed.Footer)
+	}
+	if len(comps) != 1 {
+		t.Fatalf("offer components = %d, want 1 row", len(comps))
+	}
+	row := comps[0].(discord.ActionRowComponent)
+	if len(row.Components) != 2 {
+		t.Fatalf("offer row buttons = %d, want 2", len(row.Components))
+	}
+	accBtn := row.Components[0].(discord.ButtonComponent)
+	decBtn := row.Components[1].(discord.ButtonComponent)
+	if accBtn.CustomID != "evoffer:accept:"+invID.String() || decBtn.CustomID != "evoffer:decline:"+invID.String() {
+		t.Errorf("offer button IDs = (%q, %q)", accBtn.CustomID, decBtn.CustomID)
+	}
+
+	// Fallback amber color when persona has no color.
+	_, amberEmbed, _ := buildEventOfferMessage(&campaignpack.Pack{}, inv, campaignpack.EventTypeSpec{
+		Label: "Quick Summons",
+		Mode:  campaignpack.EventModeFormulaScene,
+	}, "DM")
+	if amberEmbed.Color != colorAmber {
+		t.Errorf("fallback offer color = 0x%x, want colorAmber 0x%x", amberEmbed.Color, colorAmber)
+	}
+
+	// Accepted card (persona_thread -> thread opened, green).
+	accEmbed := buildEventOfferAcceptedEmbed(pack, inv, spec, &db.AsyncEvent{ThreadID: "777888"}, "111222")
+	assertEmbedWithinDiscordLimits(t, accEmbed)
+	if accEmbed.Color != colorGreen || accEmbed.Title != "✅ Accepted: Patron Summons" || !strings.Contains(accEmbed.Description, "🧵 Thread opened: <#777888>") {
+		t.Errorf("accepted thread embed = %+v", accEmbed)
+	}
+
+	// Accepted card (formula_scene -> resolving now, green).
+	formulaSpec := campaignpack.EventTypeSpec{Label: "Solo Trial", Mode: campaignpack.EventModeFormulaScene}
+	accFormula := buildEventOfferAcceptedEmbed(pack, inv, formulaSpec, nil, "")
+	if accFormula.Color != colorGreen || !strings.Contains(accFormula.Description, "🎲 Resolving now...") {
+		t.Errorf("accepted formula embed = %+v", accFormula)
+	}
+
+	// Declined card (slate 0x64748b).
+	decEmbed := buildEventOfferDeclinedEmbed(pack, inv, spec)
+	assertEmbedWithinDiscordLimits(t, decEmbed)
+	if decEmbed.Color != colorSlate || decEmbed.Title != "❌ Declined: Patron Summons" {
+		t.Errorf("declined embed = %+v, want colorSlate and Declined title", decEmbed)
+	}
+}
+
+// TestEventListAndOfferRoutesRegistered verifies registerDefaultRoutes binds
+// the evlist select menu, evlist button, and evoffer button prefixes.
+func TestEventListAndOfferRoutesRegistered(t *testing.T) {
+	g := &Gateway{router: newEventRouter()}
+	g.registerDefaultRoutes()
+	if g.router.matchSelectMenu(eventListInspectCustomID) == nil {
+		t.Errorf("select menu route %q not registered", eventListInspectCustomID)
+	}
+	if g.router.matchButton(eventListBackCustomID) == nil {
+		t.Errorf("button route %q not registered", eventListBackCustomID)
+	}
+	if g.router.matchButton("evoffer:accept:"+uuid.New().String()) == nil {
+		t.Errorf("button route %q not registered", "evoffer:accept:<uuid>")
 	}
 }

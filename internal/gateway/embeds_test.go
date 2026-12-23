@@ -263,10 +263,29 @@ func TestFormatCompactSheetStatus(t *testing.T) {
 	}
 
 	got := formatCompactSheetStatus(snap, meter, budget)
-	for _, want := range []string{"hp **28/32**", "resolve **3**", "120 gp, 5 sp", "Statuses: fatigued, blessed", "Downtime Actions: **2/3**"} {
+	lines := strings.Split(got, "\n")
+	if len(lines) != 3 {
+		t.Fatalf("formatCompactSheetStatus expected 3 lines, got %d:\n%s", len(lines), got)
+	}
+	for _, want := range []string{
+		"❤️ hp **28/32**",
+		"resolve **3**",
+		"💰 120 gp, 5 sp",
+		"⏳ Downtime Actions: **2/3**",
+		"⚠️ Statuses: fatigued, blessed",
+	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("formatCompactSheetStatus missing %q:\n%s", want, got)
 		}
+	}
+	if !strings.Contains(lines[0], "❤️ hp **28/32**") {
+		t.Errorf("line 1 should hold vitals/meters, got %q", lines[0])
+	}
+	if !strings.Contains(lines[1], "💰 120 gp, 5 sp") || !strings.Contains(lines[1], "⏳ Downtime Actions: **2/3**") {
+		t.Errorf("line 2 should hold economy and downtime, got %q", lines[1])
+	}
+	if lines[2] != "⚠️ Statuses: fatigued, blessed" {
+		t.Errorf("line 3 = %q, want %q", lines[2], "⚠️ Statuses: fatigued, blessed")
 	}
 	if strings.Contains(got, "hp_max") {
 		t.Errorf("formatCompactSheetStatus should pair hp_max with hp, not emit separately:\n%s", got)
@@ -275,9 +294,20 @@ func TestFormatCompactSheetStatus(t *testing.T) {
 		t.Errorf("formatCompactSheetStatus should omit zero cp when non-zero currencies exist:\n%s", got)
 	}
 
-	// Downtime budget without a synced VTT snapshot still renders cleanly.
+	// Empty lines (e.g. no statuses) are omitted rather than producing blank lines.
+	noStatuses := formatCompactSheetStatus(&vtt.SheetSnapshot{
+		Name:   "Lyra",
+		Meters: map[string]int64{"hp": 10, "hp_max": 10},
+	}, meter, budget)
+	if strings.Count(noStatuses, "\n") != 1 {
+		t.Errorf("expected 2 lines when statuses empty, got:\n%s", noStatuses)
+	}
+
+	// Downtime budget without a synced VTT snapshot renders the budget line plus
+	// a subtle unsynced-sheet fallback note.
 	onlyBudget := formatCompactSheetStatus(nil, nil, budget)
-	if onlyBudget != "Downtime Actions: **0/3**" {
-		t.Errorf("onlyBudget = %q, want %q", onlyBudget, "Downtime Actions: **0/3**")
+	wantOnlyBudget := "⏳ Downtime Actions: **0/3**\n_(No VTT sheet synced yet)_"
+	if onlyBudget != wantOnlyBudget {
+		t.Errorf("onlyBudget = %q, want %q", onlyBudget, wantOnlyBudget)
 	}
 }

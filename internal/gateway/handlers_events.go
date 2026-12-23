@@ -31,6 +31,16 @@ const (
 	// controls (Dispatch / Reject) on rolled post-session event invites (#89).
 	eventInviteButtonPrefix = "evinv"
 
+	// eventListComponentPrefix namespaces component custom IDs for the /event
+	// list inspect select menu and Back to List button (#93).
+	eventListComponentPrefix = "evlist"
+	eventListInspectCustomID = eventListComponentPrefix + ":inspect"
+	eventListBackCustomID    = eventListComponentPrefix + ":back"
+
+	// eventOfferButtonPrefix namespaces component custom IDs for player-facing
+	// Accept / Decline buttons on DM-dispatched dm_only offer cards (#93).
+	eventOfferButtonPrefix = "evoffer"
+
 	// eventListLimit caps how many recent events /event list renders per reply.
 	eventListLimit = 10
 
@@ -60,6 +70,8 @@ func (g *Gateway) handleEvent(ctx context.Context, ic *ictx) error {
 		return g.handleEventRollInvites(ctx, ic)
 	case "list":
 		return g.handleEventList(ctx, ic)
+	case "info":
+		return g.handleEventInfo(ctx, ic)
 	case "cancel":
 		return g.handleEventCancel(ctx, ic)
 	default:
@@ -130,11 +142,83 @@ func (g *Gateway) handleEventInvite(ctx context.Context, ic *ictx) error {
 	if errMsg != "" {
 		return ic.reply(errMsg, true)
 	}
+	if spec.IsDMOnly() {
+		return g.sendDMOnlyEventOffer(ctx, ic, camp, pack, typeKey, spec, note, targetUser)
+	}
 	return g.launchAsyncEvent(ctx, ic, camp, pack, typeKey, spec, note, eventStartTarget{
 		userID:      targetUser.ID,
 		displayName: targetUser.DisplayName,
 		invitedByID: ic.userID(),
 	})
+}
+
+// sendDMOnlyEventOffer persists a single-use "offered" event_invites row and
+// posts a player-facing Show Offer Card with Accept / Decline buttons so the
+// player consents before costs are charged or turn 1 opens (#93).
+func (g *Gateway) sendDMOnlyEventOffer(
+	ctx context.Context,
+	ic *ictx,
+	camp *db.Campaign,
+	pack *campaignpack.Pack,
+	typeKey string,
+	spec campaignpack.EventTypeSpec,
+	note string,
+	targetUser userInfo,
+) error {
+	log := logging.FromContext(ctx, g.logger())
+	if err := ic.ack(true); err != nil {
+		return err
+	}
+
+	var charID *uuid.UUID
+	charName := strings.TrimSpace(targetUser.DisplayName)
+	if pcs, listErr := g.store.ListPCs(ctx, camp.ID); listErr == nil {
+		for _, ch := range pcs {
+			if ch.DiscordUserID == targetUser.ID {
+				id := ch.ID
+				charID = &id
+				if n := strings.TrimSpace(ch.Name); n != "" {
+					charName = n
+				}
+				break
+			}
+		}
+	}
+
+	now := time.Now().UTC()
+	inv, _, err := g.store.CreateEventInvite(ctx, db.EventInvite{
+		CampaignID:     camp.ID,
+		EventTypeKey:   typeKey,
+		TargetUserID:   targetUser.ID,
+		CharacterID:    charID,
+		CharacterName:  charName,
+		HookNote:       note,
+		Status:         db.EventInviteStatusOffered,
+		IdempotencyKey: "invite_cmd:" + ic.interactionID(),
+		DecidedBy:      ic.userID(),
+		DecidedAt:      &now,
+	})
+	if err != nil {
+		return fmt.Errorf("create offered event invite: %w", err)
+	}
+
+	postChannel := strings.TrimSpace(pack.Channels.DowntimeChannelID)
+	if postChannel == "" {
+		postChannel = ic.channelID()
+	}
+
+	if err := g.postEventOfferCard(postChannel, pack, *inv, spec, ic.displayName()); err != nil {
+		// Clean up the undelivered offer so it does not linger in offered state.
+		if _, _, rerr := g.store.TransitionEventInviteStatus(
+			ctx, inv.ID, db.EventInviteStatusOffered, db.EventInviteStatusRejected, ic.userID(), nil,
+		); rerr != nil {
+			log.Warn("mark undelivered event offer rejected", "invite_id", inv.ID, "err", rerr)
+		}
+		log.Error("post event offer card failed", "invite_id", inv.ID, "channel_id", postChannel, "err", err)
+		return ic.followup("⚠️ Could not post the invitation card to the channel. Please check bot permissions and try again.")
+	}
+
+	return ic.followup(fmt.Sprintf("🎬 Sent invitation for **%s** to <@%s> in <#%s>.", spec.Label, targetUser.ID, postChannel))
 }
 
 func (g *Gateway) resolveEventStartInputs(ctx context.Context, ic *ictx) (*db.Campaign, *campaignpack.Pack, string, campaignpack.EventTypeSpec, string, string, error) {
@@ -416,6 +500,50 @@ func formatEventStartConfirmation(spec campaignpack.EventTypeSpec, ev *db.AsyncE
 }
 
 func (g *Gateway) handleEventList(ctx context.Context, ic *ictx) error {
+	embed, components, errMsg, err := g.loadEventListView(ctx, ic.guildID(), ic.userID(), ic.canManageGuild())
+	if err != nil {
+		return err
+	}
+	if errMsg != "" {
+		return ic.reply(errMsg, true)
+	}
+	return ic.replyEmbedComponents(embed, components, true)
+}
+
+func (g *Gateway) loadEventListView(ctx context.Context, guildID, userID string, isDM bool) (discord.Embed, []discord.LayoutComponent, string, error) {
+	camp, err := g.activeCampaign(ctx, guildID)
+	if err != nil {
+		return discord.Embed{}, nil, "", err
+	}
+	if camp == nil {
+		return discord.Embed{}, nil, "No active campaign in this server.", nil
+	}
+	pack, err := campaignpack.Parse(camp.Config)
+	if err != nil {
+		return discord.Embed{}, nil, "", fmt.Errorf("parse campaign pack: %w", err)
+	}
+	recent, err := g.store.ListAsyncEvents(ctx, camp.ID, userID, eventListLimit)
+	if err != nil {
+		return discord.Embed{}, nil, "", fmt.Errorf("list async events: %w", err)
+	}
+	var snap *vtt.SheetSnapshot
+	if s, serr := g.store.GetCharacterSnapshotByUser(ctx, camp.ID, userID); serr == nil {
+		snap = s
+	}
+	var downtimeMeter *trackers.CharacterTracker
+	if pack.DowntimeBudget != nil && strings.TrimSpace(pack.DowntimeBudget.MeterKey) != "" {
+		if pc, perr := g.userCharacter(ctx, camp.ID, userID); perr == nil && pc != nil {
+			if m, merr := g.store.GetCharacterTracker(ctx, camp.ID, pc.ID, pack.DowntimeBudget.MeterKey); merr == nil {
+				downtimeMeter = m
+			}
+		}
+	}
+	sheetStatus := formatCompactSheetStatus(snap, downtimeMeter, pack.DowntimeBudget)
+	embed, components := buildEventListView(camp.Name, pack, recent, sheetStatus, isDM)
+	return embed, components, "", nil
+}
+
+func (g *Gateway) handleEventInfo(ctx context.Context, ic *ictx) error {
 	camp, err := g.activeCampaign(ctx, ic.guildID())
 	if err != nil {
 		return err
@@ -427,24 +555,82 @@ func (g *Gateway) handleEventList(ctx context.Context, ic *ictx) error {
 	if err != nil {
 		return fmt.Errorf("parse campaign pack: %w", err)
 	}
-	recent, err := g.store.ListAsyncEvents(ctx, camp.ID, ic.userID(), eventListLimit)
+
+	typeKey := strings.TrimSpace(ic.optString("type"))
+	spec, ok := pack.Events[typeKey]
+	if !ok {
+		return ic.reply(formatUnknownEventType(typeKey, visibleEventsForUser(pack, ic.canManageGuild())), true)
+	}
+	if spec.IsDMOnly() && !ic.canManageGuild() {
+		return ic.reply(fmt.Sprintf("Event `%s` is invite-only.", typeKey), true)
+	}
+	return ic.replyEmbedEphemeral(buildEventDetailEmbed(camp.Name, pack, typeKey, spec))
+}
+
+func (g *Gateway) handleEventListSelectMenu(ctx context.Context, e *events.ComponentInteractionCreate, data discord.SelectMenuInteractionData) {
+	strData, ok := data.(discord.StringSelectMenuInteractionData)
+	if !ok || data.CustomID() != eventListInspectCustomID || len(strData.Values) == 0 {
+		return
+	}
+	camp, err := g.activeCampaign(ctx, componentGuildID(e))
+	if err != nil || camp == nil {
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: "No active campaign in this server.",
+			Flags:   discord.MessageFlagEphemeral,
+		})
+		return
+	}
+	pack, err := campaignpack.Parse(camp.Config)
 	if err != nil {
-		return fmt.Errorf("list async events: %w", err)
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: "Could not load the campaign pack.",
+			Flags:   discord.MessageFlagEphemeral,
+		})
+		return
 	}
-	var snap *vtt.SheetSnapshot
-	if s, serr := g.store.GetCharacterSnapshotByUser(ctx, camp.ID, ic.userID()); serr == nil {
-		snap = s
+	selectedKey := strData.Values[0]
+	spec, exists := pack.Events[selectedKey]
+	if !exists {
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: fmt.Sprintf("Event `%s` was not found.", selectedKey),
+			Flags:   discord.MessageFlagEphemeral,
+		})
+		return
 	}
-	var downtimeMeter *trackers.CharacterTracker
-	if pack.DowntimeBudget != nil && strings.TrimSpace(pack.DowntimeBudget.MeterKey) != "" {
-		if pc, perr := g.userCharacter(ctx, camp.ID, ic.userID()); perr == nil && pc != nil {
-			if m, merr := g.store.GetCharacterTracker(ctx, camp.ID, pc.ID, pack.DowntimeBudget.MeterKey); merr == nil {
-				downtimeMeter = m
-			}
+	if spec.IsDMOnly() && !memberCanManageGuild(e.Member()) {
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: fmt.Sprintf("Event `%s` is invite-only.", selectedKey),
+			Flags:   discord.MessageFlagEphemeral,
+		})
+		return
+	}
+	embed := buildEventDetailEmbed(camp.Name, pack, selectedKey, spec)
+	comps := eventListBackActionRow()
+	_ = e.UpdateMessage(discord.MessageUpdate{
+		Embeds:     &[]discord.Embed{embed},
+		Components: &comps,
+	})
+}
+
+func (g *Gateway) handleEventListButton(ctx context.Context, e *events.ComponentInteractionCreate, data discord.ButtonInteractionData) {
+	if data.CustomID() != eventListBackCustomID {
+		return
+	}
+	embed, comps, errMsg, err := g.loadEventListView(ctx, componentGuildID(e), e.User().ID.String(), memberCanManageGuild(e.Member()))
+	if err != nil || errMsg != "" {
+		if errMsg == "" {
+			errMsg = "Could not reload the event list."
 		}
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: errMsg,
+			Flags:   discord.MessageFlagEphemeral,
+		})
+		return
 	}
-	sheetStatus := formatCompactSheetStatus(snap, downtimeMeter, pack.DowntimeBudget)
-	return ic.replyEmbedEphemeral(buildEventListEmbed(camp.Name, pack, recent, sheetStatus))
+	_ = e.UpdateMessage(discord.MessageUpdate{
+		Embeds:     &[]discord.Embed{embed},
+		Components: &comps,
+	})
 }
 
 func (g *Gateway) handleEventCancel(ctx context.Context, ic *ictx) error {
@@ -705,12 +891,17 @@ func formatUnknownEventType(got string, defs map[string]campaignpack.EventTypeSp
 	return fmt.Sprintf("Unknown event type `%s`. Available event types: %s.", got, strings.Join(keys, ", "))
 }
 
-// buildEventListEmbed renders configured between-session event types and the
-// player's recent events as an indigo embed with relative <t:UNIX:R> timestamps
-// and clickable <#thread_id> links where present. When sheetStatus is non-empty,
-// it is shown at the top so players see their HP, debuffs, currencies, and
-// remaining downtime budget before running /event start.
-func buildEventListEmbed(campaignName string, pack *campaignpack.Pack, recent []db.AsyncEvent, sheetStatus string) discord.Embed {
+// buildEventListView renders the player's Character Status, Active & Recent
+// Events, and Available Downtime catalog as an indigo embed paired with an
+// Inspect select menu (omitted when 0 activities are visible) (#93).
+// Non-DMs do not see dm_only events; DMs see them tagged with 🔒.
+func buildEventListView(
+	campaignName string,
+	pack *campaignpack.Pack,
+	recent []db.AsyncEvent,
+	sheetStatus string,
+	isDM bool,
+) (discord.Embed, []discord.LayoutComponent) {
 	const title = "🎭 Between-Session Events"
 	var footer *discord.EmbedFooter
 	var footerLen int
@@ -728,74 +919,317 @@ func buildEventListEmbed(campaignName string, pack *campaignpack.Pack, recent []
 		})
 	}
 
-	if pack == nil || len(pack.Events) == 0 {
-		fields = append(fields, discord.EmbedField{
-			Name:   "Configured Event Types",
-			Value:  "*(none configured in campaign pack)*",
-			Inline: boolPtr(false),
-		})
-	} else {
-		keys := make([]string, 0, len(pack.Events))
-		for k := range pack.Events {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		var lines []string
-		for _, k := range keys {
-			spec := pack.Events[k]
-			var b strings.Builder
-			fmt.Fprintf(&b, "• `%s` — **%s** (`%s`", k, spec.Label, spec.Mode)
-			if spec.IsDMOnly() {
-				b.WriteString(", invite-only")
-			}
-			if spec.ClockCost > 0 {
-				fmt.Fprintf(&b, ", cost %d %s", spec.ClockCost, spec.ClockKey)
-			}
-			if spec.MeterCost > 0 {
-				fmt.Fprintf(&b, ", cost %d %s", spec.MeterCost, spec.MeterCostKey)
-			}
-			if spec.CurrencyCost > 0 {
-				fmt.Fprintf(&b, ", cost %d %s", spec.CurrencyCost, spec.CurrencyKey)
-			}
-			b.WriteString(")")
-			if spec.Description != "" {
-				fmt.Fprintf(&b, ": %s", spec.Description)
-			}
-			lines = append(lines, b.String())
-		}
-		fields = append(fields, chunkLinesIntoFields("Configured Event Types", lines)...)
-	}
-
 	if len(recent) == 0 {
 		fields = append(fields, discord.EmbedField{
-			Name:   "Your Recent Events",
+			Name:   "Active & Recent Events",
 			Value:  "*(none yet)*",
 			Inline: boolPtr(false),
 		})
 	} else {
-		lines := make([]string, 0, len(recent))
-		for _, ev := range recent {
+		ordered := slices.Clone(recent)
+		// Surface active/pending/resolving events above terminal history while
+		// preserving the store's newest-first ordering within each group.
+		slices.SortStableFunc(ordered, func(a, b db.AsyncEvent) int {
+			aTerm := asyncevents.Status(a.Status).IsTerminal()
+			bTerm := asyncevents.Status(b.Status).IsTerminal()
+			if aTerm == bTerm {
+				return 0
+			}
+			if !aTerm {
+				return -1
+			}
+			return 1
+		})
+		lines := make([]string, 0, len(ordered))
+		for _, ev := range ordered {
+			label := eventTypeLabel(pack, ev.EventTypeKey)
 			var parts []string
-			parts = append(parts, fmt.Sprintf("%s `%s`", eventStatusBadge(ev.Status), ev.EventTypeKey))
+			parts = append(parts, fmt.Sprintf("%s **%s** (`%s`)", eventStatusBadge(ev.Status), label, ev.EventTypeKey))
 			parts = append(parts, fmt.Sprintf("turns %d/%d", ev.TurnCount, ev.MaxTurns))
+			if tid := strings.TrimSpace(ev.ThreadID); tid != "" {
+				parts = append(parts, fmt.Sprintf("<#%s>", tid))
+			}
 			if !ev.CreatedAt.IsZero() {
 				parts = append(parts, fmt.Sprintf("<t:%d:R>", ev.CreatedAt.Unix()))
 			}
-			if strings.TrimSpace(ev.ThreadID) != "" {
-				parts = append(parts, fmt.Sprintf("<#%s>", strings.TrimSpace(ev.ThreadID)))
-			}
-			parts = append(parts, fmt.Sprintf("`%s`", ev.ID))
 			lines = append(lines, "• "+strings.Join(parts, " · "))
 		}
-		fields = append(fields, chunkLinesIntoFields("Your Recent Events", lines)...)
+		fields = append(fields, chunkLinesIntoFields("Active & Recent Events", lines)...)
 	}
 
-	return discord.Embed{
+	visibleKeys := sortedVisibleEventKeys(pack, isDM)
+	var components []discord.LayoutComponent
+	if len(visibleKeys) == 0 {
+		emptyMsg := "*(none available)*"
+		if pack == nil || len(pack.Events) == 0 {
+			emptyMsg = "*(none configured in campaign pack)*"
+		}
+		fields = append(fields, discord.EmbedField{
+			Name:   "Available Downtime",
+			Value:  emptyMsg,
+			Inline: boolPtr(false),
+		})
+	} else {
+		lines := make([]string, 0, len(visibleKeys))
+		opts := make([]discord.StringSelectMenuOption, 0, min(len(visibleKeys), maxDiscordSelectOptions))
+		for _, k := range visibleKeys {
+			spec := pack.Events[k]
+			label := strings.TrimSpace(spec.Label)
+			if label == "" {
+				label = k
+			}
+			line := fmt.Sprintf("• `%s` — **%s** · %s · %s",
+				k, label, formatEventModeCompact(spec), formatEventCompactCosts(spec))
+			if isDM && spec.IsDMOnly() {
+				line += " 🔒"
+			}
+			lines = append(lines, line)
+
+			if len(opts) < maxDiscordSelectOptions {
+				optLabel := label
+				if isDM && spec.IsDMOnly() {
+					optLabel += " 🔒"
+				}
+				optDesc := fmt.Sprintf("%s · %s", formatEventModeCompact(spec), formatEventCompactCosts(spec))
+				opt := discord.NewStringSelectMenuOption(
+					discordfmt.Truncate(optLabel, maxDiscordSelectOptionRunes),
+					truncateRunesUTF8(k, maxDiscordSelectOptionRunes),
+				).WithDescription(discordfmt.Truncate(optDesc, maxDiscordSelectOptionRunes))
+				opts = append(opts, opt)
+			}
+		}
+		fields = append(fields, chunkLinesIntoFields("Available Downtime", lines)...)
+		components = []discord.LayoutComponent{
+			discord.NewActionRow(
+				discord.NewStringSelectMenu(eventListInspectCustomID, "Inspect an activity...", opts...),
+			),
+		}
+	}
+
+	embed := discord.Embed{
 		Title:  title,
 		Color:  colorIndigo,
 		Fields: fitEmbedFields(len([]rune(title))+footerLen, fields),
 		Footer: footer,
 	}
+	return embed, components
+}
+
+// eventListBackActionRow returns the single Back to List secondary button shown
+// beneath the in-place Event Detail View opened from /event list.
+func eventListBackActionRow() []discord.LayoutComponent {
+	return []discord.LayoutComponent{
+		discord.NewActionRow(
+			discord.NewSecondaryButton("⬅️ Back to List", eventListBackCustomID),
+		),
+	}
+}
+
+// buildEventDetailEmbed renders the full Event Detail View used by both the
+// /event list Inspect select menu and /event info type:<key> (#93).
+func buildEventDetailEmbed(campaignName string, pack *campaignpack.Pack, typeKey string, spec campaignpack.EventTypeSpec) discord.Embed {
+	label := strings.TrimSpace(spec.Label)
+	if label == "" {
+		label = typeKey
+	}
+	title := "🎭 " + label
+	if spec.IsDMOnly() {
+		title += " 🔒"
+	}
+	title = discordfmt.Truncate(title, maxEmbedTitleRunes)
+
+	color := colorIndigo
+	var hostName string
+	if pack != nil && strings.TrimSpace(spec.PersonaKey) != "" {
+		if p, ok := pack.Personas[spec.PersonaKey]; ok {
+			if p.Color > 0 {
+				color = p.Color
+			}
+			hostName = strings.TrimSpace(p.Name)
+		}
+		if hostName == "" {
+			hostName = strings.TrimSpace(spec.PersonaKey)
+		}
+	}
+
+	desc := discordfmt.Truncate(strings.TrimSpace(spec.Description), discordfmt.EmbedDescriptionLimit)
+
+	var fields []discord.EmbedField
+	fields = append(fields, discord.EmbedField{
+		Name:   "Mode",
+		Value:  formatEventModeDetailed(spec),
+		Inline: boolPtr(true),
+	})
+	if hostName != "" {
+		fields = append(fields, discord.EmbedField{
+			Name:   "Host",
+			Value:  hostName,
+			Inline: boolPtr(true),
+		})
+	}
+	fields = append(fields, discord.EmbedField{
+		Name:   "Costs",
+		Value:  formatEventCompactCosts(spec),
+		Inline: boolPtr(true),
+	})
+	if formula := formatEventFormulaField(pack, spec); formula != "" {
+		fields = append(fields, discord.EmbedField{
+			Name:   "Formula",
+			Value:  formula,
+			Inline: boolPtr(true),
+		})
+	}
+	if s := formatEventOutcomeSummary(spec.SuccessOutcome); s != "" {
+		fields = append(fields, discord.EmbedField{
+			Name:   "✅ On Success",
+			Value:  s,
+			Inline: boolPtr(false),
+		})
+	}
+	if f := formatEventOutcomeSummary(spec.FailureOutcome); f != "" {
+		fields = append(fields, discord.EmbedField{
+			Name:   "❌ On Failure",
+			Value:  f,
+			Inline: boolPtr(false),
+		})
+	}
+
+	footerText := fmt.Sprintf("Key: %s", typeKey)
+	if name := strings.TrimSpace(campaignName); name != "" {
+		footerText = fmt.Sprintf("Key: %s · %s", typeKey, name)
+	}
+	footerText = discordfmt.Truncate(footerText, maxEmbedFooterRunes)
+	footer := &discord.EmbedFooter{Text: footerText}
+
+	baseLen := len([]rune(title)) + len([]rune(desc)) + len([]rune(footerText))
+	return discord.Embed{
+		Title:       title,
+		Description: desc,
+		Color:       color,
+		Fields:      fitEmbedFields(baseLen, fields),
+		Footer:      footer,
+	}
+}
+
+func visibleEventsForUser(pack *campaignpack.Pack, isDM bool) map[string]campaignpack.EventTypeSpec {
+	if pack == nil || len(pack.Events) == 0 {
+		return nil
+	}
+	out := make(map[string]campaignpack.EventTypeSpec, len(pack.Events))
+	for k, spec := range pack.Events {
+		if spec.IsDMOnly() && !isDM {
+			continue
+		}
+		out[k] = spec
+	}
+	return out
+}
+
+func sortedVisibleEventKeys(pack *campaignpack.Pack, isDM bool) []string {
+	if pack == nil || len(pack.Events) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(pack.Events))
+	for k, spec := range pack.Events {
+		if spec.IsDMOnly() && !isDM {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+func eventTypeLabel(pack *campaignpack.Pack, typeKey string) string {
+	if pack != nil {
+		if spec, ok := pack.Events[typeKey]; ok && strings.TrimSpace(spec.Label) != "" {
+			return strings.TrimSpace(spec.Label)
+		}
+	}
+	return typeKey
+}
+
+func formatEventModeCompact(spec campaignpack.EventTypeSpec) string {
+	if spec.Mode == campaignpack.EventModePersonaThread {
+		turns := spec.EffectiveMaxTurns()
+		return fmt.Sprintf("🧵 %d %s", turns, plural(turns, "turn", "turns"))
+	}
+	return "🎲 roll"
+}
+
+func formatEventModeDetailed(spec campaignpack.EventTypeSpec) string {
+	if spec.Mode == campaignpack.EventModePersonaThread {
+		turns := spec.EffectiveMaxTurns()
+		return fmt.Sprintf("🧵 Persona Thread (%d %s)", turns, plural(turns, "turn", "turns"))
+	}
+	return "🎲 Formula Scene (1 roll)"
+}
+
+func formatEventCompactCosts(spec campaignpack.EventTypeSpec) string {
+	var parts []string
+	if spec.ClockCost > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s", spec.ClockCost, spec.ClockKey))
+	}
+	if spec.MeterCost > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s", spec.MeterCost, spec.MeterCostKey))
+	}
+	if spec.CurrencyCost > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s", spec.CurrencyCost, spec.CurrencyKey))
+	}
+	if len(parts) == 0 {
+		return "free"
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatEventFormulaField(pack *campaignpack.Pack, spec campaignpack.EventTypeSpec) string {
+	fk := strings.TrimSpace(spec.FormulaKey)
+	sk := strings.TrimSpace(spec.StatKey)
+	if fk == "" && sk == "" {
+		return ""
+	}
+	var parts []string
+	if fk != "" {
+		if pack != nil {
+			if expr, ok := pack.Formulas[fk]; ok && strings.TrimSpace(expr) != "" {
+				parts = append(parts, fmt.Sprintf("`%s` (`%s`)", fk, strings.TrimSpace(expr)))
+			} else {
+				parts = append(parts, fmt.Sprintf("`%s`", fk))
+			}
+		} else {
+			parts = append(parts, fmt.Sprintf("`%s`", fk))
+		}
+	}
+	if sk != "" {
+		parts = append(parts, fmt.Sprintf("stat `%s`", sk))
+	}
+	return strings.Join(parts, " · ")
+}
+
+func formatEventOutcomeSummary(o *campaignpack.EventOutcomeSpec) string {
+	if o == nil {
+		return ""
+	}
+	var parts []string
+	if s := strings.TrimSpace(o.LedgerSummary); s != "" {
+		parts = append(parts, s)
+	}
+	if strings.TrimSpace(o.MeterKey) != "" && o.MeterDelta != 0 {
+		parts = append(parts, fmt.Sprintf("%+d `%s`", o.MeterDelta, strings.TrimSpace(o.MeterKey)))
+	}
+	if strings.TrimSpace(o.CurrencyKey) != "" && o.CurrencyDelta != 0 {
+		parts = append(parts, fmt.Sprintf("%+d %s", o.CurrencyDelta, strings.TrimSpace(o.CurrencyKey)))
+	}
+	if ref := strings.TrimSpace(o.GrantItemRef); ref != "" {
+		parts = append(parts, fmt.Sprintf("Item: `%s`", ref))
+	}
+	if st := strings.TrimSpace(o.ApplyStatus); st != "" {
+		parts = append(parts, fmt.Sprintf("Applies: `%s`", st))
+	}
+	if st := strings.TrimSpace(o.RemoveStatus); st != "" {
+		parts = append(parts, fmt.Sprintf("Removes: `%s`", st))
+	}
+	return strings.Join(parts, " · ")
 }
 
 func eventStatusBadge(status string) string {
@@ -973,6 +1407,41 @@ func (g *Gateway) handleEventInviteButton(ctx context.Context, e *events.Compone
 			); uerr != nil {
 				log.Warn("update event invite card failed", "invite_id", inv.ID, "err", uerr)
 			}
+		}
+
+		// For dm_only events, transition pending -> offered and post a
+		// player-facing Show Offer Card with Accept / Decline buttons so the
+		// player consents before costs are charged or turn 1 opens (#93).
+		if spec.IsDMOnly() {
+			offeredInv, claimed, terr := g.store.TransitionEventInviteStatus(
+				ctx, inv.ID, db.EventInviteStatusPending, db.EventInviteStatusOffered, actorID, nil,
+			)
+			if terr != nil {
+				log.Error("claim event invite for offer failed", "invite_id", inv.ID, "err", terr)
+				updateCard("⚠️ Failed to claim invite. Please try again.")
+				return
+			}
+			if !claimed {
+				updateCard("ℹ️ That invite was already offered, dispatched, or rejected.")
+				return
+			}
+
+			postChannel := strings.TrimSpace(pack.Channels.DowntimeChannelID)
+			if postChannel == "" {
+				postChannel = e.Channel().ID().String()
+			}
+			if perr := g.postEventOfferCard(postChannel, pack, *offeredInv, spec, componentActorDisplayName(e)); perr != nil {
+				if _, _, rerr := g.store.TransitionEventInviteStatus(
+					ctx, inv.ID, db.EventInviteStatusOffered, db.EventInviteStatusPending, "", nil,
+				); rerr != nil {
+					log.Error("revert event invite offer after post failure", "invite_id", inv.ID, "err", rerr)
+				}
+				log.Error("post event offer card from roll-invites failed", "invite_id", inv.ID, "channel_id", postChannel, "err", perr)
+				updateCard("⚠️ Could not post the invitation card to the channel. Please try again.")
+				return
+			}
+			updateCard(fmt.Sprintf("🎬 Sent invitation for **%s** to <@%s> in <#%s>.", spec.Label, inv.TargetUserID, postChannel))
+			return
 		}
 
 		// Atomically claim pending -> dispatched before launching so double-clicks
@@ -1160,4 +1629,437 @@ func buildEventInviteReviewView(
 
 func inviteButtonLabel(s string) string {
 	return discordfmt.Truncate(s, maxInviteButtonLabelRunes)
+}
+
+// componentActorDisplayName returns the guild-scoped display name for a
+// component interaction's invoking user, falling back to their global username.
+func componentActorDisplayName(e *events.ComponentInteractionCreate) string {
+	if m := e.Member(); m != nil {
+		if n := strings.TrimSpace(m.EffectiveName()); n != "" {
+			return n
+		}
+	}
+	if n := strings.TrimSpace(e.User().EffectiveName()); n != "" {
+		return n
+	}
+	return "DM"
+}
+
+// inviteBelongsToPlayer verifies that the component clicker is the target
+// player of the event offer, preventing bystanders from accepting or declining
+// another player's invitation.
+func inviteBelongsToPlayer(inv *db.EventInvite, userID string) bool {
+	return inv != nil && strings.TrimSpace(userID) != "" && inv.TargetUserID == userID
+}
+
+// parseEventOfferButtonCustomID parses evoffer:<accept|decline>:<uuid> custom
+// IDs strictly so malformed or unrelated component IDs are ignored safely.
+func parseEventOfferButtonCustomID(id string) (verb string, inviteID uuid.UUID, ok bool) {
+	parts := strings.Split(id, ":")
+	if len(parts) != 3 || parts[0] != eventOfferButtonPrefix {
+		return "", uuid.Nil, false
+	}
+	if parts[1] != "accept" && parts[1] != "decline" {
+		return "", uuid.Nil, false
+	}
+	parsed, err := uuid.Parse(parts[2])
+	if err != nil {
+		return "", uuid.Nil, false
+	}
+	return parts[1], parsed, true
+}
+
+func (g *Gateway) postEventOfferCard(
+	channelID string,
+	pack *campaignpack.Pack,
+	inv db.EventInvite,
+	spec campaignpack.EventTypeSpec,
+	invitedByLabel string,
+) error {
+	if g.client == nil {
+		return fmt.Errorf("discord client is not initialized")
+	}
+	cid, err := snowflake.Parse(strings.TrimSpace(channelID))
+	if err != nil {
+		return fmt.Errorf("parse offer channel id %q: %w", channelID, err)
+	}
+	content, embed, components := buildEventOfferMessage(pack, inv, spec, invitedByLabel)
+	_, err = g.client.Rest.CreateMessage(cid, discord.MessageCreate{
+		Content:    content,
+		Embeds:     []discord.Embed{embed},
+		Components: components,
+	})
+	return err
+}
+
+// buildEventOfferMessage constructs the player-facing Show Offer Card posted
+// when a DM invites/dispatches a dm_only event (#93). The mention lives in
+// message Content outside the embed so Discord triggers a real notification.
+func buildEventOfferMessage(
+	pack *campaignpack.Pack,
+	inv db.EventInvite,
+	spec campaignpack.EventTypeSpec,
+	invitedByLabel string,
+) (content string, embed discord.Embed, components []discord.LayoutComponent) {
+	label := strings.TrimSpace(spec.Label)
+	if label == "" {
+		label = inv.EventTypeKey
+	}
+	content = fmt.Sprintf("🎬 <@%s> — You've been invited to **%s**!", inv.TargetUserID, label)
+
+	color := colorAmber
+	var author *discord.EmbedAuthor
+	var authorLen int
+	if pack != nil && strings.TrimSpace(spec.PersonaKey) != "" {
+		if p, ok := pack.Personas[spec.PersonaKey]; ok {
+			if p.Color > 0 {
+				color = p.Color
+			}
+			if name := strings.TrimSpace(p.Name); name != "" {
+				authorName := "🎭 Hosted by " + name
+				author = &discord.EmbedAuthor{Name: authorName}
+				authorLen = len([]rune(authorName))
+			}
+		}
+	}
+
+	title := discordfmt.Truncate("✨ Invitation: "+label, maxEmbedTitleRunes)
+	desc := formatOfferDescription(inv.HookNote, spec.Description)
+
+	stakes := formatOfferStakesField(spec)
+	fields := []discord.EmbedField{
+		{Name: "Format", Value: formatEventModeDetailed(spec), Inline: boolPtr(true)},
+		{Name: "Entry Cost", Value: formatEventCompactCosts(spec), Inline: boolPtr(true)},
+		{Name: "Stakes", Value: stakes, Inline: boolPtr(true)},
+	}
+
+	inviter := strings.TrimSpace(invitedByLabel)
+	if inviter == "" {
+		inviter = "DM"
+	}
+	footerText := discordfmt.Truncate(fmt.Sprintf("Invited by %s · Single-use offer", inviter), maxEmbedFooterRunes)
+	footer := &discord.EmbedFooter{Text: footerText}
+
+	baseLen := authorLen + len([]rune(title)) + len([]rune(desc)) + len([]rune(footerText))
+	embed = discord.Embed{
+		Author:      author,
+		Title:       title,
+		Description: desc,
+		Color:       color,
+		Fields:      fitEmbedFields(baseLen, fields),
+		Footer:      footer,
+	}
+
+	components = []discord.LayoutComponent{
+		discord.NewActionRow(
+			discord.NewSuccessButton("✅ Accept", fmt.Sprintf("%s:accept:%s", eventOfferButtonPrefix, inv.ID)),
+			discord.NewDangerButton("❌ Decline", fmt.Sprintf("%s:decline:%s", eventOfferButtonPrefix, inv.ID)),
+		),
+	}
+	return content, embed, components
+}
+
+// buildEventOfferAcceptedEmbed renders the updated Show Offer Card after the
+// target player clicks Accept and the async event starts.
+func buildEventOfferAcceptedEmbed(
+	pack *campaignpack.Pack,
+	inv db.EventInvite,
+	spec campaignpack.EventTypeSpec,
+	ev *db.AsyncEvent,
+	postChannel string,
+) discord.Embed {
+	label := strings.TrimSpace(spec.Label)
+	if label == "" {
+		label = inv.EventTypeKey
+	}
+	var author *discord.EmbedAuthor
+	if pack != nil && strings.TrimSpace(spec.PersonaKey) != "" {
+		if p, ok := pack.Personas[spec.PersonaKey]; ok {
+			if name := strings.TrimSpace(p.Name); name != "" {
+				author = &discord.EmbedAuthor{Name: "🎭 Hosted by " + name}
+			}
+		}
+	}
+
+	var statusLine string
+	if spec.Mode == campaignpack.EventModePersonaThread {
+		ch := postChannel
+		if ev != nil && strings.TrimSpace(ev.ThreadID) != "" {
+			ch = strings.TrimSpace(ev.ThreadID)
+		}
+		if ch != "" {
+			statusLine = fmt.Sprintf("🧵 Thread opened: <#%s>", ch)
+		} else {
+			statusLine = "🧵 Thread opened."
+		}
+	} else {
+		statusLine = "🎲 Resolving now..."
+	}
+
+	desc := formatOfferDescription(inv.HookNote, spec.Description)
+	if desc != "" {
+		desc = desc + "\n\n" + statusLine
+	} else {
+		desc = statusLine
+	}
+
+	return discord.Embed{
+		Author:      author,
+		Title:       discordfmt.Truncate("✅ Accepted: "+label, maxEmbedTitleRunes),
+		Description: discordfmt.Truncate(desc, discordfmt.EmbedDescriptionLimit),
+		Color:       colorGreen,
+		Footer:      &discord.EmbedFooter{Text: "Single-use offer · Accepted"},
+	}
+}
+
+// buildEventOfferDeclinedEmbed renders the updated Show Offer Card in slate
+// after the target player clicks Decline.
+func buildEventOfferDeclinedEmbed(
+	pack *campaignpack.Pack,
+	inv db.EventInvite,
+	spec campaignpack.EventTypeSpec,
+) discord.Embed {
+	label := strings.TrimSpace(spec.Label)
+	if label == "" {
+		label = inv.EventTypeKey
+	}
+	var author *discord.EmbedAuthor
+	if pack != nil && strings.TrimSpace(spec.PersonaKey) != "" {
+		if p, ok := pack.Personas[spec.PersonaKey]; ok {
+			if name := strings.TrimSpace(p.Name); name != "" {
+				author = &discord.EmbedAuthor{Name: "🎭 Hosted by " + name}
+			}
+		}
+	}
+	return discord.Embed{
+		Author:      author,
+		Title:       discordfmt.Truncate("❌ Declined: "+label, maxEmbedTitleRunes),
+		Description: formatOfferDescription(inv.HookNote, spec.Description),
+		Color:       colorSlate,
+		Footer:      &discord.EmbedFooter{Text: "Single-use offer · Declined"},
+	}
+}
+
+func formatOfferDescription(hookNote, specDesc string) string {
+	var parts []string
+	if h := strings.TrimSpace(hookNote); h != "" {
+		parts = append(parts, "> "+strings.ReplaceAll(h, "\n", "\n> "))
+	}
+	if d := strings.TrimSpace(specDesc); d != "" {
+		parts = append(parts, d)
+	}
+	return discordfmt.Truncate(strings.Join(parts, "\n\n"), discordfmt.EmbedDescriptionLimit)
+}
+
+func formatOfferStakesField(spec campaignpack.EventTypeSpec) string {
+	var parts []string
+	if s := formatEventOutcomeSummary(spec.SuccessOutcome); s != "" {
+		parts = append(parts, "✅ "+s)
+	}
+	if f := formatEventOutcomeSummary(spec.FailureOutcome); f != "" {
+		parts = append(parts, "❌ "+f)
+	}
+	if len(parts) == 0 {
+		return "Narrative outcome"
+	}
+	return strings.Join(parts, "\n")
+}
+
+// handleEventOfferButton handles player Accept / Decline button clicks on a
+// DM-dispatched dm_only Show Offer Card (#93).
+func (g *Gateway) handleEventOfferButton(ctx context.Context, e *events.ComponentInteractionCreate, data discord.ButtonInteractionData) {
+	log := logging.FromContext(ctx, g.logger())
+	verb, inviteID, ok := parseEventOfferButtonCustomID(data.CustomID())
+	if !ok {
+		return
+	}
+
+	inv, err := g.store.GetEventInvite(ctx, inviteID)
+	if err != nil {
+		log.Error("load event invite for offer button", "invite_id", inviteID, "err", err)
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: "Could not load that invitation. Please try again.",
+			Flags:   discord.MessageFlagEphemeral,
+		})
+		return
+	}
+	if inv == nil {
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: "Invitation not found.",
+			Flags:   discord.MessageFlagEphemeral,
+		})
+		return
+	}
+
+	camp, err := g.store.GetCampaign(ctx, inv.CampaignID)
+	if err != nil || camp == nil {
+		log.Error("load campaign for event offer", "invite_id", inviteID, "campaign_id", inv.CampaignID, "err", err)
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: "Could not load the campaign for that invitation.",
+			Flags:   discord.MessageFlagEphemeral,
+		})
+		return
+	}
+
+	guildID := componentGuildID(e)
+	if !inviteBelongsToGuild(camp, guildID) {
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: "Invitation not found.",
+			Flags:   discord.MessageFlagEphemeral,
+		})
+		return
+	}
+
+	actorID := e.User().ID.String()
+	if !inviteBelongsToPlayer(inv, actorID) {
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: fmt.Sprintf("Only <@%s> can respond to this invitation.", inv.TargetUserID),
+			Flags:   discord.MessageFlagEphemeral,
+		})
+		return
+	}
+
+	pack, err := campaignpack.Parse(camp.Config)
+	if err != nil {
+		log.Error("parse campaign pack for event offer", "invite_id", inviteID, "campaign_id", camp.ID, "err", err)
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: "Could not load the campaign pack for that invitation.",
+			Flags:   discord.MessageFlagEphemeral,
+		})
+		return
+	}
+	spec, exists := pack.Events[inv.EventTypeKey]
+
+	switch verb {
+	case "decline":
+		_, transitioned, terr := g.store.TransitionEventInviteStatus(
+			ctx, inv.ID, db.EventInviteStatusOffered, db.EventInviteStatusDeclined, actorID, nil,
+		)
+		if terr != nil {
+			log.Error("decline event offer failed", "invite_id", inv.ID, "err", terr)
+			_ = e.CreateMessage(discord.MessageCreate{
+				Content: "Failed to decline invitation. Please try again.",
+				Flags:   discord.MessageFlagEphemeral,
+			})
+			return
+		}
+		if !transitioned {
+			_ = e.CreateMessage(discord.MessageCreate{
+				Content: "This invitation has already been responded to.",
+				Flags:   discord.MessageFlagEphemeral,
+			})
+			return
+		}
+		embed := buildEventOfferDeclinedEmbed(pack, *inv, spec)
+		emptyComps := []discord.LayoutComponent{}
+		_ = e.UpdateMessage(discord.MessageUpdate{
+			Embeds:     &[]discord.Embed{embed},
+			Components: &emptyComps,
+		})
+
+	case "accept":
+		if !pack.ModuleEnabled("events") {
+			_ = e.CreateMessage(discord.MessageCreate{
+				Content: "Between-session async events are currently disabled for this campaign.",
+				Flags:   discord.MessageFlagEphemeral,
+			})
+			return
+		}
+		if !exists {
+			_ = e.CreateMessage(discord.MessageCreate{
+				Content: fmt.Sprintf("Event type `%s` is no longer configured in the campaign pack.", inv.EventTypeKey),
+				Flags:   discord.MessageFlagEphemeral,
+			})
+			return
+		}
+
+		// Defer the component update immediately before DB/thread/queue work so
+		// we never race Discord's 3-second component acknowledgment window.
+		if err := e.DeferUpdateMessage(); err != nil {
+			log.Warn("defer event offer accept update failed", "invite_id", inv.ID, "err", err)
+			return
+		}
+
+		sendEphemeralFollowup := func(msg string) {
+			if _, ferr := e.Client().Rest.CreateFollowupMessage(
+				e.ApplicationID(), e.Token(),
+				discord.MessageCreate{
+					Content: msg,
+					Flags:   discord.MessageFlagEphemeral,
+				},
+			); ferr != nil {
+				log.Warn("send event offer ephemeral followup failed", "invite_id", inv.ID, "err", ferr)
+			}
+		}
+
+		// Preserve the DM who offered the invite so we can restore decided_by if
+		// startup fails and also credit them in the opened thread notice.
+		offeredByID := inv.DecidedBy
+
+		// Atomically claim offered -> accepted so concurrent double-clicks can
+		// never charge costs or launch the event twice.
+		_, claimed, terr := g.store.TransitionEventInviteStatus(
+			ctx, inv.ID, db.EventInviteStatusOffered, db.EventInviteStatusAccepted, actorID, nil,
+		)
+		if terr != nil {
+			log.Error("claim event offer failed", "invite_id", inv.ID, "err", terr)
+			sendEphemeralFollowup("⚠️ Failed to accept invitation. Please try again.")
+			return
+		}
+		if !claimed {
+			sendEphemeralFollowup("ℹ️ This invitation has already been accepted or declined.")
+			return
+		}
+
+		displayName := strings.TrimSpace(inv.CharacterName)
+		if displayName == "" {
+			displayName = componentActorDisplayName(e)
+		}
+		target := eventStartTarget{
+			userID:      inv.TargetUserID,
+			displayName: displayName,
+			invitedByID: offeredByID,
+		}
+		ev, postChannel, _, userErrMsg, lerr := g.launchAsyncEventCore(
+			ctx,
+			guildID,
+			e.Channel().ID().String(),
+			inviteDispatchIdempotencyKey(inv.ID, e.ID().String()),
+			camp, pack, inv.EventTypeKey, spec, inv.HookNote, target,
+		)
+		if lerr != nil || userErrMsg != "" {
+			// Revert accepted -> offered so the player can retry after resolving
+			// insufficient resources, leaving the Offer Card buttons intact.
+			if _, _, rerr := g.store.TransitionEventInviteStatus(
+				ctx, inv.ID, db.EventInviteStatusAccepted, db.EventInviteStatusOffered, offeredByID, nil,
+			); rerr != nil {
+				log.Error("revert event offer claim after launch failure", "invite_id", inv.ID, "err", rerr)
+			}
+			if userErrMsg != "" {
+				sendEphemeralFollowup(userErrMsg)
+				return
+			}
+			log.Error("accept event offer launch failed", "invite_id", inv.ID, "err", lerr)
+			sendEphemeralFollowup("⚠️ Could not start the event right now. Please try again.")
+			return
+		}
+
+		if ev != nil {
+			if serr := g.store.SetEventInviteDispatchedEvent(ctx, inv.ID, ev.ID); serr != nil {
+				log.Warn("record dispatched_event_id on accepted offer", "invite_id", inv.ID, "event_id", ev.ID, "err", serr)
+			}
+		}
+
+		embed := buildEventOfferAcceptedEmbed(pack, *inv, spec, ev, postChannel)
+		emptyComps := []discord.LayoutComponent{}
+		if _, uerr := e.Client().Rest.UpdateInteractionResponse(
+			e.ApplicationID(), e.Token(),
+			discord.MessageUpdate{
+				Embeds:     &[]discord.Embed{embed},
+				Components: &emptyComps,
+			},
+		); uerr != nil {
+			log.Warn("update accepted event offer card failed", "invite_id", inv.ID, "err", uerr)
+		}
+	}
 }
