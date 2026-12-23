@@ -33,7 +33,24 @@ const (
 	// copilotEmptyReplyFallback guarantees Discord never rejects an empty
 	// message create if a model emits neither content nor tool calls.
 	copilotEmptyReplyFallback = "I couldn't produce a reply for that request. Please try rephrasing."
+
+	// Action Plan Card visual constants matching the gateway's Amber pending
+	// state and copilot:<action>:<plan_uuid> button routing convention.
+	copilotPlanEmbedColorPending = 0xf59e0b
+	copilotPlanEmbedTitle        = "📋 Action Plan"
+	copilotPlanEmbedFooter       = "Expires in 15m · Click Approve & Run to execute"
+	copilotPlanApprovePrefix     = "copilot:approve:"
+	copilotPlanCancelPrefix      = "copilot:cancel:"
 )
+
+// stagedCopilotPlan holds the validated plan metadata captured when a model
+// successfully invokes propose_plan during a copilot turn, so the worker can
+// attach an interactive Action Plan Card to its Discord postback.
+type stagedCopilotPlan struct {
+	ID      uuid.UUID
+	Summary string
+	Actions []copilot.PlanAction
+}
 
 // copilotStore is the narrow persistence interface needed by handleCopilotTurn.
 // *db.Store satisfies it directly; unit tests inject an in-memory fake.
@@ -55,23 +72,100 @@ type copilotChatClient interface {
 var _ copilotChatClient = (*litellm.Client)(nil)
 
 func (w *Worker) handleCopilotTurn(ctx context.Context, raw json.RawMessage) error {
-	return w.handleCopilotTurnWithDeps(ctx, w.store, w.ai, w.postCopilotMarkdown, raw)
+	return w.handleCopilotTurnWithDeps(ctx, w.store, w.ai, w.postCopilotReply, raw)
 }
 
-func (w *Worker) postCopilotMarkdown(channelID, content string) error {
-	for _, chunk := range discordfmt.ChunkMarkdown(content, discordfmt.ChunkLimit) {
-		if err := w.sendMessage(channelID, discord.NewMessageCreate().WithContent(chunk)); err != nil {
+func (w *Worker) postCopilotReply(channelID, content string, plans []stagedCopilotPlan) error {
+	chunks := discordfmt.ChunkMarkdown(content, discordfmt.ChunkLimit)
+	if len(chunks) == 0 {
+		chunks = []string{copilotEmptyReplyFallback}
+	}
+	for i, chunk := range chunks {
+		msg := discord.NewMessageCreate().WithContent(chunk)
+		// Attach the first Action Plan Card directly to the final prose chunk
+		// so the confirmation buttons sit right below the model's explanation.
+		if i == len(chunks)-1 && len(plans) > 0 {
+			embed, comps := buildCopilotPlanCard(plans[0])
+			msg.Embeds = []discord.Embed{embed}
+			msg.Components = comps
+		}
+		if err := w.sendMessage(channelID, msg); err != nil {
+			return err
+		}
+	}
+	for _, extra := range plans[min(1, len(plans)):] {
+		embed, comps := buildCopilotPlanCard(extra)
+		msg := discord.MessageCreate{
+			Embeds:     []discord.Embed{embed},
+			Components: comps,
+		}
+		if err := w.sendMessage(channelID, msg); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+func buildCopilotPlanCard(plan stagedCopilotPlan) (discord.Embed, []discord.LayoutComponent) {
+	var b strings.Builder
+	if s := strings.TrimSpace(plan.Summary); s != "" {
+		b.WriteString(s)
+	}
+	if len(plan.Actions) > 0 {
+		if b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
+		for i, act := range plan.Actions {
+			fmt.Fprintf(&b, "%d. %s\n", i+1, copilot.FormatActionStep(act))
+		}
+	}
+	desc := discordfmt.Truncate(strings.TrimSpace(b.String()), discordfmt.EmbedDescriptionLimit)
+	embed := discord.Embed{
+		Title:       copilotPlanEmbedTitle,
+		Color:       copilotPlanEmbedColorPending,
+		Description: desc,
+		Footer: &discord.EmbedFooter{
+			Text: copilotPlanEmbedFooter,
+		},
+	}
+	comps := []discord.LayoutComponent{
+		discord.NewActionRow(
+			discord.NewSuccessButton("✅ Approve & Run", copilotPlanApprovePrefix+plan.ID.String()),
+			discord.NewDangerButton("❌ Cancel", copilotPlanCancelPrefix+plan.ID.String()),
+		),
+	}
+	return embed, comps
+}
+
+func parseStagedPlanFromToolCall(argsJSON, resultJSON string) (stagedCopilotPlan, bool) {
+	var res struct {
+		PlanID  uuid.UUID `json:"plan_id"`
+		Summary string    `json:"summary"`
+	}
+	if err := json.Unmarshal([]byte(resultJSON), &res); err != nil || res.PlanID == uuid.Nil {
+		return stagedCopilotPlan{}, false
+	}
+	var args struct {
+		Summary string               `json:"summary"`
+		Actions []copilot.PlanAction `json:"actions"`
+	}
+	_ = json.Unmarshal([]byte(argsJSON), &args)
+	summary := strings.TrimSpace(res.Summary)
+	if summary == "" {
+		summary = strings.TrimSpace(args.Summary)
+	}
+	return stagedCopilotPlan{
+		ID:      res.PlanID,
+		Summary: summary,
+		Actions: args.Actions,
+	}, true
+}
+
 func (w *Worker) handleCopilotTurnWithDeps(
 	ctx context.Context,
 	store copilotStore,
 	ai copilotChatClient,
-	postFn func(channelID, content string) error,
+	postFn func(channelID, content string, plans []stagedCopilotPlan) error,
 	raw json.RawMessage,
 ) error {
 	log := logging.FromContext(ctx, w.log)
@@ -167,7 +261,7 @@ func (w *Worker) handleCopilotTurnWithDeps(
 	sysPrompt := buildCopilotSystemPrompt(camp, pack, role, sess.PersonaKey)
 	msgs := buildCopilotMessages(sysPrompt, turns)
 
-	reg := copilot.NewReadOnlyRegistry(store, nil)
+	reg := copilot.NewRegistry(store, nil)
 	tools := reg.ToolsFor(role)
 	execCtx := copilot.ExecContext{
 		CampaignID:  sess.CampaignID,
@@ -183,6 +277,7 @@ func (w *Worker) handleCopilotTurnWithDeps(
 	var (
 		finalRes       litellm.ChatResult
 		exhaustedSteps = true
+		stagedPlans    []stagedCopilotPlan
 	)
 	for step := 0; step < copilot.MaxToolSteps; step++ {
 		res, err := ai.ChatWithTools(ctx, model, msgs, tools, maxTokens)
@@ -213,6 +308,10 @@ func (w *Worker) handleCopilotTurnWithDeps(
 					"session_id", sess.ID, "tool", tc.Function.Name, "err", toolErr)
 				errBody, _ := json.Marshal(map[string]string{"error": toolErr.Error()})
 				toolContent = string(errBody)
+			} else if tc.Function.Name == "propose_plan" {
+				if staged, ok := parseStagedPlanFromToolCall(tc.Function.Arguments, toolContent); ok {
+					stagedPlans = append(stagedPlans, staged)
+				}
 			}
 			msgs = append(msgs, litellm.Message{
 				Role:       "tool",
@@ -253,7 +352,7 @@ func (w *Worker) handleCopilotTurnWithDeps(
 	if p.AutoReset {
 		postText += copilotAutoResetFooter
 	}
-	if err := postFn(channelID, postText); err != nil {
+	if err := postFn(channelID, postText, stagedPlans); err != nil {
 		return fmt.Errorf("post copilot reply to channel %s: %w", channelID, err)
 	}
 	return nil

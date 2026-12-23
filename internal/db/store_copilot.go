@@ -453,7 +453,9 @@ func (s *Store) ClaimCopilotPlanForExecution(ctx context.Context, planID uuid.UU
 }
 
 // CompleteCopilotPlan records the terminal outcome ('executed' or 'failed') and
-// structured result JSON of a claimed plan.
+// structured result JSON of a claimed plan. Restricting the UPDATE to
+// status = 'executing' prevents a stale caller from overwriting an already
+// finalized or cancelled plan.
 func (s *Store) CompleteCopilotPlan(ctx context.Context, planID uuid.UUID, status string, result json.RawMessage) error {
 	if status != CopilotPlanStatusExecuted && status != CopilotPlanStatusFailed {
 		return fmt.Errorf("complete copilot plan: invalid terminal status %q", status)
@@ -464,8 +466,8 @@ func (s *Store) CompleteCopilotPlan(ctx context.Context, planID uuid.UUID, statu
 	tag, err := s.db.Pool.Exec(ctx,
 		`UPDATE copilot_plans
 		 SET status = $2, result = $3::jsonb
-		 WHERE id = $1`,
-		planID, status, []byte(result))
+		 WHERE id = $1 AND status = $4`,
+		planID, status, []byte(result), CopilotPlanStatusExecuting)
 	if err != nil {
 		return fmt.Errorf("complete copilot plan: %w", err)
 	}
