@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/discord"
@@ -20,29 +22,163 @@ import (
 )
 
 const (
-	// dropComponentPrefix namespaces all sealed-drop button custom IDs
-	// ("drop:<open|accept|decline>:<uuid>").
+	// dropComponentPrefix namespaces all sealed-drop component custom IDs
+	// ("drop:select", "drop:back", "drop:history", "drop:<open|accept|decline>:<uuid>").
 	dropComponentPrefix = "drop"
+	dropSendModalPrefix = dropComponentPrefix + ":sendmodal"
+	dropSelectCustomID  = dropComponentPrefix + ":select"
+	dropBackCustomID    = dropComponentPrefix + ":back"
+	dropHistoryCustomID = dropComponentPrefix + ":history"
+
+	// dropDraftTTL bounds how long /drop send composer metadata lives in memory
+	// waiting for the DM to submit the modal. Matches Discord's 15-minute
+	// interaction window so abandoned modals never leak unbounded memory.
+	dropDraftTTL = 15 * time.Minute
 
 	// defaultDropEmbedColor is the indigo accent used when a drop has no
 	// campaign-pack persona color configured.
 	defaultDropEmbedColor = colorIndigo
 
-	// dropListLimit caps how many pending drops /drops list fetches at once.
-	dropListLimit = 10
+	// dropListLimit caps how many pending drops /drops list fetches at once,
+	// matching Discord's 25-option String Select Menu limit.
+	dropListLimit = maxDiscordSelectOptions
 
 	// Discord protocol hard caps for interactive components and embeds
 	// (fixed by Discord's API, not deployment tuning knobs).
 	maxDropButtonLabelRunes = 80
-	maxDropEmbedTitleRunes  = 256
+	maxDropEmbedTitleRunes  = maxEmbedTitleRunes
 	maxDropEmbedDescRunes   = 4096
-	maxDropActionRows       = 5
 
 	// dropHistoryTruncatedNotice is appended when rendered /drops history
 	// entries exceed Discord's 4096-rune embed description limit so players know
 	// older entries were cut off and can pass a smaller limit.
 	dropHistoryTruncatedNotice = "\n\n*(History truncated to fit Discord's embed limit. Pass a smaller `limit` to read fewer drops in full.)*"
 )
+
+// dropDraft stashes validated slash-option metadata between `/drop send`
+// (which opens the 3-field prose modal) and the modal submission callback.
+type dropDraft struct {
+	guildID      string
+	campaignID   uuid.UUID
+	authorUserID string
+	recipientID  string
+	kind         drops.Kind
+	personaKey   string
+	optInTag     string
+	payload      drops.RevealPayload
+	createdAt    time.Time
+}
+
+// dropDraftStore is a mutex-protected, TTL-bounded one-shot cache for in-flight
+// `/drop send` modal compositions. Expired entries are pruned on every write
+// and read so abandoned modals cannot cause unbounded memory growth.
+type dropDraftStore struct {
+	mu     sync.Mutex
+	ttl    time.Duration
+	now    func() time.Time
+	drafts map[string]dropDraft
+}
+
+func newDropDraftStore(ttl time.Duration) *dropDraftStore {
+	if ttl <= 0 {
+		ttl = dropDraftTTL
+	}
+	return &dropDraftStore{
+		ttl:    ttl,
+		now:    time.Now,
+		drafts: make(map[string]dropDraft),
+	}
+}
+
+func (s *dropDraftStore) purgeExpiredLocked(now time.Time) {
+	for k, d := range s.drafts {
+		if now.Sub(d.createdAt) >= s.ttl {
+			delete(s.drafts, k)
+		}
+	}
+}
+
+func (s *dropDraftStore) put(d dropDraft) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	s.purgeExpiredLocked(now)
+	token := uuid.New().String()
+	d.createdAt = now
+	s.drafts[token] = d
+	return token
+}
+
+// consumeFor atomically verifies that token exists, is unexpired, and belongs
+// to (guildID, userID) BEFORE deleting it, so a mismatched caller cannot burn
+// the author's in-flight draft.
+func (s *dropDraftStore) consumeFor(token, guildID, userID string) (dropDraft, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	s.purgeExpiredLocked(now)
+	d, ok := s.drafts[token]
+	if !ok {
+		return dropDraft{}, false
+	}
+	if d.guildID != guildID || d.authorUserID != userID {
+		return dropDraft{}, false
+	}
+	delete(s.drafts, token)
+	return d, true
+}
+
+func (g *Gateway) getDropDrafts() *dropDraftStore {
+	if g.dropDrafts == nil {
+		g.dropDrafts = newDropDraftStore(dropDraftTTL)
+	}
+	return g.dropDrafts
+}
+
+func formatDropSendModalID(token string) string {
+	return dropSendModalPrefix + ":" + token
+}
+
+func parseDropSendModalID(id string) (token string, ok bool) {
+	prefix := dropSendModalPrefix + ":"
+	if !strings.HasPrefix(id, prefix) || len(id) > maxDiscordCustomIDBytes {
+		return "", false
+	}
+	token = strings.TrimPrefix(id, prefix)
+	if token == "" || strings.Contains(token, ":") {
+		return "", false
+	}
+	return token, true
+}
+
+func buildDropSendModal(token string, kind drops.Kind) discord.ModalCreate {
+	modalTitle := "Compose Sealed Drop"
+	switch kind {
+	case drops.KindOffer:
+		modalTitle = "Compose Sealed Offer"
+	case drops.KindMessage:
+		modalTitle = "Compose Sealed Message"
+	case drops.KindContainer:
+		modalTitle = "Compose Sealed Container"
+	}
+	titleInput := discord.NewShortTextInput("title").
+		WithRequired(true).
+		WithMaxLength(drops.MaxTitleRunes).
+		WithPlaceholder("Short sealed drop title")
+	summaryInput := discord.NewParagraphTextInput("summary").
+		WithRequired(true).
+		WithMaxLength(drops.MaxSummaryRunes).
+		WithPlaceholder("Teaser shown before opening or accepting")
+	revealInput := discord.NewParagraphTextInput("reveal").
+		WithRequired(true).
+		WithMaxLength(drops.MaxRevealTextRunes).
+		WithPlaceholder("Private reveal text shown after claiming")
+
+	return discord.NewModalCreate(formatDropSendModalID(token), modalTitle).
+		AddLabel("Title", titleInput).
+		AddLabel("Teaser Summary", summaryInput).
+		AddLabel("Private Reveal", revealInput)
+}
 
 func (g *Gateway) handleDrop(ctx context.Context, ic *ictx) error {
 	switch ic.subcommand() {
@@ -85,14 +221,10 @@ func (g *Gateway) handleDropSend(ctx context.Context, ic *ictx) error {
 
 	recipientID := ic.optUser("recipient")
 	kind := drops.Kind(strings.TrimSpace(strings.ToLower(ic.optString("kind"))))
-	title := strings.TrimSpace(ic.optString("title"))
-	summary := strings.TrimSpace(ic.optString("summary"))
-	reveal := strings.TrimSpace(ic.optString("reveal"))
 	personaKey := strings.TrimSpace(ic.optString("persona"))
 	optInTag := strings.TrimSpace(ic.optString("opt_in_tag"))
 
 	payload := drops.RevealPayload{
-		RevealText:    reveal,
 		GrantItemName: strings.TrimSpace(ic.optString("item_name")),
 		GrantItemRef:  strings.TrimSpace(ic.optString("item_ref")),
 		CurrencyKey:   strings.TrimSpace(ic.optString("currency_key")),
@@ -102,7 +234,9 @@ func (g *Gateway) handleDropSend(ctx context.Context, ic *ictx) error {
 		payload.GrantItemQty = 1
 	}
 
-	if err := drops.ValidateDrop(recipientID, kind, title, summary, optInTag, payload); err != nil {
+	// Validate slash-option metadata before opening the modal so invalid
+	// options fail fast rather than after the DM composes long reveal prose.
+	if err := drops.ValidateDrop(recipientID, kind, "placeholder", "", optInTag, payload); err != nil {
 		return ic.reply(fmt.Sprintf("Invalid sealed drop: %s", strings.TrimPrefix(err.Error(), drops.ErrInvalidInput.Error()+": ")), true)
 	}
 
@@ -115,7 +249,7 @@ func (g *Gateway) handleDropSend(ctx context.Context, ic *ictx) error {
 		}
 	}
 
-	// Enforce double opt-in consent BEFORE creating or delivering a tagged drop.
+	// Enforce double opt-in consent BEFORE opening the composer modal.
 	if optInTag != "" {
 		playerOptedIn, err := g.store.IsPlayerOptedIn(ctx, camp.ID, recipientID, optInTag)
 		if err != nil {
@@ -129,55 +263,148 @@ func (g *Gateway) handleDropSend(ctx context.Context, ic *ictx) error {
 		}
 	}
 
-	// Defer before persistence and outbound DM REST calls (CreateDMChannel +
-	// CreateMessage) so Discord REST jitter or rate limits cannot breach the
-	// 3-second initial-response window (10062 Unknown Interaction).
-	if err := ic.ack(true); err != nil {
-		return err
+	token := g.getDropDrafts().put(dropDraft{
+		guildID:      guildID,
+		campaignID:   camp.ID,
+		authorUserID: ic.userID(),
+		recipientID:  recipientID,
+		kind:         kind,
+		personaKey:   personaKey,
+		optInTag:     optInTag,
+		payload:      payload,
+	})
+	return ic.modal(buildDropSendModal(token, kind))
+}
+
+func (g *Gateway) handleDropSendModalSubmit(ctx context.Context, e *events.ModalSubmitInteractionCreate) {
+	token, ok := parseDropSendModalID(e.Data.CustomID)
+	if !ok {
+		return
+	}
+	if e.GuildID() == nil || !memberCanManageGuild(e.Member()) {
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: "Only a server manager / DM can send sealed drops.",
+			Flags:   discord.MessageFlagEphemeral,
+		})
+		return
+	}
+	guildID := e.GuildID().String()
+	userID := e.User().ID.String()
+
+	draft, found := g.getDropDrafts().consumeFor(token, guildID, userID)
+	if !found {
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: "This drop composer session has expired or was already submitted. Please run `/drop send` again.",
+			Flags:   discord.MessageFlagEphemeral,
+		})
+		return
 	}
 
-	charID, err := g.store.FindPlayerCharacterByUser(ctx, camp.ID, recipientID)
+	title := strings.TrimSpace(e.Data.Text("title"))
+	summary := strings.TrimSpace(e.Data.Text("summary"))
+	reveal := strings.TrimSpace(e.Data.Text("reveal"))
+	payload := draft.payload
+	payload.RevealText = reveal
+
+	if err := drops.ValidateDrop(draft.recipientID, draft.kind, title, summary, draft.optInTag, payload); err != nil {
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: fmt.Sprintf("Invalid sealed drop: %s", strings.TrimPrefix(err.Error(), drops.ErrInvalidInput.Error()+": ")),
+			Flags:   discord.MessageFlagEphemeral,
+		})
+		return
+	}
+
+	// Defer ephemerally before DB persistence and outbound DM REST calls
+	// (CreateDMChannel + CreateMessage) so Discord REST jitter cannot breach
+	// the 3-second initial-response window (10062 Unknown Interaction).
+	if err := e.DeferCreateMessage(true); err != nil {
+		return
+	}
+
+	log := logging.FromContext(ctx, g.logger())
+	replyFollowup := func(msg string) {
+		_, _ = e.Client().Rest.UpdateInteractionResponse(
+			e.ApplicationID(), e.Token(),
+			discord.MessageUpdate{Content: &msg},
+		)
+	}
+
+	camp, err := g.store.GetCampaign(ctx, draft.campaignID)
+	if err != nil || camp == nil {
+		log.Error("load campaign for drop modal submit", "campaign_id", draft.campaignID, "err", err)
+		replyFollowup("Could not load the active campaign. Please try again.")
+		return
+	}
+	pack, err := campaignpack.Parse(camp.Config)
 	if err != nil {
-		logging.FromContext(ctx, g.logger()).Warn("lookup recipient character failed", "recipient", recipientID, "err", err)
+		log.Error("parse campaign pack for drop modal submit", "campaign_id", camp.ID, "err", err)
+		replyFollowup("Could not parse the campaign pack. Please try again.")
+		return
+	}
+
+	// Re-check double opt-in consent in case preferences changed while the modal was open.
+	if draft.optInTag != "" {
+		playerOptedIn, oerr := g.store.IsPlayerOptedIn(ctx, camp.ID, draft.recipientID, draft.optInTag)
+		if oerr != nil {
+			log.Error("re-check recipient opt-in for drop modal submit", "recipient", draft.recipientID, "err", oerr)
+			replyFollowup("Could not verify recipient opt-in preference. Please try again.")
+			return
+		}
+		if !drops.CanDeliverWithConsent(pack, draft.optInTag, playerOptedIn) {
+			replyFollowup(fmt.Sprintf(
+				"Cannot send opt-in drop with tag `%s` to <@%s>: both the campaign module (`opt_in_%s` or `%s`) and the recipient's `/drops opt-in tag:%s enabled:true` preference must be enabled.",
+				draft.optInTag, draft.recipientID, draft.optInTag, drops.ModuleDropsOptIn, draft.optInTag,
+			))
+			return
+		}
+	}
+
+	charID, err := g.store.FindPlayerCharacterByUser(ctx, camp.ID, draft.recipientID)
+	if err != nil {
+		log.Warn("lookup recipient character failed", "recipient", draft.recipientID, "err", err)
 	}
 
 	createdDrop, created, err := g.store.CreateSealedDrop(ctx, db.SealedDrop{
 		CampaignID:      camp.ID,
-		RecipientUserID: recipientID,
+		RecipientUserID: draft.recipientID,
 		CharacterID:     charID,
-		Kind:            kind,
+		Kind:            draft.kind,
 		Title:           title,
-		PersonaKey:      personaKey,
+		PersonaKey:      draft.personaKey,
 		SealedSummary:   summary,
 		RevealPayload:   payload,
-		OptInTag:        optInTag,
-		IdempotencyKey:  "interaction:" + ic.interactionID(),
+		OptInTag:        draft.optInTag,
+		IdempotencyKey:  "modal:" + e.ID().String(),
 	})
 	if err != nil {
-		return fmt.Errorf("create sealed drop: %w", err)
+		log.Error("create sealed drop from modal", "err", err)
+		replyFollowup("Could not save the sealed drop. Please try again.")
+		return
 	}
 	if !created {
-		return ic.followup(fmt.Sprintf("Sealed drop **%s** was already created (`%s`).", createdDrop.Title, createdDrop.ID))
+		replyFollowup(fmt.Sprintf("Sealed drop **%s** was already created (`%s`).", createdDrop.Title, createdDrop.ID))
+		return
 	}
 
 	if err := g.deliverDropDM(createdDrop, pack); err != nil {
-		logging.FromContext(ctx, g.logger()).Warn("sealed drop DM delivery failed; leaving claimable via /drops list",
-			"drop_id", createdDrop.ID, "recipient", recipientID, "err", err)
+		log.Warn("sealed drop DM delivery failed; leaving claimable via /drops list",
+			"drop_id", createdDrop.ID, "recipient", draft.recipientID, "err", err)
 		if merr := g.store.MarkDropDeliveryFailed(ctx, createdDrop.ID, err.Error()); merr != nil {
-			logging.FromContext(ctx, g.logger()).Warn("mark drop delivery failed error", "drop_id", createdDrop.ID, "err", merr)
+			log.Warn("mark drop delivery failed error", "drop_id", createdDrop.ID, "err", merr)
 		}
-		return ic.followup(fmt.Sprintf(
+		replyFollowup(fmt.Sprintf(
 			"Sealed drop **%s** was saved (`%s`), but I could not DM <@%s> (they likely have DMs disabled). They can still claim it inside the server with `/drops list`.",
-			createdDrop.Title, createdDrop.ID, recipientID,
+			createdDrop.Title, createdDrop.ID, draft.recipientID,
 		))
+		return
 	}
 
 	if merr := g.store.MarkDropDelivered(ctx, createdDrop.ID); merr != nil {
-		logging.FromContext(ctx, g.logger()).Warn("mark drop delivered error", "drop_id", createdDrop.ID, "err", merr)
+		log.Warn("mark drop delivered error", "drop_id", createdDrop.ID, "err", merr)
 	}
-	return ic.followup(fmt.Sprintf(
+	replyFollowup(fmt.Sprintf(
 		"Sealed %s **%s** delivered via DM to <@%s> (`%s`).",
-		createdDrop.Kind, createdDrop.Title, recipientID, createdDrop.ID,
+		createdDrop.Kind, createdDrop.Title, draft.recipientID, createdDrop.ID,
 	))
 }
 
@@ -269,7 +496,122 @@ func (g *Gateway) handleDropsOptIn(ctx context.Context, ic *ictx) error {
 	return ic.reply(fmt.Sprintf("Opt-in tag `%s` is now **%s** for your account in **%s**.%s", tag, state, camp.Name, note), true)
 }
 
+func (g *Gateway) handleDropSelectMenu(ctx context.Context, e *events.ComponentInteractionCreate, data discord.SelectMenuInteractionData) {
+	if data.CustomID() != dropSelectCustomID {
+		return
+	}
+	strData, ok := data.(discord.StringSelectMenuInteractionData)
+	if !ok || len(strData.Values) == 0 {
+		return
+	}
+	dropID, err := uuid.Parse(strData.Values[0])
+	if err != nil {
+		_ = e.CreateMessage(discord.MessageCreate{Content: "Invalid drop selection.", Flags: discord.MessageFlagEphemeral})
+		return
+	}
+	userID := e.User().ID.String()
+	log := logging.FromContext(ctx, g.logger())
+
+	d, err := g.store.GetSealedDrop(ctx, dropID)
+	if errors.Is(err, drops.ErrNotFound) {
+		_ = e.CreateMessage(discord.MessageCreate{Content: "This sealed drop could not be found.", Flags: discord.MessageFlagEphemeral})
+		return
+	}
+	if err != nil {
+		log.Error("fetch sealed drop for select menu", "drop_id", dropID, "err", err)
+		_ = e.CreateMessage(discord.MessageCreate{Content: "Could not load this sealed drop. Please try again.", Flags: discord.MessageFlagEphemeral})
+		return
+	}
+	if d.RecipientUserID != userID {
+		_ = e.CreateMessage(discord.MessageCreate{Content: formatDropClaimError(drops.ErrNotRecipient), Flags: discord.MessageFlagEphemeral})
+		return
+	}
+	if !drops.IsClaimableStatus(d.Status) {
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: fmt.Sprintf("This drop (**%s**) was already %s.", d.Title, d.Status),
+			Flags:   discord.MessageFlagEphemeral,
+		})
+		return
+	}
+
+	var pack *campaignpack.Pack
+	if camp, cerr := g.store.GetCampaign(ctx, d.CampaignID); cerr == nil && camp != nil {
+		pack, _ = campaignpack.Parse(camp.Config)
+	}
+
+	embed, comps := buildDropPreviewView(d, pack)
+	_ = e.UpdateMessage(discord.MessageUpdate{
+		Embeds:     &[]discord.Embed{embed},
+		Components: &comps,
+	})
+}
+
 func (g *Gateway) handleDropButton(ctx context.Context, e *events.ComponentInteractionCreate, data discord.ButtonInteractionData) {
+	userID := e.User().ID.String()
+	log := logging.FromContext(ctx, g.logger())
+
+	switch data.CustomID() {
+	case dropBackCustomID:
+		guildID, ok := g.resolveGuild(ctx, componentGuildID(e), userID)
+		if !ok {
+			_ = e.CreateMessage(discord.MessageCreate{Content: dmGuildHelp, Flags: discord.MessageFlagEphemeral})
+			return
+		}
+		camp, err := g.activeCampaign(ctx, guildID)
+		if err != nil {
+			_ = e.CreateMessage(discord.MessageCreate{Content: err.Error(), Flags: discord.MessageFlagEphemeral})
+			return
+		}
+		pack, err := campaignpack.Parse(camp.Config)
+		if err != nil {
+			log.Error("parse campaign pack for drop back button", "err", err)
+			_ = e.CreateMessage(discord.MessageCreate{Content: "Could not load your sealed drops. Please try again.", Flags: discord.MessageFlagEphemeral})
+			return
+		}
+		pending, err := g.store.ListClaimableDropsForUser(ctx, camp.ID, userID, dropListLimit)
+		if err != nil {
+			log.Error("list claimable drops for back button", "err", err)
+			_ = e.CreateMessage(discord.MessageCreate{Content: "Could not load your sealed drops. Please try again.", Flags: discord.MessageFlagEphemeral})
+			return
+		}
+		embed, comps := buildDropsListView(pending, pack)
+		_ = e.UpdateMessage(discord.MessageUpdate{
+			Embeds:     &[]discord.Embed{embed},
+			Components: &comps,
+		})
+		return
+
+	case dropHistoryCustomID:
+		guildID, ok := g.resolveGuild(ctx, componentGuildID(e), userID)
+		if !ok {
+			_ = e.CreateMessage(discord.MessageCreate{Content: dmGuildHelp, Flags: discord.MessageFlagEphemeral})
+			return
+		}
+		camp, err := g.activeCampaign(ctx, guildID)
+		if err != nil {
+			_ = e.CreateMessage(discord.MessageCreate{Content: err.Error(), Flags: discord.MessageFlagEphemeral})
+			return
+		}
+		pack, err := campaignpack.Parse(camp.Config)
+		if err != nil {
+			log.Error("parse campaign pack for drop history button", "err", err)
+			_ = e.CreateMessage(discord.MessageCreate{Content: "Could not load drop history. Please try again.", Flags: discord.MessageFlagEphemeral})
+			return
+		}
+		items, err := g.store.ListDropHistoryForUser(ctx, camp.ID, userID, db.ClampDropHistoryLimit(0))
+		if err != nil {
+			log.Error("list drop history for button", "err", err)
+			_ = e.CreateMessage(discord.MessageCreate{Content: "Could not load drop history. Please try again.", Flags: discord.MessageFlagEphemeral})
+			return
+		}
+		embed := formatDropHistoryEmbed(camp.Name, items, pack)
+		_ = e.CreateMessage(discord.MessageCreate{
+			Embeds: []discord.Embed{embed},
+			Flags:  discord.MessageFlagEphemeral,
+		})
+		return
+	}
+
 	action, dropID, ok := parseDropCustomID(data.CustomID())
 	if !ok {
 		return
@@ -278,8 +620,6 @@ func (g *Gateway) handleDropButton(ctx context.Context, e *events.ComponentInter
 	if !ok {
 		return
 	}
-	userID := e.User().ID.String()
-	log := logging.FromContext(ctx, g.logger())
 
 	existing, err := g.store.GetSealedDrop(ctx, dropID)
 	if errors.Is(err, drops.ErrNotFound) {
@@ -325,14 +665,12 @@ func (g *Gateway) handleDropButton(ctx context.Context, e *events.ComponentInter
 	}
 
 	embed := buildDropRevealEmbed(claimedDrop, pack)
-	flags := discord.MessageFlagEphemeral
-	if e.GuildID() == nil {
-		// Inside a DM channel the message is already private to the recipient.
-		flags = 0
-	}
-	_ = e.CreateMessage(discord.MessageCreate{
-		Embeds: []discord.Embed{embed},
-		Flags:  flags,
+	// Update the message in-place with the reveal embed and clear claim buttons
+	// so stale clickable buttons are never left behind.
+	emptyComps := []discord.LayoutComponent{}
+	_ = e.UpdateMessage(discord.MessageUpdate{
+		Embeds:     &[]discord.Embed{embed},
+		Components: &emptyComps,
 	})
 
 	// Post audit notice and optional DM receipt AFTER replying to the
@@ -583,26 +921,54 @@ func buildDropActionRow(d *db.SealedDrop, includeTitle bool) discord.LayoutCompo
 	)
 }
 
+func buildDropPreviewView(d *db.SealedDrop, pack *campaignpack.Pack) (discord.Embed, []discord.LayoutComponent) {
+	embed := buildSealedDropEmbed(d, pack)
+	backBtn := discord.NewSecondaryButton("⬅️ Back to List", dropBackCustomID)
+	var row discord.LayoutComponent
+	if d.Kind == drops.KindOffer {
+		row = discord.NewActionRow(
+			discord.NewSuccessButton("Accept", formatDropCustomID("accept", d.ID)),
+			discord.NewDangerButton("Decline", formatDropCustomID("decline", d.ID)),
+			backBtn,
+		)
+	} else {
+		row = discord.NewActionRow(
+			discord.NewPrimaryButton("Open", formatDropCustomID("open", d.ID)),
+			backBtn,
+		)
+	}
+	return embed, []discord.LayoutComponent{row}
+}
+
 func buildDropsListView(pending []db.SealedDrop, pack *campaignpack.Pack) (discord.Embed, []discord.LayoutComponent) {
+	historyRow := discord.NewActionRow(
+		discord.NewSecondaryButton("📜 View History", dropHistoryCustomID),
+	)
 	if len(pending) == 0 {
 		return discord.Embed{
 			Title:       "📬 Your Sealed Drops",
 			Description: "You have no unclaimed sealed drops right now.",
 			Color:       defaultDropEmbedColor,
-		}, nil
+		}, []discord.LayoutComponent{historyRow}
+	}
+
+	limit := len(pending)
+	if limit > maxDiscordSelectOptions {
+		limit = maxDiscordSelectOptions
 	}
 
 	var b strings.Builder
-	var comps []discord.LayoutComponent
-	for i := range pending {
+	opts := make([]discord.StringSelectMenuOption, 0, limit)
+	for i := 0; i < limit; i++ {
 		d := &pending[i]
 		statusNote := ""
 		if d.Status == drops.StatusDeliveryFailed {
 			statusNote = " *(DM closed — claim here)*"
 		}
+		personaName, _ := resolveDropPersona(pack, d.PersonaKey)
 		personaPrefix := ""
-		if name, _ := resolveDropPersona(pack, d.PersonaKey); name != "" {
-			personaPrefix = fmt.Sprintf(" from *%s*", name)
+		if personaName != "" {
+			personaPrefix = fmt.Sprintf(" from *%s*", personaName)
 		}
 		fmt.Fprintf(&b, "**%d. %s** (`%s`)%s%s\n", i+1, d.Title, d.Kind, personaPrefix, statusNote)
 		if strings.TrimSpace(d.SealedSummary) != "" {
@@ -610,18 +976,38 @@ func buildDropsListView(pending []db.SealedDrop, pack *campaignpack.Pack) (disco
 		}
 		b.WriteString("\n")
 
-		if len(comps) < maxDropActionRows {
-			comps = append(comps, buildDropActionRow(d, true))
+		label := strings.TrimSpace(d.Title)
+		if label == "" {
+			label = "Sealed Drop"
 		}
+		opt := discord.NewStringSelectMenuOption(
+			discordfmt.Truncate(label, maxDiscordSelectOptionRunes),
+			d.ID.String(),
+		)
+		desc := string(d.Kind)
+		if personaName != "" {
+			desc += " · " + personaName
+		}
+		if summary := strings.TrimSpace(d.SealedSummary); summary != "" {
+			desc += " — " + summary
+		}
+		opt = opt.WithDescription(discordfmt.Truncate(desc, maxDiscordSelectOptionRunes))
+		opts = append(opts, opt)
 	}
-	if len(pending) > maxDropActionRows {
-		fmt.Fprintf(&b, "_Showing claim buttons for the first %d drops. Claim one and run `/drops list` again for the rest._", maxDropActionRows)
+	if len(pending) > maxDiscordSelectOptions {
+		fmt.Fprintf(&b, "_Showing the first %d drops. Claim one and run `/drops list` again for the rest._", maxDiscordSelectOptions)
 	}
 
 	embed := discord.Embed{
 		Title:       discordfmt.Truncate("📬 Your Sealed Drops", maxDropEmbedTitleRunes),
 		Description: discordfmt.Truncate(strings.TrimSpace(b.String()), maxDropEmbedDescRunes),
 		Color:       defaultDropEmbedColor,
+	}
+	comps := []discord.LayoutComponent{
+		discord.NewActionRow(
+			discord.NewStringSelectMenu(dropSelectCustomID, "Select a sealed drop to preview or claim...", opts...),
+		),
+		historyRow,
 	}
 	return embed, comps
 }

@@ -575,13 +575,10 @@ func allCommandSpecs() []commandSpec {
 			Options: []discord.ApplicationCommandOption{
 				discord.ApplicationCommandOptionSubCommand{
 					Name:        "send",
-					Description: "Create and DM a sealed drop to a recipient",
+					Description: "Compose and DM a sealed drop to a recipient (opens a form)",
 					Options: []discord.ApplicationCommandOption{
 						discord.ApplicationCommandOptionUser{Name: "recipient", Description: "Player receiving the sealed drop", Required: true},
 						discord.ApplicationCommandOptionString{Name: "kind", Description: "Drop lifecycle kind", Required: true, Choices: dropKindChoices()},
-						discord.ApplicationCommandOptionString{Name: "title", Description: "Short sealed drop title", Required: true},
-						discord.ApplicationCommandOptionString{Name: "summary", Description: "Teaser shown before opening or accepting", Required: true},
-						discord.ApplicationCommandOptionString{Name: "reveal", Description: "Private reveal text shown after claiming", Required: true},
 						discord.ApplicationCommandOptionString{Name: "persona", Description: "Optional campaign pack persona key for embed styling", Autocomplete: true},
 						discord.ApplicationCommandOptionString{Name: "item_name", Description: "Optional item name to grant on claim"},
 						discord.ApplicationCommandOptionString{Name: "item_ref", Description: "Optional VTT item reference to grant on claim"},

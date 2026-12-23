@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/events"
 	"github.com/google/uuid"
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
@@ -22,6 +24,11 @@ const (
 	errClockManageRequired = "You need **Manage Server** permission to modify campaign clocks."
 	errMeterManageRequired = "You need **Manage Server** permission to adjust character meters."
 	trackerSourceDiscord   = "discord"
+
+	// clockComponentPrefix namespaces DM quick-tick controls on /clock status
+	// ("clock:select", "clock:tick:<key>:<delta>", "clock:reset:<key>").
+	clockComponentPrefix = "clock"
+	clockSelectCustomID  = clockComponentPrefix + ":select"
 )
 
 // handleClock routes /clock subcommands (status, set, tick, reset).
@@ -62,7 +69,8 @@ func (g *Gateway) clockStatus(ctx context.Context, ic *ictx, guildID string) err
 	// /clock status in a shared channel cannot accidentally leak hidden clocks.
 	ephemeral := includeDMOnly && hasDMOnlyClocks(clocks)
 	embed := buildClockStatusEmbed(c.Name, clocks, includeDMOnly, time.Now().UTC())
-	return ic.replyEmbedComponents(embed, nil, ephemeral)
+	comps := buildClockControlComponents(clocks, includeDMOnly, includeDMOnly, "")
+	return ic.replyEmbedComponents(embed, comps, ephemeral)
 }
 
 func (g *Gateway) clockSet(ctx context.Context, ic *ictx, guildID string) error {
@@ -551,4 +559,273 @@ func renderClockBar(current, maxVal int64) string {
 		}
 	}
 	return strings.Repeat("█", filled) + strings.Repeat("░", trackers.ProgressBarWidth-filled)
+}
+
+func formatClockTickCustomID(key string, delta int64) string {
+	return fmt.Sprintf("%s:tick:%s:%d", clockComponentPrefix, key, delta)
+}
+
+func formatClockResetCustomID(key string) string {
+	return fmt.Sprintf("%s:reset:%s", clockComponentPrefix, key)
+}
+
+// parseClockButtonCustomID strictly parses "clock:tick:<key>:<delta>" or
+// "clock:reset:<key>" button custom IDs.
+func parseClockButtonCustomID(id string) (action, key string, delta int64, ok bool) {
+	if len(id) > maxDiscordCustomIDBytes {
+		return "", "", 0, false
+	}
+	parts := strings.Split(id, ":")
+	if len(parts) < 3 || parts[0] != clockComponentPrefix {
+		return "", "", 0, false
+	}
+	switch parts[1] {
+	case "tick":
+		if len(parts) != 4 || strings.TrimSpace(parts[2]) == "" {
+			return "", "", 0, false
+		}
+		d, err := strconv.ParseInt(parts[3], 10, 64)
+		if err != nil || d == 0 {
+			return "", "", 0, false
+		}
+		return "tick", parts[2], d, true
+	case "reset":
+		if len(parts) != 3 || strings.TrimSpace(parts[2]) == "" {
+			return "", "", 0, false
+		}
+		return "reset", parts[2], 0, true
+	default:
+		return "", "", 0, false
+	}
+}
+
+// clockComponentIncludesDMOnly reports whether an in-place /clock status
+// component update is allowed to include dm_only clocks. Only ephemeral
+// messages may render dm_only clocks; public messages must stay strictly public
+// so a later interaction on an earlier public /clock status can never leak
+// newly created secret clocks into a shared channel.
+func clockComponentIncludesDMOnly(flags discord.MessageFlags) bool {
+	return flags.Has(discord.MessageFlagEphemeral)
+}
+
+// buildClockControlComponents returns the DM-only quick-tick select menu and
+// action buttons for /clock status. Non-DMs always receive nil so their view
+// stays strictly read-only. When includeDMOnly is false, dm_only clocks are
+// excluded from the dropdown and quick-tick buttons so public messages can
+// never leak secret clocks.
+func buildClockControlComponents(clocks []trackers.Clock, canManage, includeDMOnly bool, selectedKey string) []discord.LayoutComponent {
+	if !canManage || len(clocks) == 0 {
+		return nil
+	}
+	visible := make([]trackers.Clock, 0, len(clocks))
+	for _, c := range clocks {
+		if c.Visibility == trackers.VisibilityDMOnly && !includeDMOnly {
+			continue
+		}
+		visible = append(visible, c)
+	}
+	if len(visible) == 0 {
+		return nil
+	}
+	sort.Slice(visible, func(i, j int) bool {
+		return visible[i].Key < visible[j].Key
+	})
+
+	limit := len(visible)
+	if limit > maxDiscordSelectOptions {
+		limit = maxDiscordSelectOptions
+	}
+	listed := visible[:limit]
+
+	selected := listed[0]
+	if selectedKey != "" {
+		for _, c := range listed {
+			if c.Key == selectedKey {
+				selected = c
+				break
+			}
+		}
+	}
+
+	opts := make([]discord.StringSelectMenuOption, 0, len(listed))
+	for _, c := range listed {
+		label := strings.TrimSpace(c.Label)
+		if label == "" {
+			label = c.Key
+		}
+		if c.Visibility == trackers.VisibilityDMOnly {
+			label += " 🔒"
+		}
+		unit := strings.TrimSpace(c.Unit)
+		if unit == "" {
+			unit = trackers.DefaultClockUnit
+		}
+		var desc string
+		if c.MaxValue > 0 {
+			desc = fmt.Sprintf("%d/%d %s (%s)", c.CurrentValue, c.MaxValue, unit, c.Key)
+		} else {
+			desc = fmt.Sprintf("%d %s (%s)", c.CurrentValue, unit, c.Key)
+		}
+		opt := discord.NewStringSelectMenuOption(
+			discordfmt.Truncate(label, maxDiscordSelectOptionRunes),
+			c.Key,
+		).WithDescription(discordfmt.Truncate(desc, maxDiscordSelectOptionRunes)).
+			WithDefault(c.Key == selected.Key)
+		opts = append(opts, opt)
+	}
+
+	comps := []discord.LayoutComponent{
+		discord.NewActionRow(
+			discord.NewStringSelectMenu(clockSelectCustomID, "Select a clock to adjust...", opts...),
+		),
+	}
+
+	decID := formatClockTickCustomID(selected.Key, -1)
+	incID := formatClockTickCustomID(selected.Key, 1)
+	resetID := formatClockResetCustomID(selected.Key)
+	if len(decID) <= maxDiscordCustomIDBytes && len(incID) <= maxDiscordCustomIDBytes && len(resetID) <= maxDiscordCustomIDBytes {
+		comps = append(comps, discord.NewActionRow(
+			discord.NewSecondaryButton("-1", decID),
+			discord.NewPrimaryButton("+1", incID),
+			discord.NewDangerButton("Reset", resetID),
+		))
+	}
+	return comps
+}
+
+// handleClockSelectMenu switches the selected clock on a DM's /clock status
+// message and updates the quick-tick buttons in-place. Always re-verifies
+// Manage Server / Administrator permission on every interaction.
+func (g *Gateway) handleClockSelectMenu(ctx context.Context, e *events.ComponentInteractionCreate, data discord.SelectMenuInteractionData) {
+	if data.CustomID() != clockSelectCustomID {
+		return
+	}
+	if e.GuildID() == nil || !memberCanManageGuild(e.Member()) {
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: errClockManageRequired,
+			Flags:   discord.MessageFlagEphemeral,
+		})
+		return
+	}
+	strData, ok := data.(discord.StringSelectMenuInteractionData)
+	if !ok || len(strData.Values) == 0 {
+		return
+	}
+	selectedKey := strings.TrimSpace(strData.Values[0])
+
+	camp, err := g.activeCampaign(ctx, e.GuildID().String())
+	if err != nil {
+		_ = e.CreateMessage(discord.MessageCreate{Content: err.Error(), Flags: discord.MessageFlagEphemeral})
+		return
+	}
+	includeDMOnly := clockComponentIncludesDMOnly(e.Message.Flags)
+	clocks, err := g.store.ListClocks(ctx, camp.ID, includeDMOnly)
+	if err != nil {
+		logging.FromContext(ctx, g.logger()).Error("list clocks for select menu", "err", err)
+		_ = e.CreateMessage(discord.MessageCreate{Content: "Could not load clocks. Please try again.", Flags: discord.MessageFlagEphemeral})
+		return
+	}
+	embed := buildClockStatusEmbed(camp.Name, clocks, includeDMOnly, time.Now().UTC())
+	comps := buildClockControlComponents(clocks, true, includeDMOnly, selectedKey)
+	_ = e.UpdateMessage(discord.MessageUpdate{
+		Embeds:     &[]discord.Embed{embed},
+		Components: &comps,
+	})
+}
+
+// handleClockButton executes DM quick-tick (-1, +1) and reset actions from
+// /clock status and refreshes the progress bars in-place. Always re-verifies
+// Manage Server / Administrator permission before mutating any clock.
+func (g *Gateway) handleClockButton(ctx context.Context, e *events.ComponentInteractionCreate, data discord.ButtonInteractionData) {
+	if e.GuildID() == nil || !memberCanManageGuild(e.Member()) {
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: errClockManageRequired,
+			Flags:   discord.MessageFlagEphemeral,
+		})
+		return
+	}
+	action, key, delta, ok := parseClockButtonCustomID(data.CustomID())
+	if !ok {
+		return
+	}
+	camp, err := g.activeCampaign(ctx, e.GuildID().String())
+	if err != nil {
+		_ = e.CreateMessage(discord.MessageCreate{Content: err.Error(), Flags: discord.MessageFlagEphemeral})
+		return
+	}
+
+	userID := e.User().ID.String()
+	log := logging.FromContext(ctx, g.logger())
+	includeDMOnly := clockComponentIncludesDMOnly(e.Message.Flags)
+
+	// Guard against mutating or revealing a dm_only clock from a public
+	// /clock status message (e.g. via a crafted custom ID).
+	if !includeDMOnly {
+		existing, gerr := g.store.GetClock(ctx, camp.ID, key)
+		if errors.Is(gerr, trackers.ErrNotFound) {
+			_ = e.CreateMessage(discord.MessageCreate{
+				Content: fmt.Sprintf("No clock with key `%s` exists in this campaign.", key),
+				Flags:   discord.MessageFlagEphemeral,
+			})
+			return
+		}
+		if gerr != nil {
+			log.Error("lookup clock visibility for quick-tick", "key", key, "err", gerr)
+			_ = e.CreateMessage(discord.MessageCreate{Content: "Could not load clock. Please try again.", Flags: discord.MessageFlagEphemeral})
+			return
+		}
+		if existing.Visibility == trackers.VisibilityDMOnly {
+			_ = e.CreateMessage(discord.MessageCreate{
+				Content: "Cannot adjust a DM-only clock from a public status message. Run `/clock status` to open a private view.",
+				Flags:   discord.MessageFlagEphemeral,
+			})
+			return
+		}
+	}
+
+	switch action {
+	case "tick":
+		idemKey := fmt.Sprintf("discord:clock:btn:tick:%s", e.ID().String())
+		if _, _, err := g.store.TickClock(ctx, camp.ID, key, delta, userID, trackerSourceDiscord, "quick-tick", idemKey); err != nil {
+			switch {
+			case errors.Is(err, trackers.ErrNotFound):
+				_ = e.CreateMessage(discord.MessageCreate{Content: fmt.Sprintf("No clock with key `%s` exists in this campaign.", key), Flags: discord.MessageFlagEphemeral})
+			case errors.Is(err, trackers.ErrInsufficientClock):
+				_ = e.CreateMessage(discord.MessageCreate{Content: fmt.Sprintf("Cannot apply delta %+d to `%s`: it would exceed the clock's hard cap.", delta, key), Flags: discord.MessageFlagEphemeral})
+			case errors.Is(err, trackers.ErrOutOfBounds), errors.Is(err, trackers.ErrInvalidInput):
+				_ = e.CreateMessage(discord.MessageCreate{Content: fmt.Sprintf("Invalid clock tick: %v", err), Flags: discord.MessageFlagEphemeral})
+			default:
+				log.Error("clock quick-tick failed", "key", key, "delta", delta, "err", err)
+				_ = e.CreateMessage(discord.MessageCreate{Content: "Could not update clock. Please try again.", Flags: discord.MessageFlagEphemeral})
+			}
+			return
+		}
+	case "reset":
+		idemKey := fmt.Sprintf("discord:clock:btn:reset:%s", e.ID().String())
+		if _, _, err := g.store.ResetClock(ctx, camp.ID, key, userID, trackerSourceDiscord, "quick-reset", idemKey); err != nil {
+			switch {
+			case errors.Is(err, trackers.ErrNotFound):
+				_ = e.CreateMessage(discord.MessageCreate{Content: fmt.Sprintf("No clock with key `%s` exists in this campaign.", key), Flags: discord.MessageFlagEphemeral})
+			case errors.Is(err, trackers.ErrInvalidInput):
+				_ = e.CreateMessage(discord.MessageCreate{Content: fmt.Sprintf("Invalid clock reset: %v", err), Flags: discord.MessageFlagEphemeral})
+			default:
+				log.Error("clock quick-reset failed", "key", key, "err", err)
+				_ = e.CreateMessage(discord.MessageCreate{Content: "Could not reset clock. Please try again.", Flags: discord.MessageFlagEphemeral})
+			}
+			return
+		}
+	}
+
+	clocks, err := g.store.ListClocks(ctx, camp.ID, includeDMOnly)
+	if err != nil {
+		log.Error("list clocks after quick-tick", "err", err)
+		_ = e.CreateMessage(discord.MessageCreate{Content: "Clock updated, but could not refresh the status view.", Flags: discord.MessageFlagEphemeral})
+		return
+	}
+	embed := buildClockStatusEmbed(camp.Name, clocks, includeDMOnly, time.Now().UTC())
+	comps := buildClockControlComponents(clocks, true, includeDMOnly, key)
+	_ = e.UpdateMessage(discord.MessageUpdate{
+		Embeds:     &[]discord.Embed{embed},
+		Components: &comps,
+	})
 }

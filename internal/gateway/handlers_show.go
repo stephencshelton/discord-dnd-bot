@@ -21,6 +21,12 @@ const (
 	// "share:world:<uuid>", "share:char:<uuid>", and "share:prep".
 	shareComponentPrefix = "share"
 	sharePrepCustomID    = shareComponentPrefix + ":prep"
+
+	// inspectComponentPrefix namespaces quick-inspect select menus attached to
+	// /world list ("inspect:world") and /character list ("inspect:char").
+	inspectComponentPrefix = "inspect"
+	inspectWorldCustomID   = inspectComponentPrefix + ":world"
+	inspectCharCustomID    = inspectComponentPrefix + ":char"
 )
 
 // Read-only detail views: /world show and /character show.
@@ -416,6 +422,188 @@ func (g *Gateway) postSharedEmbed(e *events.ComponentInteractionCreate, embed di
 		_, _ = e.Client().Rest.CreateFollowupMessage(
 			e.ApplicationID(), e.Token(),
 			discord.MessageCreate{Content: chunk},
+		)
+	}
+}
+
+// buildWorldListSelectComponents builds a quick-inspect String Select Menu
+// (capped at Discord's 25-option and 100-rune limits) for /world list.
+func buildWorldListSelectComponents(entries []db.WorldEntity) []discord.LayoutComponent {
+	if len(entries) == 0 {
+		return nil
+	}
+	limit := len(entries)
+	if limit > maxDiscordSelectOptions {
+		limit = maxDiscordSelectOptions
+	}
+	opts := make([]discord.StringSelectMenuOption, 0, limit)
+	for _, e := range entries[:limit] {
+		label := strings.TrimSpace(e.Name)
+		if label == "" {
+			label = entityKindLabel(e.Kind)
+		}
+		opt := discord.NewStringSelectMenuOption(
+			discordfmt.Truncate(label, maxDiscordSelectOptionRunes),
+			e.ID.String(),
+		)
+		desc := entityKindLabel(e.Kind)
+		if summary := worldMetaSummary(e); summary != "" {
+			desc += " — " + summary
+		} else if d := strings.TrimSpace(e.Description); d != "" {
+			desc += " — " + d
+		}
+		if desc != "" {
+			opt = opt.WithDescription(discordfmt.Truncate(desc, maxDiscordSelectOptionRunes))
+		}
+		opts = append(opts, opt)
+	}
+	return []discord.LayoutComponent{
+		discord.NewActionRow(
+			discord.NewStringSelectMenu(inspectWorldCustomID, "Inspect a world entry in full...", opts...),
+		),
+	}
+}
+
+// buildCharacterListSelectComponents builds a quick-inspect String Select Menu
+// (capped at Discord's 25-option and 100-rune limits) for /character list.
+func buildCharacterListSelectComponents(pcs []db.PlayerCharacter) []discord.LayoutComponent {
+	if len(pcs) == 0 {
+		return nil
+	}
+	limit := len(pcs)
+	if limit > maxDiscordSelectOptions {
+		limit = maxDiscordSelectOptions
+	}
+	opts := make([]discord.StringSelectMenuOption, 0, limit)
+	for _, pc := range pcs[:limit] {
+		label := strings.TrimSpace(pc.Name)
+		if label == "" {
+			label = "Character"
+		}
+		opt := discord.NewStringSelectMenuOption(
+			discordfmt.Truncate(label, maxDiscordSelectOptionRunes),
+			pc.ID.String(),
+		)
+		var parts []string
+		if pc.Level > 0 {
+			parts = append(parts, fmt.Sprintf("Lv %d", pc.Level))
+		}
+		if r := strings.TrimSpace(pc.Race); r != "" {
+			parts = append(parts, r)
+		}
+		if c := strings.TrimSpace(pc.Class); c != "" {
+			parts = append(parts, c)
+		}
+		if desc := strings.Join(parts, " "); desc != "" {
+			opt = opt.WithDescription(discordfmt.Truncate(desc, maxDiscordSelectOptionRunes))
+		}
+		opts = append(opts, opt)
+	}
+	return []discord.LayoutComponent{
+		discord.NewActionRow(
+			discord.NewStringSelectMenu(inspectCharCustomID, "Inspect a character sheet...", opts...),
+		),
+	}
+}
+
+// handleInspectSelectMenu serves quick-inspect selections from /world list
+// ("inspect:world") and /character list ("inspect:char"). Records are always
+// verified against the guild's active campaign before rendering.
+func (g *Gateway) handleInspectSelectMenu(ctx context.Context, e *events.ComponentInteractionCreate, data discord.SelectMenuInteractionData) {
+	strData, ok := data.(discord.StringSelectMenuInteractionData)
+	if !ok || len(strData.Values) == 0 {
+		return
+	}
+	targetID, err := uuid.Parse(strData.Values[0])
+	if err != nil {
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: "Invalid selection.",
+			Flags:   discord.MessageFlagEphemeral,
+		})
+		return
+	}
+
+	guildID, ok := g.resolveGuild(ctx, componentGuildID(e), e.User().ID.String())
+	if !ok {
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: dmGuildHelp,
+			Flags:   discord.MessageFlagEphemeral,
+		})
+		return
+	}
+	camp, err := g.activeCampaign(ctx, guildID)
+	if err != nil {
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: err.Error(),
+			Flags:   discord.MessageFlagEphemeral,
+		})
+		return
+	}
+
+	switch data.CustomID() {
+	case inspectWorldCustomID:
+		entity, err := g.store.GetWorldEntityByID(ctx, targetID)
+		if err != nil || entity == nil {
+			_ = e.CreateMessage(discord.MessageCreate{
+				Content: "That world entry is no longer available.",
+				Flags:   discord.MessageFlagEphemeral,
+			})
+			return
+		}
+		if entity.CampaignID != camp.ID {
+			_ = e.CreateMessage(discord.MessageCreate{
+				Content: "That world entry does not belong to this server's active campaign.",
+				Flags:   discord.MessageFlagEphemeral,
+			})
+			return
+		}
+		embed, overflow := worldEntityEmbed(*entity)
+		var comps []discord.LayoutComponent
+		if e.GuildID() != nil {
+			comps = shareButtonRow(shareWorldCustomID(entity.ID))
+		}
+		g.replyEphemeralInspectEmbed(e, embed, overflow, comps)
+
+	case inspectCharCustomID:
+		pc, err := g.store.GetPCByID(ctx, targetID)
+		if err != nil || pc == nil {
+			_ = e.CreateMessage(discord.MessageCreate{
+				Content: "That character is no longer available.",
+				Flags:   discord.MessageFlagEphemeral,
+			})
+			return
+		}
+		if pc.CampaignID != camp.ID {
+			_ = e.CreateMessage(discord.MessageCreate{
+				Content: "That character does not belong to this server's active campaign.",
+				Flags:   discord.MessageFlagEphemeral,
+			})
+			return
+		}
+		embed, overflow := characterEmbed(*pc)
+		var comps []discord.LayoutComponent
+		if e.GuildID() != nil {
+			comps = shareButtonRow(shareCharCustomID(pc.ID))
+		}
+		g.replyEphemeralInspectEmbed(e, embed, overflow, comps)
+	}
+}
+
+func (g *Gateway) replyEphemeralInspectEmbed(e *events.ComponentInteractionCreate, embed discord.Embed, overflow string, comps []discord.LayoutComponent) {
+	if err := e.CreateMessage(discord.MessageCreate{
+		Embeds:     []discord.Embed{embed},
+		Components: comps,
+		Flags:      discord.MessageFlagEphemeral,
+	}); err != nil {
+		return
+	}
+	if strings.TrimSpace(overflow) == "" {
+		return
+	}
+	for _, chunk := range boundChunks(discordfmt.ChunkMarkdown(overflow, discordfmt.ChunkLimit)) {
+		_, _ = e.Client().Rest.CreateFollowupMessage(
+			e.ApplicationID(), e.Token(),
+			discord.MessageCreate{Content: chunk, Flags: discord.MessageFlagEphemeral},
 		)
 	}
 }

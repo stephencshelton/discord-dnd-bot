@@ -179,16 +179,23 @@ func (ic *ictx) optAttachment(name string) (attachmentInfo, bool) {
 	}, true
 }
 
-// canManageGuild reports whether the invoking guild member holds Manage Server
-// or Administrator permissions. Returns false in DMs or when member metadata
-// is absent.
-func (ic *ictx) canManageGuild() bool {
-	m := ic.e.Member()
+// memberCanManageGuild reports whether a resolved guild member holds Manage
+// Server or Administrator permissions. Returns false in DMs or when member
+// metadata is absent. Shared between slash commands, component interactions,
+// and modal submissions so permission checks cannot drift.
+func memberCanManageGuild(m *discord.ResolvedMember) bool {
 	if m == nil {
 		return false
 	}
 	return m.Permissions.Has(discord.PermissionManageGuild) ||
 		m.Permissions.Has(discord.PermissionAdministrator)
+}
+
+// canManageGuild reports whether the invoking guild member holds Manage Server
+// or Administrator permissions. Returns false in DMs or when member metadata
+// is absent.
+func (ic *ictx) canManageGuild() bool {
+	return memberCanManageGuild(ic.e.Member())
 }
 
 // --- reply helpers ---
@@ -218,28 +225,52 @@ func (ic *ictx) reply(content string, ephemeral bool) error {
 // Output is bounded: at most maxFollowupMessages messages, with the last marked
 // as trimmed.
 func (ic *ictx) replyLong(content string, ephemeral bool) error {
+	return ic.replyLongComponents(content, nil, ephemeral)
+}
+
+// replyLongComponents sends an immediate text response that may exceed
+// Discord's 2000-char message limit, continuing into follow-up messages and
+// attaching interactive components (e.g. a quick-inspect select menu) to the
+// final message of the reply.
+func (ic *ictx) replyLongComponents(content string, components []discord.LayoutComponent, ephemeral bool) error {
 	chunks := discordfmt.ChunkMarkdown(content, discordfmt.ChunkLimit)
 	switch len(chunks) {
 	case 0:
-		return ic.reply("_(no content)_", ephemeral)
+		return ic.e.CreateMessage(discord.MessageCreate{
+			Content:    "_(no content)_",
+			Components: components,
+			Flags:      ephemeralFlags(ephemeral),
+		})
 	case 1:
-		return ic.reply(chunks[0], ephemeral)
+		return ic.e.CreateMessage(discord.MessageCreate{
+			Content:    chunks[0],
+			Components: components,
+			Flags:      ephemeralFlags(ephemeral),
+		})
 	}
 	chunks = boundChunks(chunks)
 	if err := ic.reply(chunks[0], ephemeral); err != nil {
 		return err
 	}
-	return ic.sendFollowups(chunks[1:], ephemeral)
+	return ic.sendFollowupsWithComponents(chunks[1:], components, ephemeral)
 }
 
 // sendFollowups posts additional messages for a reply that didn't fit in one.
 // The ephemeral flag must be repeated on each follow-up, otherwise the overflow
 // of an ephemeral reply would be posted publicly in the channel.
 func (ic *ictx) sendFollowups(chunks []string, ephemeral bool) error {
-	for _, chunk := range chunks {
+	return ic.sendFollowupsWithComponents(chunks, nil, ephemeral)
+}
+
+func (ic *ictx) sendFollowupsWithComponents(chunks []string, components []discord.LayoutComponent, ephemeral bool) error {
+	for i, chunk := range chunks {
+		msg := discord.MessageCreate{Content: chunk, Flags: ephemeralFlags(ephemeral)}
+		if i == len(chunks)-1 && len(components) > 0 {
+			msg.Components = components
+		}
 		if _, err := ic.e.Client().Rest.CreateFollowupMessage(
 			ic.e.ApplicationID(), ic.e.Token(),
-			discord.MessageCreate{Content: chunk, Flags: ephemeralFlags(ephemeral)},
+			msg,
 		); err != nil {
 			return err
 		}
@@ -420,6 +451,15 @@ func (ic *ictx) followupEmbedLongWithOptions(embed discord.Embed, overflow strin
 		return nil
 	}
 	return ic.sendFollowups(boundChunks(discordfmt.ChunkMarkdown(overflow, discordfmt.ChunkLimit)), ephemeral)
+}
+
+// componentGuildID returns a component interaction's guild ID as a string, or
+// "" when invoked in a DM.
+func componentGuildID(e *events.ComponentInteractionCreate) string {
+	if gid := e.GuildID(); gid != nil {
+		return gid.String()
+	}
+	return ""
 }
 
 // componentDisplayName returns the best display name for the user who clicked

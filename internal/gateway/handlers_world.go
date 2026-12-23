@@ -235,8 +235,8 @@ func (g *Gateway) handleCharacter(ctx context.Context, ic *ictx) error {
 			fmt.Fprintf(&b, "%s\n", listLine(fmt.Sprintf("• **%s** — Lv %d %s %s (<@%s>)",
 				pc.Name, pc.Level, pc.Race, pc.Class, pc.DiscordUserID)))
 		}
-		b.WriteString("\n_See a full sheet with `/character show`._")
-		return ic.replyLong(b.String(), true)
+		b.WriteString("\n_Pick a character below or run `/character show` to inspect a full sheet._")
+		return ic.replyLongComponents(b.String(), buildCharacterListSelectComponents(pcs), true)
 
 	case "show":
 		return g.handleCharacterShow(ctx, ic, camp)
@@ -322,8 +322,8 @@ func (g *Gateway) handleWorld(ctx context.Context, ic *ictx) error {
 			// out every other entry — or push the whole message past Discord's limit.
 			b.WriteString(listLine(line) + "\n")
 		}
-		b.WriteString("\n_Read one in full with `/world show name:<name>`._")
-		return ic.replyLong(b.String(), true)
+		b.WriteString("\n_Pick an entry below or run `/world show name:<name>` to read one in full._")
+		return ic.replyLongComponents(b.String(), buildWorldListSelectComponents(entries), true)
 
 	case "show":
 		return g.handleWorldShow(ctx, ic, camp)
