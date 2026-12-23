@@ -9,8 +9,11 @@ import (
 
 	"github.com/disgoorg/disgo/discord"
 
+	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
 	"github.com/stephencshelton/discord-dnd-bot/internal/discordfmt"
+	"github.com/stephencshelton/discord-dnd-bot/internal/trackers"
+	"github.com/stephencshelton/discord-dnd-bot/internal/vtt"
 )
 
 // TestListLineBoundsEachEntry is the regression test for the `/world list`
@@ -219,5 +222,62 @@ func assertEmbedWithinDiscordLimits(t *testing.T, e discord.Embed) {
 	}
 	if total > discordfmt.EmbedTotalLimit {
 		t.Errorf("embed total = %d runes, want <= %d", total, discordfmt.EmbedTotalLimit)
+	}
+}
+
+// TestFormatCompactSheetStatus verifies RPG-system-agnostic rendering of synced
+// VTT meters (pairing <key> with <key>_max), currencies, active statuses, and
+// optional downtime budget meters within Discord's field-value cap.
+func TestFormatCompactSheetStatus(t *testing.T) {
+	if got := formatCompactSheetStatus(nil, nil, nil); got != "" {
+		t.Fatalf("nil inputs = %q, want empty", got)
+	}
+	if got := formatCompactSheetStatus(&vtt.SheetSnapshot{Name: "Empty"}, nil, nil); got != "" {
+		t.Fatalf("empty snapshot = %q, want empty", got)
+	}
+
+	snap := &vtt.SheetSnapshot{
+		Name: "Lyra",
+		Meters: map[string]int64{
+			"hp":      28,
+			"hp_max":  32,
+			"resolve": 3,
+		},
+		Currencies: map[string]int64{
+			"gp": 120,
+			"sp": 5,
+			"cp": 0,
+		},
+		Statuses: []string{"fatigued", "blessed"},
+	}
+	budget := &campaignpack.DowntimeBudgetSpec{
+		MeterKey:     "downtime_actions",
+		Label:        "Downtime Actions",
+		RefillAmount: 2,
+		MaxAmount:    3,
+	}
+	meter := &trackers.CharacterTracker{
+		Key:   "downtime_actions",
+		Label: "Downtime Actions",
+		Value: 2,
+	}
+
+	got := formatCompactSheetStatus(snap, meter, budget)
+	for _, want := range []string{"hp **28/32**", "resolve **3**", "120 gp, 5 sp", "Statuses: fatigued, blessed", "Downtime Actions: **2/3**"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("formatCompactSheetStatus missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "hp_max") {
+		t.Errorf("formatCompactSheetStatus should pair hp_max with hp, not emit separately:\n%s", got)
+	}
+	if strings.Contains(got, "0 cp") {
+		t.Errorf("formatCompactSheetStatus should omit zero cp when non-zero currencies exist:\n%s", got)
+	}
+
+	// Downtime budget without a synced VTT snapshot still renders cleanly.
+	onlyBudget := formatCompactSheetStatus(nil, nil, budget)
+	if onlyBudget != "Downtime Actions: **0/3**" {
+		t.Errorf("onlyBudget = %q, want %q", onlyBudget, "Downtime Actions: **0/3**")
 	}
 }

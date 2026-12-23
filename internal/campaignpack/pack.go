@@ -69,6 +69,11 @@ const (
 	// MaxEventSummaryLen bounds outcome summary templates written to ledger/proposals.
 	MaxEventSummaryLen = 300
 
+	// MaxStatusRefLen bounds Foundry status IDs or Compendium ActiveEffect UUIDs
+	// (e.g. "Compendium.<pack>.ActiveEffect.<id>") on event outcomes without
+	// allowing arbitrary prose.
+	MaxStatusRefLen = 256
+
 	// MaxCatalogItems caps storefront item entries in one campaign pack so
 	// Discord pagination and JSONB size remain predictable.
 	MaxCatalogItems = 128
@@ -233,8 +238,8 @@ func ValidEventAccess(a EventAccess) bool {
 
 // EventOutcomeSpec defines the bounded mechanical and ledger effects of an
 // event outcome branch (e.g., success vs. failure). All fields are optional so
-// a campaign can emit ledger-only notes, meter deltas, currency deltas, or VTT
-// item grants.
+// a campaign can emit ledger-only notes, meter deltas, currency deltas, VTT
+// item grants, or VTT status/condition toggles.
 type EventOutcomeSpec struct {
 	LedgerSummary string `json:"ledger_summary,omitempty"`
 	MeterKey      string `json:"meter_key,omitempty"`
@@ -242,6 +247,27 @@ type EventOutcomeSpec struct {
 	CurrencyKey   string `json:"currency_key,omitempty"`
 	CurrencyDelta int64  `json:"currency_delta,omitempty"`
 	GrantItemRef  string `json:"grant_item_ref,omitempty"`
+	ApplyStatus   string `json:"apply_status,omitempty"`
+	RemoveStatus  string `json:"remove_status,omitempty"`
+}
+
+// DowntimeBudgetSpec declares an optional per-character downtime action budget
+// meter that refills automatically when a session completes (and on demand via
+// /meter refill). Campaigns choose their own system-agnostic meter key and
+// display label.
+type DowntimeBudgetSpec struct {
+	MeterKey     string `json:"meter_key"`
+	Label        string `json:"label,omitempty"`
+	RefillAmount int64  `json:"refill_amount"`
+	MaxAmount    int64  `json:"max_amount,omitempty"`
+}
+
+// EffectiveLabel returns Label when non-empty, falling back to MeterKey.
+func (d DowntimeBudgetSpec) EffectiveLabel() string {
+	if l := strings.TrimSpace(d.Label); l != "" {
+		return l
+	}
+	return strings.TrimSpace(d.MeterKey)
 }
 
 // EventTypeSpec declares one reusable between-session async activity in a
@@ -255,6 +281,8 @@ type EventTypeSpec struct {
 	PersonaKey     string            `json:"persona_key,omitempty"`
 	ClockKey       string            `json:"clock_key,omitempty"`
 	ClockCost      int64             `json:"clock_cost,omitempty"`
+	MeterCostKey   string            `json:"meter_cost_key,omitempty"`
+	MeterCost      int64             `json:"meter_cost,omitempty"`
 	CurrencyKey    string            `json:"currency_key,omitempty"`
 	CurrencyCost   int64             `json:"currency_cost,omitempty"`
 	FormulaKey     string            `json:"formula_key,omitempty"`
@@ -483,6 +511,7 @@ type Pack struct {
 	Fronts           map[string]FrontSpec     `json:"fronts,omitempty"`
 	Broadcast        *BroadcastSpec           `json:"broadcast,omitempty"`
 	Prompts          *PromptTuning            `json:"prompts,omitempty"`
+	DowntimeBudget   *DowntimeBudgetSpec      `json:"downtime_budget,omitempty"`
 }
 
 // Default returns a valid empty v1 campaign pack.
@@ -636,6 +665,12 @@ func Validate(p *Pack) error {
 
 	if p.Prompts != nil {
 		if err := validatePromptTuning(p.Prompts); err != nil {
+			return err
+		}
+	}
+
+	if p.DowntimeBudget != nil {
+		if err := validateDowntimeBudget(p.DowntimeBudget); err != nil {
 			return err
 		}
 	}
@@ -795,6 +830,17 @@ func validateEventType(p *Pack, key string, e EventTypeSpec) error {
 			return fmt.Errorf("event %q: %w", key, err)
 		}
 	}
+	if e.MeterCost < 0 {
+		return fmt.Errorf("event %q: meter_cost must be >= 0 (got %d)", key, e.MeterCost)
+	}
+	if e.MeterCost > 0 && strings.TrimSpace(e.MeterCostKey) == "" {
+		return fmt.Errorf("event %q: meter_cost_key is required when meter_cost > 0", key)
+	}
+	if e.MeterCostKey != "" {
+		if err := validateKey("event meter_cost_key", e.MeterCostKey); err != nil {
+			return fmt.Errorf("event %q: %w", key, err)
+		}
+	}
 	if e.CurrencyCost < 0 {
 		return fmt.Errorf("event %q: currency_cost must be >= 0 (got %d)", key, e.CurrencyCost)
 	}
@@ -864,6 +910,44 @@ func validateEventOutcome(eventKey, field string, o *EventOutcomeSpec) error {
 	}
 	if len(o.GrantItemRef) > MaxKeyLen {
 		return fmt.Errorf("event %q: %s.grant_item_ref exceeds max length (%d > %d)", eventKey, field, len(o.GrantItemRef), MaxKeyLen)
+	}
+	if err := validateStatusRef(eventKey, field, "apply_status", o.ApplyStatus); err != nil {
+		return err
+	}
+	if err := validateStatusRef(eventKey, field, "remove_status", o.RemoveStatus); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateStatusRef(eventKey, outcomeField, statusField, val string) error {
+	if val == "" {
+		return nil
+	}
+	if strings.TrimSpace(val) == "" {
+		return fmt.Errorf("event %q: %s.%s must not be whitespace-only", eventKey, outcomeField, statusField)
+	}
+	if len(val) > MaxStatusRefLen {
+		return fmt.Errorf("event %q: %s.%s exceeds max length (%d > %d)", eventKey, outcomeField, statusField, len(val), MaxStatusRefLen)
+	}
+	return nil
+}
+
+func validateDowntimeBudget(d *DowntimeBudgetSpec) error {
+	if err := validateKey("downtime_budget meter_key", d.MeterKey); err != nil {
+		return err
+	}
+	if n := utf8.RuneCountInString(d.Label); n > MaxPersonaNameLen {
+		return fmt.Errorf("downtime_budget: label exceeds max length (%d > %d)", n, MaxPersonaNameLen)
+	}
+	if d.RefillAmount <= 0 {
+		return fmt.Errorf("downtime_budget: refill_amount must be > 0 (got %d)", d.RefillAmount)
+	}
+	if d.MaxAmount < 0 {
+		return fmt.Errorf("downtime_budget: max_amount must be >= 0 (got %d)", d.MaxAmount)
+	}
+	if d.MaxAmount > 0 && d.MaxAmount < d.RefillAmount {
+		return fmt.Errorf("downtime_budget: max_amount (%d) must be >= refill_amount (%d)", d.MaxAmount, d.RefillAmount)
 	}
 	return nil
 }

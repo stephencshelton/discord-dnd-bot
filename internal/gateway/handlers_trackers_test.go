@@ -10,6 +10,7 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/google/uuid"
 
+	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
 	"github.com/stephencshelton/discord-dnd-bot/internal/trackers"
 )
 
@@ -397,5 +398,41 @@ func TestClockComponentIncludesDMOnlyAndExcludesSecretClocksOnPublicMessage(t *t
 	dmOnly := []trackers.Clock{clocks[1]}
 	if got := buildClockControlComponents(dmOnly, true, false, ""); got != nil {
 		t.Fatalf("dm_only clocks with includeDMOnly=false must produce nil controls, got %d", len(got))
+	}
+}
+
+// TestFormatMeterRefillSummaryAndCommandSpec verifies /meter refill formatting
+// (including capped, uncapped, and already-at-max entries) and checks that the
+// refill subcommand is registered on /meter.
+func TestFormatMeterRefillSummaryAndCommandSpec(t *testing.T) {
+	budget := &campaignpack.DowntimeBudgetSpec{
+		MeterKey:     "downtime_actions",
+		Label:        "Downtime Actions",
+		RefillAmount: 2,
+		MaxAmount:    3,
+	}
+	summary := formatMeterRefillSummary(budget, []meterRefillResult{
+		{CharacterName: "Lyra", Value: 2, Delta: 2, MaxAmount: 3},
+		{CharacterName: "Throck", Value: 3, Delta: 0, MaxAmount: 3},
+	})
+	for _, want := range []string{"Downtime Actions", "`downtime_actions`", "**Lyra**: **2/3** (`+2`)", "**Throck**: **3/3** *(already at max)*"} {
+		if !strings.Contains(summary, want) {
+			t.Errorf("refill summary missing %q:\n%s", want, summary)
+		}
+	}
+
+	foundRefill := false
+	for _, cmd := range allCommandDefs() {
+		if cmd.Name != "meter" {
+			continue
+		}
+		for _, opt := range cmd.Options {
+			if sub, ok := opt.(discord.ApplicationCommandOptionSubCommand); ok && sub.Name == "refill" {
+				foundRefill = true
+			}
+		}
+	}
+	if !foundRefill {
+		t.Fatal("/meter command spec missing refill subcommand")
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"strings"
 	"time"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
+	"github.com/stephencshelton/discord-dnd-bot/internal/logging"
 	"github.com/stephencshelton/discord-dnd-bot/internal/proposals"
 	"github.com/stephencshelton/discord-dnd-bot/internal/trackers"
 	"github.com/stephencshelton/discord-dnd-bot/internal/vtt"
@@ -53,6 +55,7 @@ var (
 	ErrEventExpired      = errors.New("asyncevents: event expired")
 	ErrEventNotFound     = errors.New("asyncevents: event not found")
 	ErrUnauthorizedUser  = errors.New("asyncevents: only the event owner may participate")
+	ErrNoCharacter       = errors.New("asyncevents: no linked player character found")
 )
 
 // Status represents an async event's lifecycle state.
@@ -240,29 +243,53 @@ func ValidatePlayerTurn(ev *Event, userID string, now time.Time) error {
 }
 
 // CostStore is the minimal persistence surface needed to charge and refund
-// startup clock/currency costs. Abstracting it allows pure-Go unit tests.
+// startup clock, character meter, and currency costs. Abstracting it allows
+// pure-Go unit tests.
 type CostStore interface {
 	SpendClock(ctx context.Context, campaignID uuid.UUID, key string, amount int64, actorUserID, source, reason, idempotencyKey string) (*trackers.Clock, *trackers.LedgerEntry, error)
 	TickClock(ctx context.Context, campaignID uuid.UUID, key string, delta int64, actorUserID, source, reason, idempotencyKey string) (*trackers.Clock, *trackers.LedgerEntry, error)
+	SpendCharacterTracker(ctx context.Context, campaignID, characterID uuid.UUID, key string, amount int64, actorUserID, source, reason, idempotencyKey, correlationID string) (*trackers.CharacterTracker, *trackers.LedgerEntry, error)
+	UpsertAndAdjustCharacterTracker(ctx context.Context, p db.TrackerUpsertAdjustParams) (*trackers.CharacterTracker, *trackers.LedgerEntry, error)
 	EnqueueCurrencySpend(ctx context.Context, m vtt.Mutation) (*vtt.Mutation, error)
 	EnqueueMutation(ctx context.Context, m vtt.Mutation) (*vtt.Mutation, error)
 }
 
-// ChargeCosts deducts optional clock and currency startup costs using
-// deterministic idempotency keys derived from eventID. If the currency spend
-// fails after the clock spend succeeded, the clock spend is refunded so costs
-// remain atomic.
+// ChargeCosts deducts optional clock, character meter, and currency startup
+// costs using deterministic idempotency keys derived from eventID. If a later
+// cost deduction fails after an earlier one succeeded, all earlier charges are
+// refunded idempotently so startup costs remain atomic.
 func ChargeCosts(
 	ctx context.Context,
 	store CostStore,
 	campaignID uuid.UUID,
 	eventID uuid.UUID,
+	characterID *uuid.UUID,
 	userID string,
 	externalActorID string,
 	eventKey string,
 	spec campaignpack.EventTypeSpec,
 ) error {
 	clockCharged := false
+	meterCharged := false
+
+	rollback := func(baseErr error) error {
+		var refundErrs []error
+		if meterCharged {
+			if rerr := RefundMeterCost(ctx, store, campaignID, eventID, characterID, userID, eventKey, spec); rerr != nil {
+				refundErrs = append(refundErrs, fmt.Errorf("refund meter cost: %w", rerr))
+			}
+		}
+		if clockCharged {
+			if rerr := RefundClockCost(ctx, store, campaignID, eventID, userID, eventKey, spec); rerr != nil {
+				refundErrs = append(refundErrs, fmt.Errorf("refund clock cost: %w", rerr))
+			}
+		}
+		if len(refundErrs) > 0 {
+			return errors.Join(append([]error{baseErr}, refundErrs...)...)
+		}
+		return baseErr
+	}
+
 	if spec.ClockCost > 0 && spec.ClockKey != "" {
 		reason := fmt.Sprintf("async event %s start", eventKey)
 		idem := fmt.Sprintf("event:%s:clock_cost", eventID)
@@ -272,16 +299,26 @@ func ChargeCosts(
 		clockCharged = true
 	}
 
+	if spec.MeterCost > 0 && spec.MeterCostKey != "" {
+		if characterID == nil {
+			baseErr := fmt.Errorf("event %q requires %d %s: %w", eventKey, spec.MeterCost, spec.MeterCostKey, ErrNoCharacter)
+			return rollback(baseErr)
+		}
+		reason := fmt.Sprintf("async event %s start", eventKey)
+		idem := fmt.Sprintf("event:%s:meter_cost", eventID)
+		corrID := logging.CorrelationIDFromContext(ctx)
+		if _, _, err := store.SpendCharacterTracker(ctx, campaignID, *characterID, spec.MeterCostKey, spec.MeterCost, userID, "async_event", reason, idem, corrID); err != nil {
+			baseErr := fmt.Errorf("spend meter %q (%d): %w", spec.MeterCostKey, spec.MeterCost, err)
+			return rollback(baseErr)
+		}
+		meterCharged = true
+	}
+
 	if spec.CurrencyCost > 0 && spec.CurrencyKey != "" {
 		if strings.TrimSpace(externalActorID) == "" {
 			baseErr := fmt.Errorf("event %q requires %d %s, but no synced VTT character sheet was found for your Discord account",
 				eventKey, spec.CurrencyCost, spec.CurrencyKey)
-			if clockCharged {
-				if rerr := RefundClockCost(ctx, store, campaignID, eventID, userID, eventKey, spec); rerr != nil {
-					return errors.Join(baseErr, fmt.Errorf("refund clock cost: %w", rerr))
-				}
-			}
-			return baseErr
+			return rollback(baseErr)
 		}
 		_, err := store.EnqueueCurrencySpend(ctx, vtt.Mutation{
 			CampaignID:      campaignID,
@@ -299,12 +336,7 @@ func ChargeCosts(
 		})
 		if err != nil {
 			baseErr := fmt.Errorf("charge currency %q (%d): %w", spec.CurrencyKey, spec.CurrencyCost, err)
-			if clockCharged {
-				if rerr := RefundClockCost(ctx, store, campaignID, eventID, userID, eventKey, spec); rerr != nil {
-					return errors.Join(baseErr, fmt.Errorf("refund clock cost: %w", rerr))
-				}
-			}
-			return baseErr
+			return rollback(baseErr)
 		}
 	}
 	return nil
@@ -327,6 +359,36 @@ func RefundClockCost(
 	reason := fmt.Sprintf("refund failed async event %s start", eventKey)
 	idem := fmt.Sprintf("event:%s:clock_refund", eventID)
 	_, _, err := store.TickClock(ctx, campaignID, spec.ClockKey, spec.ClockCost, userID, "async_event", reason, idem)
+	return err
+}
+
+// RefundMeterCost restores a startup character meter cost if event setup or
+// queue enqueue fails after SpendCharacterTracker committed. Idempotent via key.
+func RefundMeterCost(
+	ctx context.Context,
+	store CostStore,
+	campaignID uuid.UUID,
+	eventID uuid.UUID,
+	characterID *uuid.UUID,
+	userID string,
+	eventKey string,
+	spec campaignpack.EventTypeSpec,
+) error {
+	if spec.MeterCost <= 0 || spec.MeterCostKey == "" || characterID == nil {
+		return nil
+	}
+	_, _, err := store.UpsertAndAdjustCharacterTracker(ctx, db.TrackerUpsertAdjustParams{
+		CampaignID:     campaignID,
+		CharacterID:    *characterID,
+		Key:            spec.MeterCostKey,
+		Label:          spec.MeterCostKey,
+		Delta:          spec.MeterCost,
+		ActorUserID:    userID,
+		Source:         "async_event",
+		Reason:         fmt.Sprintf("refund failed async event %s start", eventKey),
+		IdempotencyKey: fmt.Sprintf("event:%s:meter_refund", eventID),
+		CorrelationID:  logging.CorrelationIDFromContext(ctx),
+	})
 	return err
 }
 
@@ -362,21 +424,23 @@ func RefundCurrencyCost(
 	return err
 }
 
-// RefundCosts restores both clock and currency startup costs idempotently when
-// event setup or queue enqueue fails after ChargeCosts succeeded.
+// RefundCosts restores clock, character meter, and currency startup costs
+// idempotently when event setup or queue enqueue fails after ChargeCosts succeeded.
 func RefundCosts(
 	ctx context.Context,
 	store CostStore,
 	campaignID uuid.UUID,
 	eventID uuid.UUID,
+	characterID *uuid.UUID,
 	userID string,
 	externalActorID string,
 	eventKey string,
 	spec campaignpack.EventTypeSpec,
 ) error {
 	clockErr := RefundClockCost(ctx, store, campaignID, eventID, userID, eventKey, spec)
+	meterErr := RefundMeterCost(ctx, store, campaignID, eventID, characterID, userID, eventKey, spec)
 	currErr := RefundCurrencyCost(ctx, store, campaignID, eventID, userID, externalActorID, eventKey, spec)
-	return errors.Join(clockErr, currErr)
+	return errors.Join(clockErr, meterErr, currErr)
 }
 
 // OutcomeStore is the persistence surface needed to emit event outcomes under
@@ -519,6 +583,44 @@ func RouteOutcome(ctx context.Context, store OutcomeStore, req OutcomeRequest) (
 				IdempotencyKey: fmt.Sprintf("event:%s:outcome:item:%s", req.Event.ID, req.Outcome.GrantItemRef),
 			}); err != nil {
 				return nil, fmt.Errorf("enqueue outcome item mutation: %w", err)
+			}
+		}
+		if status := strings.TrimSpace(req.Outcome.ApplyStatus); status != "" {
+			if strings.TrimSpace(req.ExternalActorID) == "" {
+				logging.FromContext(ctx, slog.Default()).Warn("skipping apply_status outcome: no synced VTT actor",
+					"event_id", req.Event.ID, "event_type", req.Event.EventTypeKey, "status", status)
+			} else if _, err := store.EnqueueMutation(ctx, vtt.Mutation{
+				CampaignID:      req.Event.CampaignID,
+				ExternalActorID: req.ExternalActorID,
+				DiscordUserID:   req.Event.UserID,
+				Kind:            vtt.MutationApplyStatus,
+				Payload: map[string]any{
+					"status": status,
+					"active": true,
+					"reason": fmt.Sprintf("async event %s outcome", req.Event.EventTypeKey),
+				},
+				IdempotencyKey: fmt.Sprintf("event:%s:apply_status", req.Event.ID),
+			}); err != nil {
+				return nil, fmt.Errorf("enqueue outcome apply_status mutation: %w", err)
+			}
+		}
+		if status := strings.TrimSpace(req.Outcome.RemoveStatus); status != "" {
+			if strings.TrimSpace(req.ExternalActorID) == "" {
+				logging.FromContext(ctx, slog.Default()).Warn("skipping remove_status outcome: no synced VTT actor",
+					"event_id", req.Event.ID, "event_type", req.Event.EventTypeKey, "status", status)
+			} else if _, err := store.EnqueueMutation(ctx, vtt.Mutation{
+				CampaignID:      req.Event.CampaignID,
+				ExternalActorID: req.ExternalActorID,
+				DiscordUserID:   req.Event.UserID,
+				Kind:            vtt.MutationApplyStatus,
+				Payload: map[string]any{
+					"status": status,
+					"active": false,
+					"reason": fmt.Sprintf("async event %s outcome", req.Event.EventTypeKey),
+				},
+				IdempotencyKey: fmt.Sprintf("event:%s:remove_status", req.Event.ID),
+			}); err != nil {
+				return nil, fmt.Errorf("enqueue outcome remove_status mutation: %w", err)
 			}
 		}
 	}

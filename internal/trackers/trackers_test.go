@@ -400,3 +400,62 @@ func TestFormatMeterSummary(t *testing.T) {
 		}
 	}
 }
+
+// TestApplyMeterSpend guards non-negative and min_value floor enforcement on
+// character meter spends, returning ErrInsufficientMeter on shortage.
+func TestApplyMeterSpend(t *testing.T) {
+	tr := CharacterTracker{Key: "downtime_actions", Value: 2}
+
+	next, err := ApplyMeterSpend(tr, 1)
+	if err != nil || next != 1 {
+		t.Fatalf("ApplyMeterSpend(2, 1) = (%d, %v), want (1, nil)", next, err)
+	}
+	next, err = ApplyMeterSpend(tr, 2)
+	if err != nil || next != 0 {
+		t.Fatalf("ApplyMeterSpend(2, 2) = (%d, %v), want (0, nil)", next, err)
+	}
+	if _, err := ApplyMeterSpend(tr, 3); !errors.Is(err, ErrInsufficientMeter) {
+		t.Fatalf("ApplyMeterSpend(2, 3) err = %v, want ErrInsufficientMeter", err)
+	}
+	if _, err := ApplyMeterSpend(tr, 0); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("ApplyMeterSpend(2, 0) err = %v, want ErrInvalidInput", err)
+	}
+
+	// Higher MinValue floor is also enforced.
+	floored := CharacterTracker{Key: "reserve", Value: 3, MinValue: int64Ptr(2)}
+	if _, err := ApplyMeterSpend(floored, 2); !errors.Is(err, ErrInsufficientMeter) {
+		t.Fatalf("ApplyMeterSpend(val=3, min=2, spend=2) err = %v, want ErrInsufficientMeter", err)
+	}
+}
+
+// TestComputeMeterRefill verifies capped, uncapped, already-at-max, and
+// above-max refill math so refills never exceed max_amount or shrink an
+// existing higher balance.
+func TestComputeMeterRefill(t *testing.T) {
+	// Uncapped (maxAmount == 0).
+	d, next, err := ComputeMeterRefill(2, 2, 0)
+	if err != nil || d != 2 || next != 4 {
+		t.Fatalf("uncapped refill = (%d, %d, %v), want (2, 4, nil)", d, next, err)
+	}
+	// Capped refill clamping at max.
+	d, next, err = ComputeMeterRefill(2, 2, 3)
+	if err != nil || d != 1 || next != 3 {
+		t.Fatalf("capped refill = (%d, %d, %v), want (1, 3, nil)", d, next, err)
+	}
+	// Already at max -> zero delta.
+	d, next, err = ComputeMeterRefill(3, 2, 3)
+	if err != nil || d != 0 || next != 3 {
+		t.Fatalf("at-max refill = (%d, %d, %v), want (0, 3, nil)", d, next, err)
+	}
+	// Above max (DM over-adjusted earlier) -> zero delta, never reduces balance.
+	d, next, err = ComputeMeterRefill(5, 2, 3)
+	if err != nil || d != 0 || next != 5 {
+		t.Fatalf("above-max refill = (%d, %d, %v), want (0, 5, nil)", d, next, err)
+	}
+	if _, _, err := ComputeMeterRefill(0, 0, 3); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("zero refill err = %v, want ErrInvalidInput", err)
+	}
+	if _, _, err := ComputeMeterRefill(0, 2, -1); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("negative max err = %v, want ErrInvalidInput", err)
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"github.com/disgoorg/disgo/events"
 	"github.com/google/uuid"
 
+	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
 	"github.com/stephencshelton/discord-dnd-bot/internal/discordfmt"
 	"github.com/stephencshelton/discord-dnd-bot/internal/logging"
@@ -195,8 +196,8 @@ func (g *Gateway) clockReset(ctx context.Context, ic *ictx, guildID string) erro
 	return ic.reply(msg, ephemeral)
 }
 
-// handleMeter routes /meter subcommands (show, adjust).
-// Guild-only; adjust requires Manage Server or Administrator.
+// handleMeter routes /meter subcommands (show, adjust, refill).
+// Guild-only; adjust and refill require Manage Server or Administrator.
 func (g *Gateway) handleMeter(ctx context.Context, ic *ictx) error {
 	guildID := ic.guildID()
 	if guildID == "" {
@@ -211,6 +212,8 @@ func (g *Gateway) handleMeter(ctx context.Context, ic *ictx) error {
 		return g.meterShow(ctx, ic, guildID)
 	case "adjust":
 		return g.meterAdjust(ctx, ic, guildID)
+	case "refill":
+		return g.meterRefill(ctx, ic, guildID)
 	}
 	return fmt.Errorf("unknown meter subcommand %q", ic.subcommand())
 }
@@ -317,6 +320,111 @@ func (g *Gateway) meterAdjust(ctx context.Context, ic *ictx, guildID string) err
 		msg += fmt.Sprintf(" (%s)", reason)
 	}
 	return ic.reply(msg, false)
+}
+
+type meterRefillResult struct {
+	CharacterName string
+	Value         int64
+	Delta         int64
+	MaxAmount     int64
+}
+
+func (g *Gateway) meterRefill(ctx context.Context, ic *ictx, guildID string) error {
+	if !ic.canManageGuild() {
+		return ic.reply(errMeterManageRequired, true)
+	}
+	c, err := g.activeCampaign(ctx, guildID)
+	if err != nil {
+		return ic.reply(err.Error(), true)
+	}
+	pack, err := campaignpack.Parse(c.Config)
+	if err != nil {
+		return fmt.Errorf("parse campaign pack: %w", err)
+	}
+	if pack.DowntimeBudget == nil || strings.TrimSpace(pack.DowntimeBudget.MeterKey) == "" {
+		return ic.reply("No `downtime_budget` is configured in this campaign pack yet. Add a `downtime_budget` block via `/campaign-config` first.", true)
+	}
+	budget := pack.DowntimeBudget
+
+	amount := budget.RefillAmount
+	if override, ok := ic.optIntOpt("amount"); ok {
+		if override <= 0 {
+			return ic.reply("Refill `amount` must be a positive integer.", true)
+		}
+		amount = int64(override)
+	}
+
+	charFilter := strings.TrimSpace(ic.optString("character"))
+	var targets []db.PlayerCharacter
+	if charFilter != "" {
+		pc, err := g.store.GetPCByName(ctx, c.ID, charFilter)
+		if errors.Is(err, db.ErrNotFound) {
+			return ic.reply(fmt.Sprintf("No character named %q found in this campaign.", charFilter), true)
+		}
+		if err != nil {
+			return err
+		}
+		targets = []db.PlayerCharacter{*pc}
+	} else {
+		pcs, err := g.store.ListPCs(ctx, c.ID)
+		if err != nil {
+			return err
+		}
+		if len(pcs) == 0 {
+			return ic.reply("No player characters are registered in this campaign yet.", true)
+		}
+		targets = pcs
+	}
+
+	corrID := logging.CorrelationIDFromContext(ctx)
+	results := make([]meterRefillResult, 0, len(targets))
+	for _, pc := range targets {
+		idemKey := fmt.Sprintf("discord:meter:refill:%s:%s", ic.interactionID(), pc.ID)
+		updated, entry, err := g.store.RefillCharacterTracker(ctx, db.TrackerRefillParams{
+			CampaignID:     c.ID,
+			CharacterID:    pc.ID,
+			Key:            budget.MeterKey,
+			Label:          budget.EffectiveLabel(),
+			Amount:         amount,
+			MaxAmount:      budget.MaxAmount,
+			ActorUserID:    ic.userID(),
+			Source:         trackerSourceDiscord,
+			Reason:         "DM downtime budget refill",
+			IdempotencyKey: idemKey,
+			CorrelationID:  corrID,
+		})
+		if err != nil {
+			if errors.Is(err, trackers.ErrInvalidInput) || errors.Is(err, trackers.ErrOutOfBounds) {
+				return ic.reply(fmt.Sprintf("Cannot refill `%s` for **%s**: %v", budget.MeterKey, pc.Name, err), true)
+			}
+			return err
+		}
+		results = append(results, meterRefillResult{
+			CharacterName: pc.Name,
+			Value:         updated.Value,
+			Delta:         entry.Delta,
+			MaxAmount:     budget.MaxAmount,
+		})
+	}
+
+	return ic.reply(formatMeterRefillSummary(budget, results), false)
+}
+
+func formatMeterRefillSummary(budget *campaignpack.DowntimeBudgetSpec, results []meterRefillResult) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Refilled **%s** (`%s`):\n", budget.EffectiveLabel(), budget.MeterKey)
+	for _, r := range results {
+		valText := fmt.Sprintf("**%d**", r.Value)
+		if r.MaxAmount > 0 {
+			valText = fmt.Sprintf("**%d/%d**", r.Value, r.MaxAmount)
+		}
+		if r.Delta > 0 {
+			fmt.Fprintf(&b, "• **%s**: %s (`+%d`)\n", r.CharacterName, valText, r.Delta)
+		} else {
+			fmt.Fprintf(&b, "• **%s**: %s *(already at max)*\n", r.CharacterName, valText)
+		}
+	}
+	return discordfmt.Truncate(strings.TrimRight(b.String(), "\n"), discordfmt.MessageLimit)
 }
 
 func formatClockValue(c *trackers.Clock) string {

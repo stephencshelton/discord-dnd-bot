@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/stephencshelton/discord-dnd-bot/internal/metrics"
 	"github.com/stephencshelton/discord-dnd-bot/internal/prompts"
 	"github.com/stephencshelton/discord-dnd-bot/internal/queue"
+	"github.com/stephencshelton/discord-dnd-bot/internal/trackers"
 )
 
 // handleTranscribeSession downloads the recorded audio, transcribes it, writes
@@ -130,6 +132,14 @@ func (w *Worker) handleTranscribeSession(ctx context.Context, raw json.RawMessag
 	// 4) Persist results (status "complete" so recaps can find these notes).
 	if err := w.store.SetSessionResult(ctx, sessionID, transcript, notes, "complete"); err != nil {
 		return fmt.Errorf("save result: %w", err)
+	}
+
+	// 4a) Best-effort, idempotent post-session downtime budget refill for all
+	// campaign PCs when downtime_budget is configured in the campaign pack.
+	// Keyed by session ID so retries never double-refill, and strictly
+	// non-fatal so a refill error never fails an already-completed session.
+	if cerr == nil && camp != nil {
+		refillDowntimeBudgets(ctx, w.store, camp, sessionID, logging.FromContext(ctx, w.log))
 	}
 
 	// 4b) Embed the full transcript for grounded /ask retrieval. The transcript
@@ -408,3 +418,66 @@ func (w *Worker) notify(_ string, channelID, msg string) {
 func chunkMarkdown(s string, size int) []string { return discordfmt.ChunkMarkdown(s, size) }
 
 func chunkString(s string, size int) []string { return discordfmt.HardSplit(s, size) }
+
+// downtimeRefillStore is the minimal persistence surface needed to refill
+// per-character downtime budgets after a session completes. Abstracting it
+// allows pure-Go unit tests of idempotency and best-effort error handling.
+type downtimeRefillStore interface {
+	ListPCs(ctx context.Context, campaignID uuid.UUID) ([]db.PlayerCharacter, error)
+	RefillCharacterTracker(ctx context.Context, p db.TrackerRefillParams) (*trackers.CharacterTracker, *trackers.LedgerEntry, error)
+}
+
+// refillDowntimeBudgets automatically refills each campaign PC's configured
+// downtime_budget meter once per completed session. Every refill uses a
+// deterministic idempotency key derived from sessionID and characterID so
+// at-least-once job retries never double-refill. Failures are logged as
+// warnings and never fail the completed session.
+func refillDowntimeBudgets(ctx context.Context, store downtimeRefillStore, camp *db.Campaign, sessionID uuid.UUID, log *slog.Logger) int {
+	if store == nil || camp == nil {
+		return 0
+	}
+	pack, err := campaignpack.Parse(camp.Config)
+	if err != nil {
+		if log != nil {
+			log.Warn("parse campaign pack for post-session downtime refill", "session", sessionID, "campaign", camp.ID, "err", err)
+		}
+		return 0
+	}
+	if pack.DowntimeBudget == nil || pack.DowntimeBudget.RefillAmount <= 0 || strings.TrimSpace(pack.DowntimeBudget.MeterKey) == "" {
+		return 0
+	}
+	pcs, err := store.ListPCs(ctx, camp.ID)
+	if err != nil {
+		if log != nil {
+			log.Warn("list PCs for post-session downtime refill", "session", sessionID, "campaign", camp.ID, "err", err)
+		}
+		return 0
+	}
+	budget := pack.DowntimeBudget
+	corrID := logging.CorrelationIDFromContext(ctx)
+	refilled := 0
+	for _, pc := range pcs {
+		idemKey := fmt.Sprintf("session:%s:downtime_refill:%s", sessionID, pc.ID)
+		if _, _, err := store.RefillCharacterTracker(ctx, db.TrackerRefillParams{
+			CampaignID:     camp.ID,
+			CharacterID:    pc.ID,
+			Key:            budget.MeterKey,
+			Label:          budget.EffectiveLabel(),
+			Amount:         budget.RefillAmount,
+			MaxAmount:      budget.MaxAmount,
+			ActorUserID:    "system",
+			Source:         "session_complete",
+			Reason:         fmt.Sprintf("post-session %s downtime refill", sessionID),
+			IdempotencyKey: idemKey,
+			CorrelationID:  corrID,
+		}); err != nil {
+			if log != nil {
+				log.Warn("post-session downtime refill failed for character",
+					"session", sessionID, "campaign", camp.ID, "character", pc.ID, "meter", budget.MeterKey, "err", err)
+			}
+			continue
+		}
+		refilled++
+	}
+	return refilled
+}

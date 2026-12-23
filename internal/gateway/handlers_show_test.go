@@ -451,3 +451,34 @@ func TestBuildCharacterListSelectComponents(t *testing.T) {
 		}
 	}
 }
+
+// TestCharacterEmbedWithStatusIncludesSyncedSheetStatus verifies that
+// /character show surfaces synced Foundry sheet status when present and omits
+// the field when no snapshot exists.
+func TestCharacterEmbedWithStatusIncludesSyncedSheetStatus(t *testing.T) {
+	pc := db.PlayerCharacter{
+		Name:  "Lyra",
+		Class: "Ranger",
+		Level: 5,
+	}
+	without, _ := characterEmbedWithStatus(pc, "")
+	for _, f := range without.Fields {
+		if f.Name == "Synced Sheet Status" {
+			t.Fatalf("unexpected Synced Sheet Status field when status is empty")
+		}
+	}
+
+	status := "hp **28/32** · 120 gp\nStatuses: blessed"
+	with, _ := characterEmbedWithStatus(pc, status)
+	assertEmbedWithinDiscordLimits(t, with)
+	found := false
+	for _, f := range with.Fields {
+		if f.Name == "Synced Sheet Status" && f.Value == status {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("characterEmbedWithStatus missing Synced Sheet Status field: %+v", with.Fields)
+	}
+}
