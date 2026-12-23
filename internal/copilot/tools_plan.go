@@ -46,7 +46,8 @@ const (
 	ActionInviteEvent      = "invite_event"
 	ActionTriggerWorldTick = "trigger_world_tick"
 	ActionTriggerBroadcast = "trigger_broadcast"
-	ActionManageVTTToken   = "manage_vtt_token"
+	// #nosec G101 -- Action kind enum name, not a hardcoded credential.
+	ActionManageVTTToken = "manage_vtt_token"
 
 	// MaxShopBuyQuantity caps a single shop_buy action's quantity so one
 	// approved plan step cannot trigger an unbounded loop of sequential
