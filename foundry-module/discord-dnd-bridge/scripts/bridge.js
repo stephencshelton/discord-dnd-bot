@@ -111,8 +111,12 @@ export async function syncOnce() {
       game.settings.get(MODULE_ID, "discordUserMap")
     );
 
-    const resolveUuid = async (uuid) =>
-      typeof globalThis.fromUuid === "function" ? globalThis.fromUuid(uuid) : null;
+    const resolveUuid = async (uuid) => {
+      // Prefer Foundry v13/v14 namespaced fromUuid to avoid deprecation warnings
+      // while remaining compatible with Foundry v12's global fromUuid.
+      const fromUuidFn = globalThis.foundry?.utils?.fromUuid ?? globalThis.fromUuid;
+      return typeof fromUuidFn === "function" ? fromUuidFn(uuid) : null;
+    };
 
     // 1. Claim and apply pending outbox mutations before pushing snapshots.
     const { mutations = [] } = await bridgeFetch(

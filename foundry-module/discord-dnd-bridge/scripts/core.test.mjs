@@ -55,6 +55,15 @@ function createMockActor({
           );
           if (target && "system.quantity" in u) {
             target.system = { ...(target.system || {}), quantity: u["system.quantity"] };
+          } else if (target && "system.quantity.value" in u) {
+            const currentQty =
+              target.system?.quantity && typeof target.system.quantity === "object"
+                ? target.system.quantity
+                : {};
+            target.system = {
+              ...(target.system || {}),
+              quantity: { ...currentQty, value: u["system.quantity.value"] },
+            };
           }
         }
       }
@@ -246,6 +255,58 @@ test("grant_item resolves metadata.compendium_uuid and stacks on repeat grant", 
   assert.equal(calls.updateEmbedded[0].type, "Item");
   assert.equal(calls.updateEmbedded[0].updates[0]["system.quantity"], 6);
   assert.equal(actor.items[0].system.quantity, 6);
+});
+
+// Protects stackable grant_item updates for RPG systems that model item
+// quantity as an object ({ value: N }) instead of a bare number.
+test("grant_item stacks repeat grants onto items with object-shaped system.quantity.value", async () => {
+  const uuid = "Compendium.world.gear.Item.ration01";
+  const doc = makeCompendiumItemDoc({
+    _id: "ration-src-id",
+    name: "Iron Rations",
+    type: "equipment",
+    system: { quantity: { value: 1, max: 10 } },
+  });
+  const { actor, calls } = createMockActor();
+
+  await applyMutation(
+    actor,
+    {
+      kind: "grant_item",
+      idempotency_key: "grant-ration-1",
+      payload: {
+        item_ref: uuid,
+        quantity: 2,
+      },
+    },
+    {
+      resolveUuid: async (requested) => (requested === uuid ? doc : null),
+    }
+  );
+
+  assert.equal(calls.createEmbedded.length, 1);
+  assert.deepEqual(actor.items[0].system.quantity, { value: 2, max: 10 });
+
+  await applyMutation(
+    actor,
+    {
+      kind: "grant_item",
+      idempotency_key: "grant-ration-2",
+      payload: {
+        item_ref: uuid,
+        quantity: 3,
+      },
+    },
+    {
+      resolveUuid: async (requested) => (requested === uuid ? doc : null),
+    }
+  );
+
+  assert.equal(calls.createEmbedded.length, 1, "should stack instead of duplicating");
+  assert.equal(calls.updateEmbedded.length, 1);
+  assert.equal(calls.updateEmbedded[0].type, "Item");
+  assert.equal(calls.updateEmbedded[0].updates[0]["system.quantity.value"], 5);
+  assert.deepEqual(actor.items[0].system.quantity, { value: 5, max: 10 });
 });
 
 // Protects grant_item graceful fallback when resolveUuid returns null, throws,
@@ -523,6 +584,61 @@ test("apply_status falls back to toggleStatusEffect or module flag on missing, e
       assert.deepEqual(actor.flags[MODULE_ID].statuses, ["poisoned"], tc.label);
     }
   }
+});
+
+// Protects symmetric removal when a Compendium apply_status fell back to
+// toggleStatusEffect because the pack was unavailable.
+test("apply_status symmetrically removes a toggleStatusEffect fallback when pack is missing", async () => {
+  const uuid = "Compendium.missing.pack.ActiveEffect.blinded01";
+  const { actor, calls } = createMockActor({ withToggleStatusEffect: true });
+  const warnings = [];
+
+  await applyMutation(
+    actor,
+    {
+      kind: "apply_status",
+      idempotency_key: "status-toggle-apply",
+      payload: {
+        status: "blinded",
+        active: true,
+        metadata: { compendium_uuid: uuid },
+      },
+    },
+    {
+      knownStatusIds: ["blinded"],
+      resolveUuid: async () => null,
+      warn: (msg) => warnings.push(msg),
+    }
+  );
+
+  assert.equal(warnings.length, 1);
+  assert.deepEqual(calls.toggleStatusEffect, [
+    { status: "blinded", opts: { active: true } },
+  ]);
+
+  await applyMutation(
+    actor,
+    {
+      kind: "apply_status",
+      idempotency_key: "status-toggle-remove",
+      payload: {
+        status: "blinded",
+        active: false,
+        metadata: { compendium_uuid: uuid },
+      },
+    },
+    {
+      knownStatusIds: ["blinded"],
+      resolveUuid: async () => null,
+      warn: (msg) => warnings.push(msg),
+    }
+  );
+
+  assert.equal(calls.deleteEmbedded.length, 0);
+  assert.deepEqual(calls.toggleStatusEffect, [
+    { status: "blinded", opts: { active: true } },
+    { status: "blinded", opts: { active: false } },
+  ]);
 });
 
 // Protects appliedIdempotencyKeys deduplication on Compendium mutations so

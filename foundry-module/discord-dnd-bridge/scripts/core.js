@@ -187,7 +187,20 @@ function extractItemQuantity(item) {
 }
 
 function hasNumericItemQuantity(item) {
-  return isFiniteNumber(item?.system?.quantity);
+  const qty = item?.system?.quantity;
+  return isFiniteNumber(qty) || (isPlainObject(qty) && isFiniteNumber(qty.value));
+}
+
+function buildItemQuantityUpdate(item, nextQty) {
+  const qty = item?.system?.quantity;
+  const field =
+    isPlainObject(qty) && isFiniteNumber(qty.value)
+      ? "system.quantity.value"
+      : "system.quantity";
+  return {
+    _id: String(item.id ?? item._id),
+    [field]: nextQty,
+  };
 }
 
 function getItemCurrencyKey(item) {
@@ -541,11 +554,8 @@ export function planMutation(actorLike, mutation, opts = {}) {
           );
 
         if (existing) {
-          const nextQty = toInt(existing.system.quantity) + quantity;
-          itemUpdates.push({
-            _id: String(existing.id ?? existing._id),
-            "system.quantity": nextQty,
-          });
+          const nextQty = extractItemQuantity(existing) + quantity;
+          itemUpdates.push(buildItemQuantityUpdate(existing, nextQty));
         } else {
           applyItemQuantity(itemData, quantity);
           itemCreates.push(itemData);
@@ -562,11 +572,8 @@ export function planMutation(actorLike, mutation, opts = {}) {
       );
 
       if (existing) {
-        const nextQty = toInt(existing.system.quantity) + quantity;
-        itemUpdates.push({
-          _id: String(existing.id ?? existing._id),
-          "system.quantity": nextQty,
-        });
+        const nextQty = extractItemQuantity(existing) + quantity;
+        itemUpdates.push(buildItemQuantityUpdate(existing, nextQty));
       } else {
         const description =
           (isPlainObject(payload.metadata) && typeof payload.metadata.description === "string"
@@ -714,6 +721,16 @@ export function planMutation(actorLike, mutation, opts = {}) {
             (s) => s !== status && s !== compendiumUuid
           );
           actorUpdate[`flags.${MODULE_ID}.statuses`] = nextStatuses;
+        }
+
+        // If no embedded compendium ActiveEffect matched, symmetrically clear a
+        // toggleStatusEffect fallback when the status ID is known to the system.
+        if (
+          effectDeletes.length === 0 &&
+          typeof actorLike.toggleStatusEffect === "function" &&
+          knownStatusIds.has(status)
+        ) {
+          statusToggle = { status, active: false };
         }
         break;
       }
