@@ -1051,12 +1051,29 @@ func enqueueTrackerVTTMeterForUserTx(
 
 	var externalActorID string
 	err := tx.QueryRow(ctx,
-		`SELECT external_actor_id
-		 FROM vtt_character_snapshots
-		 WHERE campaign_id = $1 AND discord_user_id = $2
-		 ORDER BY synced_at DESC
+		`SELECT l.external_actor_id
+		 FROM vtt_actor_links l
+		 JOIN vtt_character_snapshots s
+		   ON s.campaign_id = l.campaign_id
+		  AND s.external_actor_id = l.external_actor_id
+		 WHERE l.campaign_id = $1 AND l.discord_user_id = $2
+		 ORDER BY l.is_primary DESC, l.updated_at DESC, s.synced_at DESC
 		 LIMIT 1`,
 		campaignID, discordUserID).Scan(&externalActorID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = tx.QueryRow(ctx,
+			`SELECT external_actor_id
+			 FROM vtt_character_snapshots
+			 WHERE campaign_id = $1 AND discord_user_id = $2
+			   AND NOT EXISTS (
+			     SELECT 1 FROM vtt_actor_links l
+			     WHERE l.campaign_id = vtt_character_snapshots.campaign_id
+			       AND l.external_actor_id = vtt_character_snapshots.external_actor_id
+			   )
+			 ORDER BY synced_at DESC
+			 LIMIT 1`,
+			campaignID, discordUserID).Scan(&externalActorID)
+	}
 	if errors.Is(err, pgx.ErrNoRows) || strings.TrimSpace(externalActorID) == "" {
 		return nil
 	}

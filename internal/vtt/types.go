@@ -89,6 +89,7 @@ type SheetSnapshot struct {
 	ExternalActorID string           `json:"external_actor_id"`
 	DiscordUserID   string           `json:"discord_user_id,omitempty"`
 	Name            string           `json:"name"`
+	ActorType       string           `json:"actor_type,omitempty"`
 	Stats           map[string]int   `json:"stats,omitempty"`
 	Currencies      map[string]int64 `json:"currencies,omitempty"`
 	Inventory       []InventoryItem  `json:"inventory,omitempty"`
@@ -96,6 +97,37 @@ type SheetSnapshot struct {
 	Statuses        []string         `json:"statuses,omitempty"`
 	Version         int64            `json:"version,omitempty"`
 	SyncedAt        time.Time        `json:"synced_at,omitempty"`
+}
+
+// ActorLink maps a synced external VTT actor to a Discord user (and optionally
+// a bot PlayerCharacter record). At most one link per (campaign_id,
+// discord_user_id) is marked IsPrimary so multi-actor players resolve
+// deterministically.
+type ActorLink struct {
+	CampaignID        uuid.UUID  `json:"campaign_id"`
+	ExternalActorID   string     `json:"external_actor_id"`
+	DiscordUserID     string     `json:"discord_user_id"`
+	PlayerCharacterID *uuid.UUID `json:"player_character_id,omitempty"`
+	IsPrimary         bool       `json:"is_primary"`
+	UpdatedAt         time.Time  `json:"updated_at,omitempty"`
+}
+
+// ActorWithLink pairs a synced character snapshot with its optional explicit
+// vtt_actor_links row for campaign roster and linking views.
+type ActorWithLink struct {
+	Snapshot SheetSnapshot `json:"snapshot"`
+	Link     *ActorLink    `json:"link,omitempty"`
+}
+
+// ValidateActorLink checks required fields on a VTT actor link before persistence.
+func ValidateActorLink(l ActorLink) error {
+	if strings.TrimSpace(l.ExternalActorID) == "" {
+		return fmt.Errorf("%w: external_actor_id is required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(l.DiscordUserID) == "" {
+		return fmt.Errorf("%w: discord_user_id is required", ErrInvalidInput)
+	}
+	return nil
 }
 
 // SystemDataPayload extracts the generic system_data fields from a snapshot.

@@ -416,3 +416,36 @@ func TestFormatCompactSheetStatusDCCFoundry27FieldRegression(t *testing.T) {
 		t.Errorf("fallback missing expected high-signal meters: %q", fb)
 	}
 }
+
+// TestFormatProjectedSheetStatusShowsProjectedBalanceAndPendingIndicator
+// verifies that /character show and /event list render projected balances and
+// the pending VTT sync badge only when unacknowledged mutations exist.
+func TestFormatProjectedSheetStatusShowsProjectedBalanceAndPendingIndicator(t *testing.T) {
+	snap := &vtt.SheetSnapshot{
+		Name:       "Valeros",
+		Currencies: map[string]int64{"gp": 100},
+		Meters:     map[string]int64{"hp": 20, "hp_max": 25},
+	}
+
+	// Synced (0 pending): no pending sync badge.
+	synced := formatProjectedSheetStatus(vtt.ProjectSnapshot(snap, nil), nil, nil)
+	if !strings.Contains(synced, "100 gp") {
+		t.Errorf("synced status missing 100 gp: %q", synced)
+	}
+	if strings.Contains(synced, "pending VTT sync") {
+		t.Errorf("synced status must not show pending indicator: %q", synced)
+	}
+
+	// With 2 pending mutations: projected balance (70 gp) + indicator badge.
+	proj := vtt.ProjectSnapshot(snap, []vtt.Mutation{
+		{Kind: vtt.MutationAdjustCurrency, CurrencyKey: "gp", CurrencyDelta: -30, Status: vtt.StatusPending},
+		{Kind: vtt.MutationGrantItem, Payload: map[string]any{"name": "Potion", "quantity": 1}, Status: vtt.StatusDispatched},
+	})
+	pendingOut := formatProjectedSheetStatus(proj, nil, nil)
+	if !strings.Contains(pendingOut, "70 gp") {
+		t.Errorf("projected status missing 70 gp: %q", pendingOut)
+	}
+	if !strings.Contains(pendingOut, "⏳ 2 pending VTT sync") {
+		t.Errorf("projected status missing pending sync badge: %q", pendingOut)
+	}
+}

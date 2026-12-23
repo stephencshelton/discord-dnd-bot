@@ -173,6 +173,7 @@ type snapshotInput struct {
 	ExternalActorID string           `json:"external_actor_id"`
 	DiscordUserID   string           `json:"discord_user_id,omitempty"`
 	Name            string           `json:"name"`
+	ActorType       string           `json:"actor_type,omitempty"`
 	Stats           map[string]int   `json:"stats,omitempty"`
 	Currencies      map[string]int64 `json:"currencies,omitempty"`
 	Inventory       []InventoryItem  `json:"inventory,omitempty"`
@@ -220,6 +221,7 @@ func (h *handler) handleSyncSnapshots(w http.ResponseWriter, r *http.Request) {
 			ExternalActorID: strings.TrimSpace(in.ExternalActorID),
 			DiscordUserID:   strings.TrimSpace(in.DiscordUserID),
 			Name:            strings.TrimSpace(in.Name),
+			ActorType:       strings.TrimSpace(in.ActorType),
 			Stats:           in.Stats,
 			Currencies:      in.Currencies,
 			Inventory:       in.Inventory,

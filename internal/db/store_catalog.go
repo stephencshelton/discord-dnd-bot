@@ -367,9 +367,34 @@ func (s *Store) PendingCurrencyDebitsByActor(ctx context.Context, campaignID uui
 
 func lockCharacterSnapshotByUserTx(ctx context.Context, tx pgx.Tx, campaignID uuid.UUID, discordUserID string) (*vtt.SheetSnapshot, error) {
 	snap, err := scanCharacterSnapshot(tx.QueryRow(ctx,
+		`SELECT s.id, s.campaign_id, s.external_actor_id, l.discord_user_id, s.name, s.actor_type,
+		        COALESCE(s.system_data, '{}'::jsonb), s.version, s.synced_at
+		 FROM vtt_actor_links l
+		 JOIN vtt_character_snapshots s
+		   ON s.campaign_id = l.campaign_id
+		  AND s.external_actor_id = l.external_actor_id
+		 WHERE l.campaign_id=$1 AND l.discord_user_id=$2
+		 ORDER BY l.is_primary DESC, l.updated_at DESC, s.synced_at DESC
+		 LIMIT 1
+		 FOR UPDATE OF s`,
+		campaignID, discordUserID,
+	))
+	if err == nil {
+		return snap, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("lock linked character snapshot for user %s: %w", discordUserID, err)
+	}
+
+	snap, err = scanCharacterSnapshot(tx.QueryRow(ctx,
 		`SELECT `+vttSnapshotCols+`
 		 FROM vtt_character_snapshots
 		 WHERE campaign_id=$1 AND discord_user_id=$2
+		   AND NOT EXISTS (
+		     SELECT 1 FROM vtt_actor_links l
+		     WHERE l.campaign_id = vtt_character_snapshots.campaign_id
+		       AND l.external_actor_id = vtt_character_snapshots.external_actor_id
+		   )
 		 ORDER BY synced_at DESC
 		 LIMIT 1
 		 FOR UPDATE`,

@@ -7,6 +7,7 @@ import {
   applyMutation,
   buildSnapshot,
   resolveDefaultItemType,
+  shouldSyncForUser,
 } from "./core.js";
 
 const DEFAULT_BRIDGE_URL = "http://127.0.0.1:8080";
@@ -48,6 +49,11 @@ function getDefaultItemType() {
 
 function normalizeBaseUrl(rawUrl) {
   return String(rawUrl || DEFAULT_BRIDGE_URL).trim().replace(/\/+$/, "");
+}
+
+function isAuthorizedSyncUser() {
+  const syncUserName = game.settings.get(MODULE_ID, "syncUserName");
+  return shouldSyncForUser(game.user, syncUserName);
 }
 
 async function bridgeFetch(path, options = {}) {
@@ -93,6 +99,9 @@ async function ackMutation(id, status, errorMessage = "") {
 export async function syncOnce() {
   if (!game.user?.isGM) {
     return { skipped: true, reason: "not_gm" };
+  }
+  if (!isAuthorizedSyncUser()) {
+    return { skipped: true, reason: "wrong_sync_user" };
   }
   if (syncInFlight) {
     return { skipped: true, reason: "in_flight" };
@@ -238,7 +247,7 @@ function restartPolling() {
     clearInterval(pollTimerId);
     pollTimerId = null;
   }
-  if (!game.user?.isGM) return;
+  if (!isAuthorizedSyncUser()) return;
   if (!game.settings.get(MODULE_ID, "syncEnabled")) return;
 
   const rawSec = Number(game.settings.get(MODULE_ID, "pollIntervalSec"));
@@ -292,6 +301,16 @@ Hooks.once("init", () => {
     onChange: () => restartPolling(),
   });
 
+  game.settings.register(MODULE_ID, "syncUserName", {
+    name: "Sync User Name",
+    hint: "Leave blank to allow any connected GM to sync, or set to a dedicated GM username (e.g. discord-bridge) so human GM browsers do not poll a cluster-internal bridgeUrl.",
+    scope: "world",
+    config: true,
+    type: String,
+    default: "",
+    onChange: () => restartPolling(),
+  });
+
   game.settings.register(MODULE_ID, "defaultItemType", {
     name: "Default Item Type",
     hint: "Embedded Item type used when granting new items. Leave empty to auto-detect from the active game system.",
@@ -320,6 +339,6 @@ Hooks.once("ready", () => {
     };
   }
 
-  if (!game.user?.isGM) return;
+  if (!isAuthorizedSyncUser()) return;
   restartPolling();
 });

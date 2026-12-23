@@ -52,6 +52,38 @@ func TestFormatAvailableBalancesAccountsForPendingDebits(t *testing.T) {
 	}
 }
 
+// TestFormatProjectedAvailableBalancesShowsSpendableBalanceAndPendingBadge
+// verifies that /shop uses the unified ProjectedSnapshot for display, excludes
+// unconfirmed credits from spendable balance, and only shows the pending sync
+// badge when PendingSyncCount > 0.
+func TestFormatProjectedAvailableBalancesShowsSpendableBalanceAndPendingBadge(t *testing.T) {
+	snap := &vtt.SheetSnapshot{
+		Name:       "Grog",
+		Currencies: map[string]int64{"gold": 100, "silver": 25},
+	}
+
+	synced := formatProjectedAvailableBalances(vtt.ProjectSnapshot(snap, nil))
+	if !strings.Contains(synced, "100 gold") || strings.Contains(synced, "pending VTT sync") {
+		t.Errorf("synced balance = %q, want 100 gold without pending badge", synced)
+	}
+
+	proj := vtt.ProjectSnapshot(snap, []vtt.Mutation{
+		{Kind: vtt.MutationAdjustCurrency, CurrencyKey: "gold", CurrencyDelta: -40, Status: vtt.StatusPending},
+		{Kind: vtt.MutationAdjustCurrency, CurrencyKey: "gold", CurrencyDelta: 20, Status: vtt.StatusPending},
+	})
+	out := formatProjectedAvailableBalances(proj)
+	// Spendable balance excludes the unconfirmed +20 credit (100 - 40 = 60).
+	if !strings.Contains(out, "60 gold") || !strings.Contains(out, "25 silver") {
+		t.Errorf("projected shop balance = %q, want 60 gold and 25 silver", out)
+	}
+	if !strings.Contains(out, "⏳ 2 pending VTT sync") {
+		t.Errorf("projected shop balance missing pending badge: %q", out)
+	}
+	if nilOut := formatProjectedAvailableBalances(nil); !strings.Contains(nilOut, "No synced VTT") {
+		t.Errorf("formatProjectedAvailableBalances(nil) = %q", nilOut)
+	}
+}
+
 // TestShopDiscordLengthAndUTF8Bounds verifies button labels, select option
 // descriptions, embed titles, and UTF-8 category custom_ids stay strictly
 // within Discord API limits.
