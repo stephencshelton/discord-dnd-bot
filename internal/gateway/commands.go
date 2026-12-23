@@ -129,7 +129,11 @@ func allCommandSpecs() []commandSpec {
 			Options: []discord.ApplicationCommandOption{
 				discord.ApplicationCommandOptionSubCommand{
 					Name:        "show",
-					Description: "Show the active campaign's modules, personas, formulas, channels, and approval policies",
+					Description: "Browse the active campaign's configuration pack interactively",
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "export",
+					Description: "Download the active campaign's configuration pack as a JSON file",
 				},
 				discord.ApplicationCommandOptionSubCommand{
 					Name:        "import",

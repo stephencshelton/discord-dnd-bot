@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"runtime/debug"
@@ -240,6 +241,15 @@ func ephemeralFlags(ephemeral bool) discord.MessageFlags {
 // reply sends an immediate text response.
 func (ic *ictx) reply(content string, ephemeral bool) error {
 	return ic.e.CreateMessage(discord.MessageCreate{Content: content, Flags: ephemeralFlags(ephemeral)})
+}
+
+// replyFile sends an immediate response with a single file attachment.
+func (ic *ictx) replyFile(content, filename string, data []byte, ephemeral bool) error {
+	return ic.e.CreateMessage(discord.MessageCreate{
+		Content: content,
+		Files:   []*discord.File{discord.NewFile(filename, "", bytes.NewReader(data))},
+		Flags:   ephemeralFlags(ephemeral),
+	})
 }
 
 // replyLong sends an immediate text response that may exceed Discord's 2000-char

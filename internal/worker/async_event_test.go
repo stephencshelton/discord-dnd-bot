@@ -412,3 +412,91 @@ func TestRunPersonaThreadOutcomeLeadsWithLedgerSummary(t *testing.T) {
 		t.Errorf("fallback summary = %q, want %q", fallback, "Completed Patron Interview (5/5 turns).")
 	}
 }
+
+// TestPersonaThreadCompletionSchedulesAutoArchive verifies that completing a
+// persona_thread event triggers the best-effort 1h auto-archive update on its
+// thread (without failing the job if Discord returns an error), while non-final
+// turns leave the thread's auto-archive duration untouched.
+func TestPersonaThreadCompletionSchedulesAutoArchive(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"Farewell, traveler."},"finish_reason":"stop"}]}`))
+	}))
+	defer srv.Close()
+
+	campID := uuid.New()
+	packJSON := []byte(`{
+		"version": 1,
+		"modules": {"events": true},
+		"personas": {"host": {"name": "The Host", "instructions": "Be terse."}},
+		"events": {
+			"interview": {
+				"label": "Patron Interview",
+				"mode": "persona_thread",
+				"persona_key": "host",
+				"max_turns": 3
+			}
+		}
+	}`)
+	camp := &db.Campaign{ID: campID, Name: "Test", Config: packJSON}
+
+	// Non-final turn must NOT schedule auto-archive.
+	w := newTestWorker()
+	w.cfg.LiteLLM.ChatModel = "test-chat"
+	w.ai = litellm.New(srv.URL, "k", 5*time.Second)
+	var archived []string
+	w.threadAutoArchiver = func(_ context.Context, threadID string) error {
+		archived = append(archived, threadID)
+		return nil
+	}
+	evActive := &db.AsyncEvent{
+		ID:           uuid.New(),
+		CampaignID:   campID,
+		UserID:       "u1",
+		EventTypeKey: "interview",
+		Mode:         string(campaignpack.EventModePersonaThread),
+		Status:       string(asyncevents.StatusActive),
+		ThreadID:     "999888777",
+		TurnCount:    1,
+		MaxTurns:     3,
+		State:        map[string]any{},
+		ExpiresAt:    time.Now().UTC().Add(time.Hour),
+	}
+	raw1, _ := json.Marshal(queue.AsyncEventTurnPayload{EventID: evActive.ID.String(), TurnNumber: 2})
+	if err := w.handleAsyncEventTurnWithStore(context.Background(), &fakeAsyncEventStore{camp: camp, ev: evActive}, raw1); err != nil {
+		t.Fatalf("non-final turn failed: %v", err)
+	}
+	if len(archived) != 0 {
+		t.Fatalf("non-final turn scheduled auto-archive %v, want none", archived)
+	}
+
+	// Final turn schedules auto-archive and succeeds even when the REST update errors.
+	w.threadAutoArchiver = func(_ context.Context, threadID string) error {
+		archived = append(archived, threadID)
+		return errors.New("discord 500")
+	}
+	evFinal := &db.AsyncEvent{
+		ID:           uuid.New(),
+		CampaignID:   campID,
+		UserID:       "u1",
+		EventTypeKey: "interview",
+		Mode:         string(campaignpack.EventModePersonaThread),
+		Status:       string(asyncevents.StatusResolving),
+		ThreadID:     "999888777",
+		TurnCount:    3,
+		MaxTurns:     3,
+		State:        map[string]any{},
+		ExpiresAt:    time.Now().UTC().Add(time.Hour),
+	}
+	finalStore := &fakeAsyncEventStore{camp: camp, ev: evFinal}
+	raw2, _ := json.Marshal(queue.AsyncEventTurnPayload{EventID: evFinal.ID.String(), TurnNumber: 6, Resolve: true})
+	if err := w.handleAsyncEventTurnWithStore(context.Background(), finalStore, raw2); err != nil {
+		t.Fatalf("final turn failed on best-effort auto-archive error: %v", err)
+	}
+	if len(archived) != 1 || archived[0] != "999888777" {
+		t.Fatalf("final turn auto-archived = %v, want [999888777]", archived)
+	}
+	if finalStore.ev.Status != string(asyncevents.StatusCompleted) {
+		t.Errorf("final event status = %q, want completed", finalStore.ev.Status)
+	}
+}

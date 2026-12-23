@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/snowflake/v2"
 	"github.com/google/uuid"
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/asyncevents"
@@ -349,6 +350,7 @@ func (w *Worker) runFormulaScene(
 
 	header := fmt.Sprintf("**%s** — %s\n\n%s\n\n_%s_", spec.Label, mechSummary, narration, formatReceiptFooter(receipt))
 	w.postEventChunks(targetChannel, header)
+	w.scheduleEventThreadAutoArchive(ctx, liveEv.ThreadID)
 	w.postAuditNotice(pack, receipt, spec.Label, liveEv.UserID, mechSummary)
 	return nil
 }
@@ -469,6 +471,7 @@ func (w *Worker) runPersonaThreadTurn(
 
 	msg := fmt.Sprintf("**%s:** %s\n\n_%s_", speaker, reply, formatReceiptFooter(receipt))
 	w.postEventChunks(targetChannel, msg)
+	w.scheduleEventThreadAutoArchive(ctx, liveEv.ThreadID)
 	w.postAuditNotice(pack, receipt, spec.Label, liveEv.UserID, fmt.Sprintf("Completed after %d/%d turns.", displayTurn, liveEv.MaxTurns))
 	return nil
 }
@@ -592,6 +595,38 @@ func (w *Worker) postEventChunks(channelID, content string) {
 			w.log.Warn("post async event message failed", "channel_id", channelID, "err", err)
 			return
 		}
+	}
+}
+
+// scheduleEventThreadAutoArchive lowers a completed event thread's Discord
+// auto-archive duration to 1 hour (best-effort) so players have time to read
+// the closing narration before Discord tucks the thread out of the active
+// sidebar. Never fails the job.
+func (w *Worker) scheduleEventThreadAutoArchive(ctx context.Context, threadID string) {
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return
+	}
+	log := logging.FromContext(ctx, w.log)
+	if w.threadAutoArchiver != nil {
+		if err := w.threadAutoArchiver(ctx, threadID); err != nil {
+			log.Warn("set event thread auto-archive duration failed", "thread_id", threadID, "err", err)
+		}
+		return
+	}
+	if w.discord == nil {
+		return
+	}
+	tid, err := snowflake.Parse(threadID)
+	if err != nil {
+		log.Warn("invalid event thread id for auto-archive", "thread_id", threadID, "err", err)
+		return
+	}
+	oneHour := discord.AutoArchiveDuration1h
+	if _, err := w.discord.UpdateChannel(tid, discord.GuildThreadUpdate{
+		AutoArchiveDuration: &oneHour,
+	}); err != nil {
+		log.Warn("set event thread auto-archive duration failed", "thread_id", threadID, "err", err)
 	}
 }
 

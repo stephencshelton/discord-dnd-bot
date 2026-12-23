@@ -333,6 +333,14 @@ func (g *Gateway) registerDefaultRoutes() {
 		PrefixCustomID(clockComponentPrefix),
 		g.handleClockSelectMenu,
 	)
+	g.router.RegisterSelectMenu(
+		PrefixCustomID(configComponentPrefix),
+		g.handleConfigSelectMenu,
+	)
+	g.router.RegisterButton(
+		PrefixCustomID(configComponentPrefix),
+		g.handleConfigButton,
+	)
 	g.router.RegisterThreadMessage(g.handleEventThreadMessage)
 }
 
