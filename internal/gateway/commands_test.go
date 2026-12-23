@@ -212,6 +212,9 @@ func TestExpectedAutocompleteOptionsAreEnabled(t *testing.T) {
 		{"session", "requeue", "session_id"},
 		{"campaign-config", "toggle-module", "module"},
 		{"campaign-config", "set-approval", "kind"},
+		{"campaign-config", "edit-persona", "key"},
+		{"campaign-config", "edit-event", "key"},
+		{"campaign-config", "edit-event-outcomes", "key"},
 		{"review-session", "", "kind"},
 		{"review-session", "", "session_id"},
 	}

@@ -80,8 +80,9 @@ func (e attachmentHTTPStatusError) Error() string {
 }
 
 // handleCampaignConfig routes /campaign-config subcommands (show, export,
-// import, toggle-module, set-approval). Guild-only; mutating subcommands
-// require Manage Server or Administrator permission.
+// import, toggle-module, set-approval, edit-persona, edit-prompts,
+// edit-broadcast, edit-event, edit-event-outcomes). Guild-only; mutating
+// subcommands require Manage Server or Administrator permission.
 func (g *Gateway) handleCampaignConfig(ctx context.Context, ic *ictx) error {
 	guildID := ic.guildID()
 	if guildID == "" {
@@ -102,6 +103,16 @@ func (g *Gateway) handleCampaignConfig(ctx context.Context, ic *ictx) error {
 		return g.campaignConfigToggleModule(ctx, ic, guildID)
 	case "set-approval":
 		return g.campaignConfigSetApproval(ctx, ic, guildID)
+	case "edit-persona":
+		return g.campaignConfigEditPersona(ctx, ic, guildID)
+	case "edit-prompts":
+		return g.campaignConfigEditPrompts(ctx, ic, guildID)
+	case "edit-broadcast":
+		return g.campaignConfigEditBroadcast(ctx, ic, guildID)
+	case "edit-event":
+		return g.campaignConfigEditEvent(ctx, ic, guildID)
+	case "edit-event-outcomes":
+		return g.campaignConfigEditEventOutcomes(ctx, ic, guildID)
 	}
 	return fmt.Errorf("unknown campaign-config subcommand %q", ic.subcommand())
 }

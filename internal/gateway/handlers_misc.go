@@ -455,12 +455,11 @@ func (g *Gateway) handleAutocomplete(e *events.AutocompleteInteractionCreate) {
 
 	case "campaign-config":
 		if pack := g.autocompleteActivePack(ctx, guildID, userID); pack != nil {
-			switch focused.Name {
-			case "module":
-				candidates = moduleAutocompleteCandidates(pack)
-			case "kind":
-				candidates = approvalKindAutocompleteCandidates(pack, g.proposalRegistry())
+			sub := ""
+			if data.SubCommandName != nil {
+				sub = *data.SubCommandName
 			}
+			candidates = campaignConfigAutocompleteCandidates(pack, g.proposalRegistry(), sub, focused.Name)
 		}
 	}
 
@@ -654,6 +653,23 @@ func sessionAutocompleteCandidates(sessions []db.Session) []autocompleteCandidat
 		out = append(out, autocompleteCandidate{Name: label, Value: s.ID.String()})
 	}
 	return out
+}
+
+func campaignConfigAutocompleteCandidates(pack *campaignpack.Pack, reg *proposals.Registry, subcommand, focusedName string) []autocompleteCandidate {
+	switch focusedName {
+	case "module":
+		return moduleAutocompleteCandidates(pack)
+	case "kind":
+		return approvalKindAutocompleteCandidates(pack, reg)
+	case "key":
+		switch subcommand {
+		case "edit-persona":
+			return personaAutocompleteCandidates(pack)
+		case "edit-event", "edit-event-outcomes":
+			return eventTypeAutocompleteCandidates(pack, true)
+		}
+	}
+	return nil
 }
 
 func moduleAutocompleteCandidates(pack *campaignpack.Pack) []autocompleteCandidate {
