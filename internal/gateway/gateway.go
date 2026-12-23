@@ -32,6 +32,7 @@ import (
 	"github.com/stephencshelton/discord-dnd-bot/internal/proposals"
 	"github.com/stephencshelton/discord-dnd-bot/internal/queue"
 	"github.com/stephencshelton/discord-dnd-bot/internal/storage"
+	"github.com/stephencshelton/discord-dnd-bot/internal/worker"
 )
 
 // Gateway is the Discord service.
@@ -47,6 +48,9 @@ type Gateway struct {
 	router        *eventRouter
 	proposals     *proposals.Registry
 	dropDrafts    *dropDraftStore
+	interactive   interactiveTurnRunner
+	turns         *interactivePool
+	fallbackQueue interactiveJobEnqueuer
 	appID         snowflake.ID
 	allowedGuilds map[string]struct{}
 	isGuildMember func(guildID, userID string) bool
@@ -129,6 +133,10 @@ func New(cfg *config.Config, log *slog.Logger, store *db.Store, q *queue.Queue, 
 		return nil, fmt.Errorf("create discord client: %w", err)
 	}
 	g.client = client
+	g.turns = newInteractivePool(maxConcurrentInteractiveTurns, g.sendChannelTyping)
+	if store != nil && ai != nil {
+		g.interactive = worker.NewInteractiveRunner(cfg, log, store, ai, client.Rest)
+	}
 	g.isGuildMember = func(guildID, userID string) bool {
 		gid, err1 := snowflake.Parse(guildID)
 		uid, err2 := snowflake.Parse(userID)
@@ -198,6 +206,9 @@ func (g *Gateway) Open(ctx context.Context) error {
 // Close disconnects cleanly.
 func (g *Gateway) Close() error {
 	g.voice.stopAll()
+	// Drain in-flight interactive turns before closing the Discord REST client
+	// so replies in progress can still be posted to Discord.
+	g.turns.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	g.client.Close(ctx)

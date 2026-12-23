@@ -466,12 +466,13 @@ worker:
     maxReplicas: 5
     targetCPUUtilizationPercentage: 70
   # Event-driven autoscaling via KEDA (https://keda.sh), scaling directly on the
-  # Redis job-queue backlog. Because ALL worker jobs (transcribe/art/reindex) are
-  # enqueued onto a single Redis list, an empty list means there is genuinely
-  # nothing to do, so the worker can safely scale to ZERO. KEDA activates the
-  # first replica when the list length is STRICTLY GREATER THAN activationListLength
-  # (so 0 => a single queued job activates), then targets listLength jobs per
-  # replica. Requires the KEDA operator installed cluster-wide.
+  # Redis job-queue backlog (both the general "discord-dnd-bot:jobs" list and
+  # the dedicated "discord-dnd-bot:jobs:transcribe" list, plus their in-flight
+  # ":processing" lists). When all lists are empty there is genuinely nothing to
+  # do, so the worker can safely scale to ZERO. KEDA activates the first replica
+  # when a list length is STRICTLY GREATER THAN activationListLength (so 0 => a
+  # single queued job activates), then targets listLength jobs per replica.
+  # Requires the KEDA operator installed cluster-wide.
   keda:
     enabled: true
     minReplicaCount: 0
@@ -591,8 +592,9 @@ stt:
   # Event-driven autoscaling via KEDA.
   #
   # STT is not the Redis consumer itself; the worker invokes STT while
-  # processing queued transcription jobs. Queue depth therefore remains
-  # the activation signal.
+  # processing queued transcription jobs. STT watches ONLY the dedicated
+  # "discord-dnd-bot:jobs:transcribe" (and ":transcribe:processing") lists so
+  # general background jobs never provision an expensive GPU node.
   #
   # Scaling to zero also allows the GPU NodePool to eventually consolidate
   # the expensive GPU node completely away.

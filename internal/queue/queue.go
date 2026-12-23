@@ -41,8 +41,9 @@ const (
 	// or updated; a delete removes the embedding directly (no AI call needed).
 	JobEmbedCanon JobType = "embed_canon"
 	// JobAsyncEventTurn: resolve a between-session formula_scene narration or
-	// one turn of a turn-bounded persona_thread (#47). Always runs in the worker
-	// so the gateway never blocks on slow LLM calls.
+	// one turn of a turn-bounded persona_thread (#47). Runs in-process on the
+	// gateway's bounded interactive pool by default; Redis + worker serve as
+	// the overflow, transient-retry, and rolling-deploy fallback path.
 	JobAsyncEventTurn JobType = "async_event_turn"
 	// JobWorldTick: advance one off-screen campaign front/group (#50). Runs
 	// deterministically first and summarizes via LLM in the worker so the
@@ -53,7 +54,9 @@ const (
 	// publishing to Discord + optional outbound webhook idempotently per window.
 	JobGenerateBroadcast JobType = "generate_broadcast"
 	// JobCopilotTurn: execute one conversational /copilot tool-calling turn
-	// (#105) in the worker so the gateway never blocks on slow LLM tool loops.
+	// (#105). Runs in-process on the gateway's bounded interactive pool by
+	// default; Redis + worker serve as the overflow, transient-retry, and
+	// rolling-deploy fallback path.
 	JobCopilotTurn JobType = "copilot_turn"
 )
 
@@ -74,6 +77,22 @@ type Job struct {
 	// processing list (set by Dequeue). Ack/Requeue use it to LREM the precise
 	// element. Not serialized — it's transient in-process bookkeeping.
 	raw string `json:"-"`
+	// processingKey records the exact processing list Dequeue moved this job
+	// onto (general vs transcribe). Recording the actual list prevents a
+	// rolling-deploy leak where a legacy JobTranscribeSession dequeued from
+	// discord-dnd-bot:jobs lands on discord-dnd-bot:jobs:processing and would
+	// otherwise be acked against discord-dnd-bot:jobs:transcribe:processing.
+	processingKey string `json:"-"`
+}
+
+func (j *Job) ackProcessingKey() string {
+	if j != nil && j.processingKey != "" {
+		return j.processingKey
+	}
+	if j == nil {
+		return processingKey
+	}
+	return processingKeyFor(j.Type)
 }
 
 // TranscribeSessionPayload carries the session to process.
@@ -165,16 +184,61 @@ type CopilotTurnPayload struct {
 }
 
 const (
-	// queueKey is the main pending-jobs list (LPUSH to enqueue, the tail is
-	// consumed oldest-first).
+	// queueKey is the main pending-jobs list for general worker jobs (LPUSH to
+	// enqueue, the tail is consumed oldest-first).
 	queueKey = "discord-dnd-bot:jobs"
-	// processingKey holds jobs a worker has dequeued but not yet finished. A job
-	// is atomically moved here by Dequeue (BRPOPLPUSH) and removed by Ack once it
-	// completes (success or terminal drop). This is the "reliable queue" pattern:
-	// if a worker is hard-killed mid-job, the job survives here and the reaper
-	// returns it to the main queue, so a job is never silently lost.
+	// transcribeQueueKey is the dedicated pending-jobs list for voice
+	// transcription (JobTranscribeSession). Isolating transcription onto its own
+	// list lets KEDA scale the GPU STT deployment strictly on voice-transcription
+	// demand without waking a GPU node for art, embedding, or state extraction.
+	transcribeQueueKey = queueKey + ":transcribe"
+	// processingKey holds general jobs a worker has dequeued but not yet
+	// finished. A job is atomically moved here by Dequeue (RPOPLPUSH/BRPOPLPUSH)
+	// and removed by Ack once it completes (success or terminal drop). This is
+	// the "reliable queue" pattern: if a worker is hard-killed mid-job, the job
+	// survives here and the reaper returns it to the general queue, so a job is
+	// never silently lost.
 	processingKey = "discord-dnd-bot:jobs:processing"
+	// transcribeProcessingKey holds in-flight JobTranscribeSession jobs. Keeping
+	// transcribe in-flight bookkeeping separate from general processingKey lets
+	// KEDA keep the GPU STT deployment alive during long transcriptions without
+	// ever waking STT for non-transcription jobs.
+	transcribeProcessingKey = transcribeQueueKey + ":processing"
+
+	// dequeuePollSlice bounds each blocking BRPOPLPUSH slice when Dequeue waits
+	// across both the transcribe and general lists. Redis BRPOPLPUSH takes
+	// whole seconds and go-redis/v9 warns and rounds up any non-zero timeout
+	// below 1s, so 1s is the minimum clean blocking slice.
+	dequeuePollSlice = time.Second
 )
+
+// ListKey returns the Redis list key used for general pending jobs.
+func ListKey() string { return queueKey }
+
+// TranscribeListKey returns the dedicated Redis list key used for
+// JobTranscribeSession jobs (watched by KEDA for GPU STT autoscaling).
+func TranscribeListKey() string { return transcribeQueueKey }
+
+// ProcessingListKey returns the Redis list key holding in-flight general jobs.
+func ProcessingListKey() string { return processingKey }
+
+// TranscribeProcessingListKey returns the Redis list key holding in-flight
+// JobTranscribeSession jobs.
+func TranscribeProcessingListKey() string { return transcribeProcessingKey }
+
+func queueKeyFor(jobType JobType) string {
+	if jobType == JobTranscribeSession {
+		return transcribeQueueKey
+	}
+	return queueKey
+}
+
+func processingKeyFor(jobType JobType) string {
+	if jobType == JobTranscribeSession {
+		return transcribeProcessingKey
+	}
+	return processingKey
+}
 
 // ErrPermanent wraps a job failure that must NOT be retried — the input is
 // fundamentally bad (unparseable payload, missing session, no audio captured,
@@ -198,9 +262,25 @@ func Permanent(err error) error {
 // non-retryable failure.
 func IsPermanent(err error) bool { return errors.Is(err, ErrPermanent) }
 
+// redisBackend is the narrow subset of *redis.Client used by Queue. Abstracting
+// it lets pure-Go unit tests verify transcribe vs general routing, priority
+// dequeue, requeue, ack, depth, and orphan reaping without a live Redis server.
+type redisBackend interface {
+	Ping(ctx context.Context) *redis.StatusCmd
+	Close() error
+	LLen(ctx context.Context, key string) *redis.IntCmd
+	LPush(ctx context.Context, key string, values ...any) *redis.IntCmd
+	LRem(ctx context.Context, key string, count int64, value any) *redis.IntCmd
+	RPopLPush(ctx context.Context, source, destination string) *redis.StringCmd
+	BRPopLPush(ctx context.Context, source, destination string, timeout time.Duration) *redis.StringCmd
+	Del(ctx context.Context, keys ...string) *redis.IntCmd
+}
+
+var _ redisBackend = (*redis.Client)(nil)
+
 // Queue wraps a Redis client.
 type Queue struct {
-	rdb *redis.Client
+	rdb redisBackend
 }
 
 // New connects to Redis.
@@ -212,32 +292,41 @@ func New(cfg config.RedisConfig) *Queue {
 	})}
 }
 
+// newWithBackend builds a Queue backed by a test double.
+func newWithBackend(rdb redisBackend) *Queue {
+	return &Queue{rdb: rdb}
+}
+
 // Ping verifies connectivity (used by health checks).
 func (q *Queue) Ping(ctx context.Context) error { return q.rdb.Ping(ctx).Err() }
 
 // Close releases the client.
 func (q *Queue) Close() error { return q.rdb.Close() }
 
-// Depth returns the number of jobs currently OUTSTANDING — pending plus
-// in-flight (on the processing list). Used to export a backlog gauge for
-// dashboards and autoscaling. Counting in-flight jobs matters: a long-running
-// job leaves the pending list the instant it's dequeued, so pending-only depth
-// would read zero while work is still happening and mislead scale-down.
+// Depth returns the number of jobs currently OUTSTANDING across both the
+// general and transcribe queues — pending plus in-flight (on their respective
+// processing lists). Used to export a backlog gauge for dashboards and
+// autoscaling. Counting in-flight jobs matters: a long-running job leaves the
+// pending list the instant it's dequeued, so pending-only depth would read zero
+// while work is still happening and mislead scale-down.
 func (q *Queue) Depth(ctx context.Context) (int64, error) {
-	pending, err := q.rdb.LLen(ctx, queueKey).Result()
-	if err != nil {
-		return 0, err
+	var total int64
+	for _, key := range []string{queueKey, transcribeQueueKey, processingKey, transcribeProcessingKey} {
+		n, err := q.rdb.LLen(ctx, key).Result()
+		if err != nil {
+			return 0, err
+		}
+		total += n
 	}
-	inflight, err := q.rdb.LLen(ctx, processingKey).Result()
-	if err != nil {
-		return 0, err
-	}
-	return pending + inflight, nil
+	return total, nil
 }
 
 // Enqueue pushes a typed job. The gateway calls this; it returns immediately.
-// A correlation ID (from ctx, if present) is stamped onto the job so the
-// resulting worker processing can be traced back to the originating request.
+// JobTranscribeSession is automatically routed to the dedicated transcribe list
+// so GPU STT autoscaling only triggers on voice transcription work; all other
+// job types go to the general list. A correlation ID (from ctx, if present) is
+// stamped onto the job so the resulting worker processing can be traced back to
+// the originating request.
 func (q *Queue) Enqueue(ctx context.Context, jobType JobType, payload any) error {
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -251,7 +340,7 @@ func (q *Queue) Enqueue(ctx context.Context, jobType JobType, payload any) error
 	if err != nil {
 		return err
 	}
-	if err := q.rdb.LPush(ctx, queueKey, body).Err(); err != nil {
+	if err := q.rdb.LPush(ctx, queueKeyFor(jobType), body).Err(); err != nil {
 		metrics.ComponentError("redis", "enqueue")
 		return err
 	}
@@ -259,16 +348,17 @@ func (q *Queue) Enqueue(ctx context.Context, jobType JobType, payload any) error
 	return nil
 }
 
-// Requeue returns a previously-dequeued job to the pending queue with its
-// Attempt counter incremented, so a transient failure can be retried. It also
-// removes the job's in-flight copy from the processing list (the reliable-queue
-// bookkeeping), so the job exists in exactly one place afterward. The job goes
-// to the head (LPush) so it's picked up again promptly.
+// Requeue returns a previously-dequeued job to its matching pending queue
+// (transcribe vs general) with its Attempt counter incremented, so a transient
+// failure can be retried. It also removes the job's in-flight copy from its
+// processing list (the reliable-queue bookkeeping), so the job exists in
+// exactly one place afterward. The job goes to the head (LPush) so it's picked
+// up again promptly.
 func (q *Queue) Requeue(ctx context.Context, job *Job) error {
 	// Remove the in-flight copy first (best-effort; if this fails the reaper
 	// would eventually re-queue the same job, which retry logic tolerates).
 	if job.raw != "" {
-		if err := q.rdb.LRem(ctx, processingKey, 1, job.raw).Err(); err != nil {
+		if err := q.rdb.LRem(ctx, job.ackProcessingKey(), 1, job.raw).Err(); err != nil {
 			metrics.ComponentError("redis", "requeue_ack")
 		}
 	}
@@ -277,7 +367,7 @@ func (q *Queue) Requeue(ctx context.Context, job *Job) error {
 	if err != nil {
 		return err
 	}
-	if err := q.rdb.LPush(ctx, queueKey, body).Err(); err != nil {
+	if err := q.rdb.LPush(ctx, queueKeyFor(job.Type), body).Err(); err != nil {
 		metrics.ComponentError("redis", "requeue")
 		return err
 	}
@@ -285,7 +375,7 @@ func (q *Queue) Requeue(ctx context.Context, job *Job) error {
 	return nil
 }
 
-// Ack removes a finished job's in-flight copy from the processing list. It MUST
+// Ack removes a finished job's in-flight copy from its processing list. It MUST
 // be called once a job reaches a terminal state (success, or a permanent/
 // exhausted-retries drop) so the reliable queue doesn't later re-run it via the
 // reaper. Idempotent and best-effort: a job with no recorded raw body (e.g. an
@@ -294,48 +384,112 @@ func (q *Queue) Ack(ctx context.Context, job *Job) error {
 	if job == nil || job.raw == "" {
 		return nil
 	}
-	if err := q.rdb.LRem(ctx, processingKey, 1, job.raw).Err(); err != nil {
+	if err := q.rdb.LRem(ctx, job.ackProcessingKey(), 1, job.raw).Err(); err != nil {
 		metrics.ComponentError("redis", "ack")
 		return err
 	}
 	return nil
 }
 
-// Dequeue blocks up to timeout for the next job, atomically moving it from the
-// pending queue to the processing list (BRPOPLPUSH). The job stays on the
-// processing list — visible to Depth and recoverable by the reaper — until the
-// worker calls Ack (done) or Requeue (retry). Returns (nil, nil) on timeout.
+// Dequeue blocks up to timeout for the next job, atomically moving it from its
+// pending queue to its matching processing list (RPOPLPUSH/BRPOPLPUSH). It
+// checks the dedicated transcribe list first (non-blocking) so voice
+// transcription is never starved behind background jobs, then checks the
+// general list, and if both are empty polls both in short blocking slices until
+// timeout or ctx cancellation. The job stays on its processing list — visible
+// to Depth and recoverable by the reaper — until the worker calls Ack (done) or
+// Requeue (retry). Returns (nil, nil) on timeout.
 func (q *Queue) Dequeue(ctx context.Context, timeout time.Duration) (*Job, error) {
-	body, err := q.rdb.BRPopLPush(ctx, queueKey, processingKey, timeout).Result()
+	// Fast non-blocking pass: always prefer transcribe over general so voice
+	// transcription is not starved behind background work.
+	if job, ok, err := q.tryPop(ctx, transcribeQueueKey, transcribeProcessingKey); ok || err != nil {
+		return job, err
+	}
+	if job, ok, err := q.tryPop(ctx, queueKey, processingKey); ok || err != nil {
+		return job, err
+	}
+	if timeout <= 0 {
+		return nil, nil
+	}
+
+	deadline := time.Now().Add(timeout)
+	// Alternate short blocking waits between transcribe and general so a job
+	// arriving on either list wakes the worker promptly without starving the
+	// other list.
+	pairs := [][2]string{
+		{transcribeQueueKey, transcribeProcessingKey},
+		{queueKey, processingKey},
+	}
+	for idx := 0; ; idx = (idx + 1) % len(pairs) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		rem := time.Until(deadline)
+		if rem < dequeuePollSlice {
+			// Avoid calling BRPopLPush with a sub-second timeout (go-redis/v9
+			// logs a warning and rounds up to 1s). Do one final non-blocking
+			// check on both lists before returning timeout.
+			if job, ok, err := q.tryPop(ctx, transcribeQueueKey, transcribeProcessingKey); ok || err != nil {
+				return job, err
+			}
+			if job, ok, err := q.tryPop(ctx, queueKey, processingKey); ok || err != nil {
+				return job, err
+			}
+			return nil, nil
+		}
+		src, dst := pairs[idx][0], pairs[idx][1]
+		body, err := q.rdb.BRPopLPush(ctx, src, dst, dequeuePollSlice).Result()
+		if err == redis.Nil {
+			continue
+		}
+		if err != nil {
+			// A cancelled context during shutdown is expected, not an error worth
+			// counting as a component failure.
+			if ctx.Err() == nil {
+				metrics.ComponentError("redis", "dequeue")
+			}
+			return nil, err
+		}
+		return q.decodeDequeued(ctx, dst, body)
+	}
+}
+
+func (q *Queue) tryPop(ctx context.Context, src, dst string) (*Job, bool, error) {
+	body, err := q.rdb.RPopLPush(ctx, src, dst).Result()
 	if err == redis.Nil {
-		return nil, nil // timed out, no job
+		return nil, false, nil
 	}
 	if err != nil {
-		// A cancelled context during shutdown is expected, not an error worth
-		// counting as a component failure.
 		if ctx.Err() == nil {
 			metrics.ComponentError("redis", "dequeue")
 		}
-		return nil, err
+		return nil, false, err
 	}
+	job, err := q.decodeDequeued(ctx, dst, body)
+	return job, true, err
+}
+
+func (q *Queue) decodeDequeued(ctx context.Context, procKey, body string) (*Job, error) {
 	var job Job
 	if err := json.Unmarshal([]byte(body), &job); err != nil {
 		metrics.ComponentError("redis", "dequeue_decode")
 		// Remove the un-decodable element so it doesn't wedge the processing list.
-		_ = q.rdb.LRem(ctx, processingKey, 1, body).Err()
+		_ = q.rdb.LRem(ctx, procKey, 1, body).Err()
 		return nil, err
 	}
 	job.raw = body // remember the exact bytes so Ack/Requeue can LREM this element
+	job.processingKey = procKey
 	return &job, nil
 }
 
-// ReapOrphans returns every job left on the processing list to the pending
-// queue. A job lands there when a worker dies mid-processing (hard kill, node
-// loss) without Ack/Requeue. Because the worker fleet is small (default max 1
-// replica) and drains in-flight jobs on graceful shutdown, anything still on the
-// processing list at reap time is genuinely orphaned, so moving it all back to
-// pending is safe and recovers otherwise-lost work. Call on worker startup (and
-// optionally periodically). Returns how many jobs were recovered.
+// ReapOrphans returns every job left on both processing lists (general and
+// transcribe) to their corresponding pending queues. A job lands there when a
+// worker dies mid-processing (hard kill, node loss) without Ack/Requeue.
+// Because the worker fleet is small (default max 1 replica) and drains
+// in-flight jobs on graceful shutdown, anything still on a processing list at
+// reap time is genuinely orphaned, so moving it all back to pending is safe and
+// recovers otherwise-lost work. Call on worker startup (and optionally
+// periodically). Returns how many jobs were recovered.
 //
 // NOTE: with multiple concurrently-running workers this would also re-queue
 // jobs another worker is actively processing; that's acceptable only because
@@ -344,18 +498,26 @@ func (q *Queue) Dequeue(ctx context.Context, timeout time.Duration) (*Job, error
 // on replicas, switch to a per-job visibility-timeout reaper instead.
 func (q *Queue) ReapOrphans(ctx context.Context) (int, error) {
 	recovered := 0
-	for {
-		// Atomically move one element from processing back to the pending head.
-		body, err := q.rdb.RPopLPush(ctx, processingKey, queueKey).Result()
-		if err == redis.Nil {
-			return recovered, nil // processing list drained
-		}
-		if err != nil {
-			metrics.ComponentError("redis", "reap")
-			return recovered, err
-		}
-		recovered++
-		metrics.JobsRetried.WithLabelValues("reaped").Inc()
-		_ = body
+	pairs := [][2]string{
+		{transcribeProcessingKey, transcribeQueueKey},
+		{processingKey, queueKey},
 	}
+	for _, pair := range pairs {
+		src, dst := pair[0], pair[1]
+		for {
+			// Atomically move one element from processing back to its pending head.
+			body, err := q.rdb.RPopLPush(ctx, src, dst).Result()
+			if err == redis.Nil {
+				break // processing list drained
+			}
+			if err != nil {
+				metrics.ComponentError("redis", "reap")
+				return recovered, err
+			}
+			recovered++
+			metrics.JobsRetried.WithLabelValues("reaped").Inc()
+			_ = body
+		}
+	}
+	return recovered, nil
 }

@@ -511,18 +511,25 @@ func (g *Gateway) handleCopilotDMMessage(ctx context.Context, e *events.MessageC
 }
 
 func (g *Gateway) handleCopilotIncoming(ctx context.Context, e *events.MessageCreate) bool {
-	if g.store == nil || g.queue == nil || e == nil {
+	if g.store == nil || (!g.canRunInteractive() && g.queue == nil) || e == nil {
 		return false
 	}
-	sendTyping := func() {
-		if e.Client() != nil {
-			_ = e.Client().Rest.SendTyping(e.ChannelID)
+	var sendTyping func()
+	// When running in-process, dispatchCopilotTurn starts the 8s typing
+	// heartbeat immediately, so we skip the one-shot SendTyping here to avoid
+	// duplicate t=0 typing requests. Keep the one-shot indicator when falling
+	// back directly to the Redis queue.
+	if !g.canRunInteractive() {
+		sendTyping = func() {
+			if e.Client() != nil {
+				_ = e.Client().Rest.SendTyping(e.ChannelID)
+			}
 		}
 	}
 	return handleCopilotMessageCore(
 		ctx,
 		g.store,
-		g.queue,
+		copilotTurnDispatcher{g: g},
 		g.allowsGuild,
 		sendTyping,
 		e.ChannelID.String(),
@@ -531,6 +538,18 @@ func (g *Gateway) handleCopilotIncoming(ctx context.Context, e *events.MessageCr
 		e.Message.Content,
 		logging.FromContext(ctx, g.logger()),
 	)
+}
+
+type copilotTurnDispatcher struct {
+	g *Gateway
+}
+
+func (d copilotTurnDispatcher) Enqueue(ctx context.Context, _ queue.JobType, payload any) error {
+	p, ok := payload.(queue.CopilotTurnPayload)
+	if !ok {
+		return fmt.Errorf("unexpected copilot turn payload type %T", payload)
+	}
+	return d.g.dispatchCopilotTurn(ctx, p)
 }
 
 type copilotLogger interface {
