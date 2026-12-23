@@ -217,6 +217,7 @@ func TestExpectedAutocompleteOptionsAreEnabled(t *testing.T) {
 		{"campaign-config", "edit-event-outcomes", "key"},
 		{"review-session", "", "kind"},
 		{"review-session", "", "session_id"},
+		{"copilot", "start", "persona"},
 	}
 	for _, tc := range wantAutocomplete {
 		opt := findStrOpt(tc.cmd, tc.sub, tc.opt)

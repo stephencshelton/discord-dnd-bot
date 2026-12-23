@@ -82,6 +82,7 @@ func TestRegisterDefaultHandlersCoversAllJobTypes(t *testing.T) {
 		queue.JobAsyncEventTurn,
 		queue.JobWorldTick,
 		queue.JobGenerateBroadcast,
+		queue.JobCopilotTurn,
 	}
 	for _, jt := range wantTypes {
 		if _, ok := w.handlers[jt]; !ok {
@@ -200,6 +201,7 @@ func TestWorkerJobTimeoutSelection(t *testing.T) {
 		queue.JobAsyncEventTurn,
 		queue.JobWorldTick,
 		queue.JobGenerateBroadcast,
+		queue.JobCopilotTurn,
 	} {
 		if got := w.jobTimeout(jt); got != 30*time.Second {
 			t.Errorf("jobTimeout(%q) = %v, want 30s", jt, got)

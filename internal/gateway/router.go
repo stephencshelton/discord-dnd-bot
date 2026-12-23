@@ -345,7 +345,12 @@ func (g *Gateway) registerDefaultRoutes() {
 		PrefixCustomID(configEditModalPrefix),
 		g.handleConfigEditModalSubmit,
 	)
+	g.router.RegisterButton(
+		PrefixCustomID(copilotComponentPrefix),
+		g.handleCopilotButton,
+	)
 	g.router.RegisterThreadMessage(g.handleEventThreadMessage)
+	g.router.RegisterThreadMessage(g.handleCopilotThreadMessage)
 }
 
 func (g *Gateway) logger() *slog.Logger {

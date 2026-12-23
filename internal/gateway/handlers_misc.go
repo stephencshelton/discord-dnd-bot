@@ -440,6 +440,13 @@ func (g *Gateway) handleAutocomplete(e *events.AutocompleteInteractionCreate) {
 			}
 		}
 
+	case "copilot":
+		if focused.Name == "persona" {
+			if pack := g.autocompleteActivePack(ctx, guildID, userID); pack != nil {
+				candidates = personaAutocompleteCandidates(pack)
+			}
+		}
+
 	case "session":
 		if focused.Name == "session_id" {
 			if camp := g.autocompleteActiveCampaign(ctx, guildID, userID); camp != nil {

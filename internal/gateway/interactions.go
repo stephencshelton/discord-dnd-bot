@@ -616,6 +616,8 @@ func (g *Gateway) routeCommand(ic *ictx) {
 		err = g.handleDrop(ctx, ic)
 	case "broadcast":
 		err = g.handleBroadcast(ctx, ic)
+	case "copilot":
+		err = g.handleCopilot(ctx, ic)
 	case "character":
 		err = g.handleCharacter(ctx, ic)
 	case "world":

@@ -1,0 +1,331 @@
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/disgoorg/disgo/discord"
+	"github.com/google/uuid"
+
+	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
+	"github.com/stephencshelton/discord-dnd-bot/internal/copilot"
+	"github.com/stephencshelton/discord-dnd-bot/internal/db"
+	"github.com/stephencshelton/discord-dnd-bot/internal/discordfmt"
+	"github.com/stephencshelton/discord-dnd-bot/internal/litellm"
+	"github.com/stephencshelton/discord-dnd-bot/internal/logging"
+	"github.com/stephencshelton/discord-dnd-bot/internal/prompts"
+	"github.com/stephencshelton/discord-dnd-bot/internal/queue"
+)
+
+const (
+	// copilotAutoResetFooter is appended to the Discord reply when the gateway
+	// automatically advanced context_reset_seq after IdleResetTTL elapsed.
+	copilotAutoResetFooter = "\n\n_↻ Started a fresh context window after idle timeout._"
+
+	// copilotTruncatedNotice mirrors the gateway's markTruncated cue when a
+	// model reply hits max_tokens so the user knows the response was cut short.
+	copilotTruncatedNotice = "\n\n*(Response hit the output token limit and may be incomplete.)*"
+
+	// copilotEmptyReplyFallback guarantees Discord never rejects an empty
+	// message create if a model emits neither content nor tool calls.
+	copilotEmptyReplyFallback = "I couldn't produce a reply for that request. Please try rephrasing."
+)
+
+// copilotStore is the narrow persistence interface needed by handleCopilotTurn.
+// *db.Store satisfies it directly; unit tests inject an in-memory fake.
+type copilotStore interface {
+	copilot.Store
+	GetCopilotSession(ctx context.Context, id uuid.UUID) (*db.CopilotSession, error)
+	LoadRecentCopilotTurns(ctx context.Context, sessionID uuid.UUID, afterResetSeq, limit int) ([]db.CopilotTurn, error)
+	RecordCopilotTurn(ctx context.Context, turn db.CopilotTurn) error
+}
+
+var _ copilotStore = (*db.Store)(nil)
+
+// copilotChatClient is the narrow AI interface needed by the copilot loop.
+// *litellm.Client satisfies it directly; unit tests inject a deterministic fake.
+type copilotChatClient interface {
+	ChatWithTools(ctx context.Context, model string, msgs []litellm.Message, tools []litellm.Tool, maxTokens int) (litellm.ChatResult, error)
+}
+
+var _ copilotChatClient = (*litellm.Client)(nil)
+
+func (w *Worker) handleCopilotTurn(ctx context.Context, raw json.RawMessage) error {
+	return w.handleCopilotTurnWithDeps(ctx, w.store, w.ai, w.postCopilotMarkdown, raw)
+}
+
+func (w *Worker) postCopilotMarkdown(channelID, content string) error {
+	for _, chunk := range discordfmt.ChunkMarkdown(content, discordfmt.ChunkLimit) {
+		if err := w.sendMessage(channelID, discord.NewMessageCreate().WithContent(chunk)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *Worker) handleCopilotTurnWithDeps(
+	ctx context.Context,
+	store copilotStore,
+	ai copilotChatClient,
+	postFn func(channelID, content string) error,
+	raw json.RawMessage,
+) error {
+	log := logging.FromContext(ctx, w.log)
+
+	var p queue.CopilotTurnPayload
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return queue.Permanent(fmt.Errorf("decode copilot_turn payload: %w", err))
+	}
+	if p.SessionID == uuid.Nil {
+		return queue.Permanent(fmt.Errorf("invalid copilot_turn payload: missing session_id"))
+	}
+	if p.TurnSeq < 1 {
+		return queue.Permanent(fmt.Errorf("invalid copilot_turn payload: turn_seq %d < 1", p.TurnSeq))
+	}
+	channelID := strings.TrimSpace(p.ChannelID)
+	if channelID == "" {
+		return queue.Permanent(fmt.Errorf("invalid copilot_turn payload: missing channel_id"))
+	}
+
+	sess, err := store.GetCopilotSession(ctx, p.SessionID)
+	if errors.Is(err, db.ErrNotFound) || sess == nil {
+		log.Info("copilot session missing; skipping job", "session_id", p.SessionID)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("load copilot session %s: %w", p.SessionID, err)
+	}
+	if sess.Status != db.CopilotSessionActive {
+		log.Info("copilot session not active; skipping job", "session_id", sess.ID, "status", sess.Status)
+		return nil
+	}
+	// Guard against stale or redelivered jobs whose turn predates a manual or
+	// idle context reset: LoadRecentCopilotTurns only loads turn_seq >
+	// context_reset_seq, so without this check a redelivered pre-reset job
+	// would bypass the assistant-row idempotency check and re-run the model.
+	if p.TurnSeq <= sess.ContextResetSeq {
+		log.Info("copilot turn predates context reset; skipping stale job",
+			"session_id", sess.ID, "turn_seq", p.TurnSeq, "context_reset_seq", sess.ContextResetSeq)
+		return nil
+	}
+
+	role := copilot.Role(sess.Role)
+	if !copilot.ValidRole(role) {
+		return queue.Permanent(fmt.Errorf("copilot session %s has invalid role %q", sess.ID, sess.Role))
+	}
+
+	rawTurns, err := store.LoadRecentCopilotTurns(ctx, sess.ID, sess.ContextResetSeq, copilot.MaxHistoryTurns)
+	if err != nil {
+		return fmt.Errorf("load copilot turns for session %s: %w", sess.ID, err)
+	}
+
+	// Exclude any turns newer than p.TurnSeq so rapid back-to-back messages
+	// cannot cause an earlier job (Turn N) to see or answer Turn N+1 prematurely.
+	turns := make([]db.CopilotTurn, 0, len(rawTurns))
+	hasUserTurn := false
+	for _, t := range rawTurns {
+		if t.TurnSeq > p.TurnSeq {
+			continue
+		}
+		// Idempotency guard: if an assistant reply for this exact turn_seq was
+		// already persisted (e.g. worker crashed after RecordCopilotTurn or job
+		// was redelivered), return nil without calling the model or posting.
+		if t.TurnSeq == p.TurnSeq && t.Role == db.CopilotTurnRoleAssistant {
+			log.Info("copilot turn already answered; skipping duplicate job",
+				"session_id", sess.ID, "turn_seq", p.TurnSeq)
+			return nil
+		}
+		if t.TurnSeq == p.TurnSeq && t.Role == db.CopilotTurnRoleUser {
+			hasUserTurn = true
+		}
+		turns = append(turns, t)
+	}
+	if !hasUserTurn {
+		log.Info("copilot user turn missing for turn_seq; skipping job",
+			"session_id", sess.ID, "turn_seq", p.TurnSeq)
+		return nil
+	}
+
+	camp, err := store.GetCampaign(ctx, sess.CampaignID)
+	if errors.Is(err, db.ErrNotFound) || camp == nil {
+		return queue.Permanent(fmt.Errorf("campaign %s not found for copilot session %s", sess.CampaignID, sess.ID))
+	}
+	if err != nil {
+		return fmt.Errorf("load campaign %s: %w", sess.CampaignID, err)
+	}
+
+	pack, err := campaignpack.Parse(camp.Config)
+	if err != nil {
+		log.Warn("parse campaign pack for copilot turn; using empty pack", "campaign", camp.ID, "err", err)
+		pack = &campaignpack.Pack{}
+	}
+
+	sysPrompt := buildCopilotSystemPrompt(camp, pack, role, sess.PersonaKey)
+	msgs := buildCopilotMessages(sysPrompt, turns)
+
+	reg := copilot.NewReadOnlyRegistry(store, nil)
+	tools := reg.ToolsFor(role)
+	execCtx := copilot.ExecContext{
+		CampaignID:  sess.CampaignID,
+		GuildID:     sess.GuildID,
+		ActorUserID: sess.UserID,
+		Role:        role,
+		SessionID:   sess.ID,
+	}
+
+	model := w.cfg.LiteLLM.CopilotModelRoute()
+	maxTokens := w.cfg.LiteLLM.CopilotTokens()
+
+	var (
+		finalRes       litellm.ChatResult
+		exhaustedSteps = true
+	)
+	for step := 0; step < copilot.MaxToolSteps; step++ {
+		res, err := ai.ChatWithTools(ctx, model, msgs, tools, maxTokens)
+		if err != nil {
+			return fmt.Errorf("copilot chat step %d: %w", step, err)
+		}
+		// Continue strictly on len(res.ToolCalls) > 0 rather than FinishReason:
+		// some providers emit finish_reason="stop" alongside tool_calls.
+		if len(res.ToolCalls) == 0 {
+			finalRes = res
+			exhaustedSteps = false
+			break
+		}
+
+		// Preserve ToolCalls verbatim (including ExtraContent and
+		// ProviderSpecificFields for thought_signature continuity). Tool
+		// interactions stay ephemeral in memory and are never persisted to
+		// copilot_turns.
+		msgs = append(msgs, litellm.Message{
+			Role:      "assistant",
+			Content:   res.Content,
+			ToolCalls: res.ToolCalls,
+		})
+		for _, tc := range res.ToolCalls {
+			toolContent, toolErr := reg.Execute(ctx, execCtx, tc)
+			if toolErr != nil {
+				log.Warn("copilot tool execution failed",
+					"session_id", sess.ID, "tool", tc.Function.Name, "err", toolErr)
+				errBody, _ := json.Marshal(map[string]string{"error": toolErr.Error()})
+				toolContent = string(errBody)
+			}
+			msgs = append(msgs, litellm.Message{
+				Role:       "tool",
+				ToolCallID: tc.ID,
+				Name:       tc.Function.Name,
+				Content:    toolContent,
+			})
+		}
+	}
+
+	if exhaustedSteps {
+		res, err := ai.ChatWithTools(ctx, model, msgs, nil, maxTokens)
+		if err != nil {
+			return fmt.Errorf("copilot final synthesis: %w", err)
+		}
+		finalRes = res
+	}
+
+	replyText := strings.TrimSpace(finalRes.Content)
+	if replyText == "" {
+		replyText = copilotEmptyReplyFallback
+	}
+	if finalRes.Truncated {
+		replyText += copilotTruncatedNotice
+	}
+
+	storedContent := truncateCopilotRunes(replyText, copilot.MaxStoredReplyRunes)
+	if err := store.RecordCopilotTurn(ctx, db.CopilotTurn{
+		SessionID: sess.ID,
+		TurnSeq:   p.TurnSeq,
+		Role:      db.CopilotTurnRoleAssistant,
+		Content:   storedContent,
+	}); err != nil {
+		return fmt.Errorf("record copilot assistant turn: %w", err)
+	}
+
+	postText := replyText
+	if p.AutoReset {
+		postText += copilotAutoResetFooter
+	}
+	if err := postFn(channelID, postText); err != nil {
+		return fmt.Errorf("post copilot reply to channel %s: %w", channelID, err)
+	}
+	return nil
+}
+
+func buildCopilotSystemPrompt(camp *db.Campaign, pack *campaignpack.Pack, role copilot.Role, personaKey string) string {
+	if role == copilot.RoleDM {
+		return prompts.CopilotDMSystem(camp.Name, camp.System, camp.Premise)
+	}
+	var persona *campaignpack.Persona
+	if key := strings.TrimSpace(personaKey); key != "" && pack != nil && pack.Personas != nil {
+		if p, ok := pack.Personas[key]; ok {
+			pCopy := p
+			persona = &pCopy
+		}
+	}
+	return prompts.CopilotPlayerSystem(camp.Name, camp.System, camp.Premise, persona, packVoiceStyle(pack))
+}
+
+// buildCopilotMessages constructs the system prompt followed by chronological
+// history turns trimmed oldest-first to copilot.MaxHistoryRunes, with each
+// stored turn capped to copilot.MaxStoredReplyRunes.
+func buildCopilotMessages(sysPrompt string, turns []db.CopilotTurn) []litellm.Message {
+	prepared := make([]litellm.Message, 0, len(turns))
+	runeCounts := make([]int, 0, len(turns))
+	for _, t := range turns {
+		content := strings.TrimSpace(t.Content)
+		if content == "" {
+			continue
+		}
+		content = truncateCopilotRunes(content, copilot.MaxStoredReplyRunes)
+		var role string
+		switch t.Role {
+		case db.CopilotTurnRoleUser:
+			role = "user"
+		case db.CopilotTurnRoleAssistant:
+			role = "assistant"
+		case db.CopilotTurnRoleSystemReceipt:
+			role = "assistant"
+			content = "[Action Receipt] " + content
+		default:
+			continue
+		}
+		prepared = append(prepared, litellm.Message{Role: role, Content: content})
+		runeCounts = append(runeCounts, utf8.RuneCountInString(content))
+	}
+
+	// Keep the newest turns that fit within copilot.MaxHistoryRunes (trimming
+	// oldest-first). Always retain at least the newest single turn so the
+	// current user prompt is never dropped.
+	startIdx := len(prepared)
+	totalRunes := 0
+	for i := len(prepared) - 1; i >= 0; i-- {
+		if totalRunes+runeCounts[i] > copilot.MaxHistoryRunes && startIdx < len(prepared) {
+			break
+		}
+		totalRunes += runeCounts[i]
+		startIdx = i
+	}
+
+	msgs := make([]litellm.Message, 0, 1+len(prepared)-startIdx)
+	msgs = append(msgs, litellm.Message{Role: "system", Content: sysPrompt})
+	if startIdx < len(prepared) {
+		msgs = append(msgs, prepared[startIdx:]...)
+	}
+	return msgs
+}
+
+func truncateCopilotRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	r := []rune(s)
+	return string(r[:maxRunes])
+}

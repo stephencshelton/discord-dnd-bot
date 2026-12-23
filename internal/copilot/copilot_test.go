@@ -659,3 +659,31 @@ func TestDMReadToolsAndCatalogFilter(t *testing.T) {
 		t.Errorf("list_invites_and_events unexpected output: %s", invOut)
 	}
 }
+
+// TestNewReadOnlyRegistryOmitsAndRejectsProposePlan ensures PR 2's read-only
+// runtime neither exposes propose_plan in ToolsFor nor executes a hallucinated
+// propose_plan call.
+func TestNewReadOnlyRegistryOmitsAndRejectsProposePlan(t *testing.T) {
+	st, campID, _ := newFixtureStore()
+	reg := NewReadOnlyRegistry(st, nil)
+
+	for _, role := range []Role{RoleDM, RolePlayer} {
+		for _, tool := range reg.ToolsFor(role) {
+			if tool.Function.Name == "propose_plan" {
+				t.Fatalf("read-only registry exposed propose_plan for role %q", role)
+			}
+		}
+		_, err := reg.Execute(context.Background(), ExecContext{
+			CampaignID:  campID,
+			GuildID:     "guild-1",
+			ActorUserID: "user-1",
+			Role:        role,
+			SessionID:   uuid.New(),
+		}, litellm.ToolCall{
+			Function: litellm.ToolCallFunction{Name: "propose_plan", Arguments: `{"summary":"x","actions":[]}`},
+		})
+		if !errors.Is(err, ErrUnknownTool) {
+			t.Fatalf("Execute(propose_plan) for role %q = %v, want ErrUnknownTool", role, err)
+		}
+	}
+}

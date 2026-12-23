@@ -107,7 +107,7 @@ var helpCategories = []helpCategory{
 	},
 	{
 		name:     "Lore, Recap & AI",
-		commands: []string{"recap", "prep", "ask", "search", "lore", "art"},
+		commands: []string{"copilot", "recap", "prep", "ask", "search", "lore", "art"},
 	},
 	{
 		name:     "Between-Session Async",
