@@ -107,3 +107,33 @@ func TestCriticCandidateSummary(t *testing.T) {
 		}
 	}
 }
+
+// TestCriticCandidateRendersStructuredPatchFieldsDeterministically ensures
+// metadata-only updates (attitude shifts, promises, grudges, deadlines) are
+// rendered in deterministic sorted key order so the Critic never sees an empty
+// proposal when description is omitted.
+func TestCriticCandidateRendersStructuredPatchFieldsDeterministically(t *testing.T) {
+	p := db.StateProposal{
+		EntityKind: db.KindFaction,
+		EntityName: "River Guild",
+		Patch: map[string]any{
+			"status":   "hostile",
+			"attitude": "suspicious",
+			"promises": "Return the ledger by dawn",
+			"grudges":  "Burned the toll gate",
+			"empty":    "   ",
+			"nilval":   nil,
+		},
+		Explanation: "Guild turned hostile after toll gate raid.",
+		Evidence:    "Varek swore the guild would not forget.",
+		Confidence:  0.9,
+	}
+	s := CriticCandidate(p)
+	wantFields := "Fields: attitude: suspicious; grudges: Burned the toll gate; promises: Return the ledger by dawn; status: hostile"
+	if !strings.Contains(s, wantFields) {
+		t.Errorf("expected deterministic sorted Patch fields %q in:\n%s", wantFields, s)
+	}
+	if strings.Contains(s, "empty:") || strings.Contains(s, "nilval:") {
+		t.Errorf("empty/nil patch fields should be omitted:\n%s", s)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/google/uuid"
@@ -11,6 +12,7 @@ import (
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
 	"github.com/stephencshelton/discord-dnd-bot/internal/extract"
 	"github.com/stephencshelton/discord-dnd-bot/internal/litellm"
+	"github.com/stephencshelton/discord-dnd-bot/internal/logging"
 	"github.com/stephencshelton/discord-dnd-bot/internal/metrics"
 	"github.com/stephencshelton/discord-dnd-bot/internal/prompts"
 	"github.com/stephencshelton/discord-dnd-bot/internal/queue"
@@ -69,11 +71,22 @@ func (w *Worker) handleExtractState(ctx context.Context, raw json.RawMessage, la
 	entityLines := make([]string, 0, len(entities))
 	for _, e := range entities {
 		existing = append(existing, extract.ExistingEntity{ID: e.ID, Kind: e.Kind, Name: e.Name})
-		line := fmt.Sprintf("[%s] %s (id: %s)", e.Kind, e.Name, e.ID)
-		if e.Description != "" {
-			line += " — " + e.Description
+		entityLines = append(entityLines, formatEntityForExtraction(e))
+	}
+
+	// Build userID -> Discord display name map (best-effort, matching
+	// transcribe.go) so PC lines include "played by <DiscordName>" and the
+	// extractor can map "=== DiscordName ===" tracks to the right PC.
+	log := logging.FromContext(ctx, w.log)
+	names := map[string]string{}
+	if parts, perr := w.store.ListParticipants(ctx, sessionID); perr != nil {
+		log.Warn("load session participants for state extraction", "session", sessionID, "err", perr)
+	} else {
+		for _, part := range parts {
+			if part.DisplayName != "" {
+				names[part.UserID] = part.DisplayName
+			}
 		}
-		entityLines = append(entityLines, line)
 	}
 
 	var charLines []string
@@ -81,11 +94,7 @@ func (w *Worker) handleExtractState(ctx context.Context, raw json.RawMessage, la
 	if pcs, perr := w.store.ListPCs(ctx, camp.ID); perr == nil {
 		for _, pc := range pcs {
 			existingChars = append(existingChars, extract.ExistingCharacter{ID: pc.ID, Name: pc.Name})
-			line := pc.Name
-			if pc.Class != "" || pc.Race != "" {
-				line += fmt.Sprintf(" (%s %s)", strings.TrimSpace(pc.Race), strings.TrimSpace(pc.Class))
-			}
-			charLines = append(charLines, line)
+			charLines = append(charLines, pc.RosterLine(names[pc.DiscordUserID]))
 		}
 	}
 
@@ -205,4 +214,67 @@ func (w *Worker) criticFilter(ctx context.Context, proposals []db.StateProposal)
 	}
 	metrics.AIRequests.WithLabelValues("extract_critic", "ok").Inc()
 	return extract.ApplyCriticKeep(proposals, raw)
+}
+
+// formatEntityForExtraction renders an existing world entity for the state
+// extraction prompt, including its non-empty structured metadata in sorted key
+// order so the extractor obeys rule 5 (don't restate already-known facts) and
+// merges updates instead of overwriting existing metadata.
+func formatEntityForExtraction(e db.WorldEntity) string {
+	line := fmt.Sprintf("[%s] %s (id: %s)", e.Kind, e.Name, e.ID)
+	if d := strings.TrimSpace(e.Description); d != "" {
+		line += " — " + d
+	}
+	if meta := formatEntityMetadata(e.Metadata); meta != "" {
+		line += " (" + meta + ")"
+	}
+	return line
+}
+
+func formatEntityMetadata(meta map[string]any) string {
+	if len(meta) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(meta))
+	for k := range meta {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		val := formatMetaValue(meta[k])
+		if val == "" {
+			continue
+		}
+		parts = append(parts, k+": "+val)
+	}
+	return strings.Join(parts, "; ")
+}
+
+func formatMetaValue(v any) string {
+	if v == nil {
+		return ""
+	}
+	switch t := v.(type) {
+	case string:
+		return strings.TrimSpace(t)
+	case []string:
+		cleaned := make([]string, 0, len(t))
+		for _, s := range t {
+			if s = strings.TrimSpace(s); s != "" {
+				cleaned = append(cleaned, s)
+			}
+		}
+		return strings.Join(cleaned, ", ")
+	case []any:
+		cleaned := make([]string, 0, len(t))
+		for _, item := range t {
+			if s := formatMetaValue(item); s != "" {
+				cleaned = append(cleaned, s)
+			}
+		}
+		return strings.Join(cleaned, ", ")
+	default:
+		return strings.TrimSpace(fmt.Sprint(v))
+	}
 }

@@ -81,7 +81,7 @@ func TestSessionNotesKeepMethod(t *testing.T) {
 	}
 	line := got[reel+1:]
 	line = line[:strings.Index(line, "\n")]
-	for _, want := range []string{"3-5", "word-for-word quote", "what made the table react", "only moments in the transcript", "omit if none"} {
+	for _, want := range []string{"3-4", "150 chars", "word-for-word quote", "what made the table react", "only moments in the transcript", "omit if none"} {
 		if !strings.Contains(line, want) {
 			t.Errorf("Highlight Reel line missing %q: %q", want, line)
 		}
@@ -92,6 +92,51 @@ func TestSessionNotesKeepMethod(t *testing.T) {
 	}
 	if strings.Count(got, "## Highlight Reel") != 1 {
 		t.Errorf("Highlight Reel heading should appear once:\n%s", got)
+	}
+}
+
+// TestSessionNotesPerSpeakerOOCAndCommitments pins the quality rules that keep
+// session notes unified and actionable: per-speaker track explanation (so the
+// model does not summarize speaker-by-speaker), explicit OOC table-talk filter,
+// commitments/deadlines cue under Open Threads, and literal ## Highlight Reel.
+func TestSessionNotesPerSpeakerOOCAndCommitments(t *testing.T) {
+	lowSys := strings.ToLower(SessionNotesSystem)
+	for _, want := range []string{
+		"=== speakername ===",
+		"separate per-speaker audio tracks",
+		"unified chronological timeline",
+		"speaker-by-speaker",
+		"ooc",
+		"rules lookups",
+		"dice-mechanics",
+		"real-life personal details",
+	} {
+		if !strings.Contains(lowSys, want) {
+			t.Errorf("SessionNotesSystem missing %q", want)
+		}
+	}
+
+	got := SessionNotesUser("C", "S", "", "", nil, nil, nil, "=== Alice ===\nWe promised the guild.")
+	lowUser := strings.ToLower(got)
+	for _, want := range []string{"promises", "debts", "grudges", "deadlines"} {
+		if !strings.Contains(lowUser, want) {
+			t.Errorf("SessionNotesUser missing %q in Open Threads guidance:\n%s", want, got)
+		}
+	}
+	if !strings.Contains(got, "## Highlight Reel") {
+		t.Errorf("SessionNotesUser missing literal ## Highlight Reel heading:\n%s", got)
+	}
+}
+
+// TestCriticSystemKeepsCommitmentsAndDeadlines ensures the critic prompt
+// explicitly preserves promises, debts, grudges, faction attitude shifts, and
+// in-world deadlines instead of discarding them as trivia.
+func TestCriticSystemKeepsCommitmentsAndDeadlines(t *testing.T) {
+	low := strings.ToLower(CriticSystem)
+	for _, want := range []string{"promises", "debts", "grudges", "faction attitude shifts", "deadlines"} {
+		if !strings.Contains(low, want) {
+			t.Errorf("CriticSystem missing %q under Keep:", want)
+		}
 	}
 }
 
@@ -138,7 +183,7 @@ func TestUserPromptsRenderRoster(t *testing.T) {
 	pcs := []string{"Throk Bloodrend — Lv 15 Orc Barbarian"}
 	ents := []string{"[npc] Zoldanox — fungus dragon"}
 	for name, got := range map[string]string{
-		"RecapUser": RecapUser("Spore Wars", []string{"Brock hit the dragon"}, pcs, ents),
+		"RecapUser": RecapUser("Spore Wars", []string{"Brock hit the dragon"}, pcs, ents, nil),
 		"AskUser":   AskUser("Spore Wars", "What did Throk do?", []string{"[Session record] Brock hit it"}, pcs, ents),
 		"LoreUser":  LoreUser("Spore Wars", "PF2e", "", "Describe Zoldanox's lair", pcs, ents),
 	} {
@@ -207,7 +252,7 @@ func TestLoreUserDefaultsAndNoPremise(t *testing.T) {
 }
 
 func TestRecapUser(t *testing.T) {
-	got := RecapUser("Descent", []string{"first note", "second note"}, nil, nil)
+	got := RecapUser("Descent", []string{"first note", "second note"}, nil, nil, []string{"Crafted blade: Grog forged a sword."})
 	if !strings.Contains(got, "next session of Descent") {
 		t.Errorf("missing campaign name, got:\n%s", got)
 	}
@@ -217,10 +262,13 @@ func TestRecapUser(t *testing.T) {
 	if !strings.Contains(got, "--- Session 2 ---\nsecond note") {
 		t.Errorf("missing session 2, got:\n%s", got)
 	}
+	if !strings.Contains(got, "Crafted blade: Grog forged a sword.") {
+		t.Errorf("missing ledger entry, got:\n%s", got)
+	}
 }
 
 func TestRecapUserDefaultName(t *testing.T) {
-	got := RecapUser("", nil, nil, nil)
+	got := RecapUser("", nil, nil, nil, nil)
 	if !strings.Contains(got, "next session of our campaign") {
 		t.Errorf("expected default campaign name, got:\n%s", got)
 	}
@@ -288,7 +336,7 @@ func TestRecapLengthBoundStatedOnce(t *testing.T) {
 	if !strings.Contains(RecapSystem, "120 words") {
 		t.Error("RecapSystem should carry the length bound")
 	}
-	if strings.Contains(RecapUser("Descent", []string{"a note"}, nil, nil), "words") {
+	if strings.Contains(RecapUser("Descent", []string{"a note"}, nil, nil, nil), "words") {
 		t.Error("RecapUser should not restate a word limit; it belongs in RecapSystem")
 	}
 }
@@ -297,7 +345,7 @@ func TestRecapLengthBoundStatedOnce(t *testing.T) {
 // to ask for a "dramatic" recap, which pulled the output back toward prose even
 // after the system prompt was tightened. Framing belongs in RecapSystem.
 func TestRecapUserStaysNeutral(t *testing.T) {
-	got := strings.ToLower(RecapUser("Descent", []string{"a note"}, nil, nil))
+	got := strings.ToLower(RecapUser("Descent", []string{"a note"}, nil, nil, nil))
 	for _, banned := range []string{"dramatic", "previously, on"} {
 		if strings.Contains(got, banned) {
 			t.Errorf("RecapUser should not carry narrative framing, found %q in:\n%s", banned, got)

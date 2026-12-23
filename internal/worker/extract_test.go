@@ -2,8 +2,12 @@ package worker
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
+	"github.com/google/uuid"
+
+	"github.com/stephencshelton/discord-dnd-bot/internal/db"
 	"github.com/stephencshelton/discord-dnd-bot/internal/queue"
 )
 
@@ -36,5 +40,43 @@ func TestExtractStateIsSeparateJobType(t *testing.T) {
 	}
 	if queue.JobExtractState == "" {
 		t.Fatal("JobExtractState must have a non-empty type identifier")
+	}
+}
+
+// TestFormatEntityForExtractionIncludesSortedMetadata verifies existing world
+// entities carry their structured metadata in deterministic sorted key order so
+// the state extractor can obey rule 5 (don't restate already-known facts) and
+// merge instead of overwriting.
+func TestFormatEntityForExtractionIncludesSortedMetadata(t *testing.T) {
+	id := uuid.MustParse("11111111-1111-1111-1111-111111111111")
+	e := db.WorldEntity{
+		ID:          id,
+		Kind:        db.KindNPC,
+		Name:        "Captain Varek",
+		Description: "Harbor master of Saltmarsh.",
+		Metadata: map[string]any{
+			"status":   "alive",
+			"attitude": "suspicious",
+			"promises": "Will grant dock pass if smugglers are caught",
+			"role":     "Harbor Master",
+			"blank":    "  ",
+		},
+	}
+	got := formatEntityForExtraction(e)
+	wantMeta := "(attitude: suspicious; promises: Will grant dock pass if smugglers are caught; role: Harbor Master; status: alive)"
+	if !strings.Contains(got, "[npc] Captain Varek (id: 11111111-1111-1111-1111-111111111111) — Harbor master of Saltmarsh.") {
+		t.Errorf("missing core entity identity/description: %q", got)
+	}
+	if !strings.Contains(got, wantMeta) {
+		t.Errorf("expected sorted metadata %q in: %q", wantMeta, got)
+	}
+	if strings.Contains(got, "blank:") {
+		t.Errorf("blank metadata key should be omitted: %q", got)
+	}
+
+	// Empty metadata omits the parenthesized block cleanly.
+	bare := formatEntityForExtraction(db.WorldEntity{ID: id, Kind: db.KindLocation, Name: "Eastwatch"})
+	if bare != "[location] Eastwatch (id: 11111111-1111-1111-1111-111111111111)" {
+		t.Errorf("unexpected bare entity line: %q", bare)
 	}
 }

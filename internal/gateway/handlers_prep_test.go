@@ -1,8 +1,10 @@
 package gateway
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
 )
@@ -112,5 +114,76 @@ func TestPrepCommandRegistered(t *testing.T) {
 	}
 	if !dm {
 		t.Error("prep should be DM-capable (dm=true)")
+	}
+}
+
+// TestSelectPrepKeyEntitiesCapsAndPrioritizesActiveRecent ensures /prep never
+// dumps an unbounded entity list in large campaigns, skips quests/hooks, and
+// ranks active recently updated entities ahead of stale or deceased ones.
+func TestSelectPrepKeyEntitiesCapsAndPrioritizesActiveRecent(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	entities := []db.WorldEntity{
+		{Kind: db.KindQuest, Name: "Active Quest", UpdatedAt: now},
+		{Kind: db.KindHook, Name: "Open Hook", UpdatedAt: now},
+		{Kind: db.KindNPC, Name: "Fallen Guard", Metadata: map[string]any{"status": "dead"}, UpdatedAt: now},
+		{Kind: db.KindNPC, Name: "Old Innkeeper", UpdatedAt: now.Add(-48 * time.Hour)},
+		{Kind: db.KindNPC, Name: "Fresh Ally", Metadata: map[string]any{"status": "alive"}, UpdatedAt: now.Add(-1 * time.Hour)},
+	}
+	for i := 0; i < 40; i++ {
+		entities = append(entities, db.WorldEntity{
+			Kind:      db.KindLocation,
+			Name:      fmt.Sprintf("Place %02d", i),
+			UpdatedAt: now.Add(-time.Duration(i+2) * time.Hour),
+		})
+	}
+
+	got := selectPrepKeyEntities(entities, maxPrepKeyEntities)
+	if len(got) != maxPrepKeyEntities {
+		t.Fatalf("selectPrepKeyEntities returned %d items, want capped at %d", len(got), maxPrepKeyEntities)
+	}
+	if !strings.HasPrefix(got[0], "Fresh Ally") {
+		t.Errorf("expected most recently updated active entity first, got %q", got[0])
+	}
+	for _, line := range got {
+		if strings.Contains(line, "Active Quest") || strings.Contains(line, "Open Hook") {
+			t.Errorf("quests and hooks should not appear in keyEntities: %q", line)
+		}
+		if strings.Contains(line, "Fallen Guard") {
+			t.Errorf("dead entity should be ranked behind 30 active entities and capped out: %q", line)
+		}
+	}
+}
+
+// TestFormatActiveFrontsForPrep verifies completed fronts are omitted and the
+// remaining fronts are capped cleanly for /prep.
+func TestFormatActiveFrontsForPrep(t *testing.T) {
+	fronts := []db.WorldFront{
+		{Name: "River Guild", Status: "advancing", Progress: 2, MaxProgress: 5, Goal: "Control tolls"},
+		{Name: "Old Cult", Status: "completed", Progress: 4, MaxProgress: 4, Goal: "Summon beast"},
+		{Name: "Iron Syndicate", Status: "stalled", Progress: 1, MaxProgress: 6, Goal: "Corner ore market"},
+	}
+	got := formatActiveFrontsForPrep(fronts, 1)
+	if len(got) != 1 {
+		t.Fatalf("expected 1 capped front, got %d: %v", len(got), got)
+	}
+	if !strings.Contains(got[0], "River Guild [advancing, 2/5] — Control tolls") {
+		t.Errorf("unexpected formatted front: %q", got[0])
+	}
+
+	all := formatActiveFrontsForPrep(fronts, maxPrepWorldFronts)
+	if len(all) != 2 {
+		t.Fatalf("expected 2 non-completed fronts, got %d: %v", len(all), all)
+	}
+}
+
+// TestFormatLedgerForPrompt verifies campaign ledger entries format cleanly and
+// skip empty entries.
+func TestFormatLedgerForPrompt(t *testing.T) {
+	got := formatLedgerForPrompt([]db.LedgerEntry{
+		{Title: "Downtime Craft", Summary: "Forged a silver dagger."},
+		{Title: "   ", Summary: "   "},
+	})
+	if len(got) != 1 || got[0] != "Downtime Craft: Forged a silver dagger." {
+		t.Errorf("unexpected formatted ledger: %v", got)
 	}
 }

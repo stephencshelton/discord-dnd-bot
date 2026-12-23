@@ -159,6 +159,7 @@ func (w *Worker) handleGenerateBroadcastWithDeps(
 		personaStyle = persona.Style
 	}
 
+	campCtx := loadCampaignContext(ctx, store, camp, log)
 	sysPrompt := prompts.BroadcastSystem(personaName, personaInstructions, personaStyle, title)
 	userPrompt := prompts.BroadcastUser(
 		camp.Name, title,
@@ -166,6 +167,7 @@ func (w *Worker) handleGenerateBroadcastWithDeps(
 		bundle.LedgerEntries,
 		bundle.FrontUpdates,
 		bundle.BackgroundTemplates,
+		campCtx,
 	)
 
 	chatRes, err := w.ai.Chat(ctx, w.cfg.LiteLLM.Recap(), []litellm.Message{

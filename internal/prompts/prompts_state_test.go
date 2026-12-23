@@ -70,12 +70,36 @@ func TestStateExtractionSchemaEnumeratesKinds(t *testing.T) {
 }
 
 // TestStateExtractionSchemaNPCMetadataGuidance ensures the extraction schema
-// guides the model to populate structured attitude, promises, and grudges
-// metadata on NPCs when evidenced in the transcript.
+// guides the model to populate structured attitude, promises, grudges,
+// deadline, and urgency metadata across NPCs, factions, quests, and hooks.
 func TestStateExtractionSchemaNPCMetadataGuidance(t *testing.T) {
-	for _, field := range []string{`"attitude"`, `"promises"`, `"grudges"`} {
+	for _, field := range []string{`"attitude"`, `"promises"`, `"grudges"`, `"deadline"`, `"urgency"`} {
 		if !strings.Contains(StateExtractionSchema, field) {
-			t.Errorf("StateExtractionSchema missing NPC metadata guidance for %s", field)
+			t.Errorf("StateExtractionSchema missing metadata guidance for %s", field)
+		}
+	}
+	// Verify faction, quest, and hook sections each carry their new fields.
+	factionIdx := strings.Index(StateExtractionSchema, "- faction:")
+	questIdx := strings.Index(StateExtractionSchema, "- quest:")
+	hookIdx := strings.Index(StateExtractionSchema, "- hook:")
+	charIdx := strings.Index(StateExtractionSchema, "- character:")
+	if factionIdx < 0 || questIdx <= factionIdx || hookIdx <= questIdx || charIdx <= hookIdx {
+		t.Fatalf("unexpected section ordering in StateExtractionSchema")
+	}
+	factionSec := StateExtractionSchema[factionIdx:questIdx]
+	for _, field := range []string{`"attitude"`, `"promises"`, `"grudges"`} {
+		if !strings.Contains(factionSec, field) {
+			t.Errorf("faction section missing %s", field)
+		}
+	}
+	for name, sec := range map[string]string{
+		"quest": StateExtractionSchema[questIdx:hookIdx],
+		"hook":  StateExtractionSchema[hookIdx:charIdx],
+	} {
+		for _, field := range []string{`"deadline"`, `"urgency"`} {
+			if !strings.Contains(sec, field) {
+				t.Errorf("%s section missing %s", name, field)
+			}
 		}
 	}
 }
