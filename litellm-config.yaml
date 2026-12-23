@@ -63,9 +63,11 @@ model_list:
       dimensions: 1024
 
   # --- Scene art ---
+  # Nano Banana 3 (latest Google image model); swap to `gemini/gemini-3-pro-image`
+  # (Nano Banana Pro) if you prefer the Pro variant.
   - model_name: dnd-image
     litellm_params:
-      model: gemini/gemini-3-pro-image
+      model: gemini/gemini-nano-banana-3
       api_key: os.environ/GEMINI_API_KEY
 
   # --- Local speech-to-text ---
