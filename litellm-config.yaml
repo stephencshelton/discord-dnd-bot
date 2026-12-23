@@ -1,0 +1,100 @@
+# Local stateless LiteLLM proxy configuration for `docker compose --profile litellm`.
+#
+# Mirrors the deployed stack's logical route names so gateway and worker run
+# locally with zero Go code changes. Chat, embedding, and image routes go to
+# Google AI Studio (`GOOGLE_AI_STUDIO_KEY` -> `GEMINI_API_KEY`); speech-to-text
+# routes to the local `stt` (`speaches` / `faster-whisper`) container.
+
+model_list:
+  # --- Long-form & structured generation (high reasoning) ---
+  - model_name: dnd-notes
+    litellm_params:
+      model: gemini/gemini-3.1-pro-preview
+      api_key: os.environ/GEMINI_API_KEY
+      reasoning_effort: high
+
+  - model_name: dnd-recap
+    litellm_params:
+      model: gemini/gemini-3.1-pro-preview
+      api_key: os.environ/GEMINI_API_KEY
+      reasoning_effort: high
+
+  - model_name: dnd-state
+    litellm_params:
+      model: gemini/gemini-3.1-pro-preview
+      api_key: os.environ/GEMINI_API_KEY
+      reasoning_effort: high
+
+  # --- Conversational chat (medium reasoning) ---
+  - model_name: dnd-chat
+    litellm_params:
+      model: gemini/gemini-3.1-pro-preview
+      api_key: os.environ/GEMINI_API_KEY
+      reasoning_effort: medium
+
+  # --- Fast interactive commands (low reasoning) ---
+  - model_name: dnd-ask
+    litellm_params:
+      model: gemini/gemini-3.8-flash
+      api_key: os.environ/GEMINI_API_KEY
+      reasoning_effort: low
+
+  - model_name: dnd-lore
+    litellm_params:
+      model: gemini/gemini-3.8-flash
+      api_key: os.environ/GEMINI_API_KEY
+      reasoning_effort: low
+
+  # --- GA fallback for transient preview 503s ---
+  - model_name: dnd-chat-fallback
+    litellm_params:
+      model: gemini/gemini-3.5-flash
+      api_key: os.environ/GEMINI_API_KEY
+      reasoning_effort: low
+
+  # --- Embeddings (1024-dim) ---
+  # gemini-embedding-001 defaults to 3072 dimensions, and the bot's /v1/embeddings
+  # request does not send `dimensions`. Pinning 1024 here matches LITELLM_EMBED_DIM=1024
+  # (pgvector column width) and keeps parity with Bedrock Titan Embed v2.
+  - model_name: dnd-embed
+    litellm_params:
+      model: gemini/gemini-embedding-001
+      api_key: os.environ/GEMINI_API_KEY
+      dimensions: 1024
+
+  # --- Scene art ---
+  - model_name: dnd-image
+    litellm_params:
+      model: gemini/gemini-3-pro-image
+      api_key: os.environ/GEMINI_API_KEY
+
+  # --- Local speech-to-text ---
+  # Routes to the local `stt` (`speaches`) container over the Compose network so
+  # the worker sends every AI call through one LITELLM_BASE_URL just like in prod.
+  # Requires `--profile stt`. To use a larger model, change this to
+  # `openai/Systran/faster-whisper-large-v3` to match `STT_MODEL` in `.env`.
+  - model_name: voice-transcribe
+    litellm_params:
+      model: openai/Systran/faster-whisper-small
+      api_base: http://stt:8000/v1
+      api_key: local-stt-unused
+
+litellm_settings:
+  # Drop optional OpenAI parameters that a specific provider does not support
+  # instead of failing the request with HTTP 400.
+  drop_params: true
+
+router_settings:
+  num_retries: 2
+  # Preview models occasionally return transient 503s; automatically fall back
+  # to GA gemini-3.5-flash so local dev sessions are not interrupted.
+  fallbacks:
+    - dnd-notes: ["dnd-chat-fallback"]
+    - dnd-recap: ["dnd-chat-fallback"]
+    - dnd-state: ["dnd-chat-fallback"]
+    - dnd-chat: ["dnd-chat-fallback"]
+    - dnd-ask: ["dnd-chat-fallback"]
+    - dnd-lore: ["dnd-chat-fallback"]
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
