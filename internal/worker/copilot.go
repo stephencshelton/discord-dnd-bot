@@ -103,26 +103,51 @@ func (w *Worker) handleCopilotTurnWithDeps(
 		log.Info("copilot session not active; skipping job", "session_id", sess.ID, "status", sess.Status)
 		return nil
 	}
+	// Guard against stale or redelivered jobs whose turn predates a manual or
+	// idle context reset: LoadRecentCopilotTurns only loads turn_seq >
+	// context_reset_seq, so without this check a redelivered pre-reset job
+	// would bypass the assistant-row idempotency check and re-run the model.
+	if p.TurnSeq <= sess.ContextResetSeq {
+		log.Info("copilot turn predates context reset; skipping stale job",
+			"session_id", sess.ID, "turn_seq", p.TurnSeq, "context_reset_seq", sess.ContextResetSeq)
+		return nil
+	}
 
 	role := copilot.Role(sess.Role)
 	if !copilot.ValidRole(role) {
 		return queue.Permanent(fmt.Errorf("copilot session %s has invalid role %q", sess.ID, sess.Role))
 	}
 
-	turns, err := store.LoadRecentCopilotTurns(ctx, sess.ID, sess.ContextResetSeq, copilot.MaxHistoryTurns)
+	rawTurns, err := store.LoadRecentCopilotTurns(ctx, sess.ID, sess.ContextResetSeq, copilot.MaxHistoryTurns)
 	if err != nil {
 		return fmt.Errorf("load copilot turns for session %s: %w", sess.ID, err)
 	}
 
-	// Idempotency guard: if an assistant reply for this exact turn_seq was
-	// already persisted (e.g. worker crashed after RecordCopilotTurn or job was
-	// redelivered), return nil without calling the model or posting a duplicate.
-	for i := range turns {
-		if turns[i].TurnSeq == p.TurnSeq && turns[i].Role == db.CopilotTurnRoleAssistant {
+	// Exclude any turns newer than p.TurnSeq so rapid back-to-back messages
+	// cannot cause an earlier job (Turn N) to see or answer Turn N+1 prematurely.
+	turns := make([]db.CopilotTurn, 0, len(rawTurns))
+	hasUserTurn := false
+	for _, t := range rawTurns {
+		if t.TurnSeq > p.TurnSeq {
+			continue
+		}
+		// Idempotency guard: if an assistant reply for this exact turn_seq was
+		// already persisted (e.g. worker crashed after RecordCopilotTurn or job
+		// was redelivered), return nil without calling the model or posting.
+		if t.TurnSeq == p.TurnSeq && t.Role == db.CopilotTurnRoleAssistant {
 			log.Info("copilot turn already answered; skipping duplicate job",
 				"session_id", sess.ID, "turn_seq", p.TurnSeq)
 			return nil
 		}
+		if t.TurnSeq == p.TurnSeq && t.Role == db.CopilotTurnRoleUser {
+			hasUserTurn = true
+		}
+		turns = append(turns, t)
+	}
+	if !hasUserTurn {
+		log.Info("copilot user turn missing for turn_seq; skipping job",
+			"session_id", sess.ID, "turn_seq", p.TurnSeq)
+		return nil
 	}
 
 	camp, err := store.GetCampaign(ctx, sess.CampaignID)

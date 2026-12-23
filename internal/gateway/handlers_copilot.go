@@ -293,10 +293,15 @@ func (g *Gateway) handleCopilotClose(ctx context.Context, ic *ictx) error {
 	if err != nil {
 		return err
 	}
+	// Reply to Discord BEFORE best-effort thread auto-archive so a slow REST
+	// PATCH /channels/{id} cannot eat into Discord's 3-second response window.
+	if err := ic.reply(msg, true); err != nil {
+		return err
+	}
 	if closedThreadID != "" {
 		g.scheduleEventThreadAutoArchive(ctx, closedThreadID)
 	}
-	return ic.reply(msg, true)
+	return nil
 }
 
 func (g *Gateway) handleCopilotButton(ctx context.Context, e *events.ComponentInteractionCreate, data discord.ButtonInteractionData) {
@@ -312,16 +317,23 @@ func (g *Gateway) handleCopilotButton(ctx context.Context, e *events.ComponentIn
 		})
 	}
 
-	msg, closedThreadID, err := executeCopilotButtonAction(ctx, g.store, action, sessionID, e.User().ID.String(), e.GuildID() != nil)
+	guildID := componentGuildID(e)
+	channelID := e.Channel().ID().String()
+	msg, closedThreadID, err := executeCopilotButtonAction(
+		ctx, g.store, g.allowsGuild, action, sessionID,
+		e.User().ID.String(), channelID, guildID,
+	)
 	if err != nil {
 		log.Error("copilot button action failed", "action", action, "session_id", sessionID, "err", err)
 		replyEphemeral("Something went wrong. Please try again.")
 		return
 	}
+	// Reply before best-effort thread auto-archive so the interaction ack stays
+	// inside Discord's 3-second initial response window.
+	replyEphemeral(msg)
 	if closedThreadID != "" {
 		g.scheduleEventThreadAutoArchive(ctx, closedThreadID)
 	}
-	replyEphemeral(msg)
 }
 
 // copilotSessionStore is the narrow DB interface needed by copilot reset/close
@@ -381,13 +393,26 @@ func closeCopilotSessionByChannel(ctx context.Context, store copilotSessionStore
 	return "🔒 Copilot session closed.", autoArchiveThreadID, nil
 }
 
-func executeCopilotButtonAction(ctx context.Context, store copilotSessionStore, action string, sessionID uuid.UUID, userID string, inGuild bool) (msg string, autoArchiveThreadID string, err error) {
+func executeCopilotButtonAction(
+	ctx context.Context,
+	store copilotSessionStore,
+	allowsGuild func(string) bool,
+	action string,
+	sessionID uuid.UUID,
+	userID, channelID, guildID string,
+) (msg string, autoArchiveThreadID string, err error) {
 	sess, err := store.GetCopilotSession(ctx, sessionID)
 	if errors.Is(err, db.ErrNotFound) || sess == nil {
 		return "Copilot session not found.", "", nil
 	}
 	if err != nil {
 		return "", "", fmt.Errorf("load copilot session: %w", err)
+	}
+	if allowsGuild != nil && sess.GuildID != "" && !allowsGuild(sess.GuildID) {
+		return "This bot is not configured for this server.", "", nil
+	}
+	if sess.ChannelID != channelID || (guildID != "" && sess.GuildID != guildID) {
+		return "These controls only work inside their copilot session channel.", "", nil
 	}
 	if sess.UserID != userID {
 		return "Only the user who started this copilot session can use these controls.", "", nil
@@ -405,7 +430,7 @@ func executeCopilotButtonAction(ctx context.Context, store copilotSessionStore, 
 		if err := store.CloseCopilotSession(ctx, sess.ID); err != nil {
 			return "", "", fmt.Errorf("close copilot session: %w", err)
 		}
-		if inGuild {
+		if guildID != "" {
 			autoArchiveThreadID = sess.ChannelID
 		}
 		return "🔒 Copilot session closed.", autoArchiveThreadID, nil

@@ -179,8 +179,35 @@ func TestCopilotResetAndCloseOwnership(t *testing.T) {
 		t.Fatalf("owner reset failed; msg=%q resets=%d", msg, len(st.resetCalls))
 	}
 
+	allowGuild1 := func(gid string) bool { return gid == "guild-1" }
+
+	// Wrong channel or wrong guild or disallowed guild rejected without mutating DB.
+	msg, archID, err := executeCopilotButtonAction(context.Background(), st, allowGuild1, copilotActionClose, sessID, "owner-1", "other-thread", "guild-1")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if archID != "" || len(st.closeCalls) != 0 || !strings.Contains(msg, "session channel") {
+		t.Fatalf("channel mismatch button close should be rejected; msg=%q arch=%q closes=%d", msg, archID, len(st.closeCalls))
+	}
+
+	msg, archID, err = executeCopilotButtonAction(context.Background(), st, allowGuild1, copilotActionClose, sessID, "owner-1", "thread-42", "other-guild")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if archID != "" || len(st.closeCalls) != 0 || !strings.Contains(msg, "session channel") {
+		t.Fatalf("guild mismatch button close should be rejected; msg=%q arch=%q closes=%d", msg, archID, len(st.closeCalls))
+	}
+
+	msg, archID, err = executeCopilotButtonAction(context.Background(), st, func(string) bool { return false }, copilotActionClose, sessID, "owner-1", "thread-42", "guild-1")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if archID != "" || len(st.closeCalls) != 0 || !strings.Contains(msg, "not configured") {
+		t.Fatalf("disallowed guild button close should be rejected; msg=%q arch=%q closes=%d", msg, archID, len(st.closeCalls))
+	}
+
 	// Non-owner button close rejected.
-	msg, archID, err := executeCopilotButtonAction(context.Background(), st, copilotActionClose, sessID, "intruder-2", true)
+	msg, archID, err = executeCopilotButtonAction(context.Background(), st, allowGuild1, copilotActionClose, sessID, "intruder-2", "thread-42", "guild-1")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -189,7 +216,7 @@ func TestCopilotResetAndCloseOwnership(t *testing.T) {
 	}
 
 	// Owner button close succeeds and schedules thread auto-archive in guild.
-	msg, archID, err = executeCopilotButtonAction(context.Background(), st, copilotActionClose, sessID, "owner-1", true)
+	msg, archID, err = executeCopilotButtonAction(context.Background(), st, allowGuild1, copilotActionClose, sessID, "owner-1", "thread-42", "guild-1")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -198,7 +225,7 @@ func TestCopilotResetAndCloseOwnership(t *testing.T) {
 	}
 
 	// Re-clicking button on closed session is a clean no-op.
-	msg, archID, err = executeCopilotButtonAction(context.Background(), st, copilotActionReset, sessID, "owner-1", true)
+	msg, archID, err = executeCopilotButtonAction(context.Background(), st, allowGuild1, copilotActionReset, sessID, "owner-1", "thread-42", "guild-1")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

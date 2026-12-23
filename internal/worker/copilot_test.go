@@ -478,3 +478,125 @@ func TestBuildCopilotMessagesTrimsOldestFirstAndCapsPerTurn(t *testing.T) {
 		t.Errorf("total history runes = %d, want <= %d", totalHistoryRunes, copilot.MaxHistoryRunes)
 	}
 }
+
+// TestHandleCopilotTurnStalePreResetAndMissingUserTurnSkips verifies that:
+//  1. A job with TurnSeq <= ContextResetSeq (e.g. redelivered after a manual or
+//     idle reset) returns nil with 0 AI calls, 0 recorded turns, and 0 posts.
+//  2. A job whose user turn at TurnSeq is missing returns nil with 0 AI calls,
+//     0 recorded turns, and 0 posts.
+//  3. Back-to-back newer turns (TurnSeq > payload.TurnSeq) are filtered out so
+//     Turn 1 never sees or answers Turn 2 prematurely.
+func TestHandleCopilotTurnStalePreResetAndMissingUserTurnSkips(t *testing.T) {
+	campID := uuid.New()
+	sessID := uuid.New()
+
+	t.Run("stale_turn_predates_context_reset", func(t *testing.T) {
+		st := &fakeCopilotStore{
+			session: &db.CopilotSession{
+				ID:              sessID,
+				CampaignID:      campID,
+				GuildID:         "guild-1",
+				ChannelID:       "thread-1",
+				UserID:          "dm-1",
+				Role:            db.CopilotRoleDM,
+				Status:          db.CopilotSessionActive,
+				TurnSeq:         3,
+				ContextResetSeq: 3,
+			},
+			camp: &db.Campaign{ID: campID, Name: "Test", Config: json.RawMessage(`{}`)},
+			turns: []db.CopilotTurn{
+				{SessionID: sessID, TurnSeq: 2, Role: db.CopilotTurnRoleUser, Content: "old question"},
+				{SessionID: sessID, TurnSeq: 2, Role: db.CopilotTurnRoleAssistant, Content: "old answer"},
+			},
+		}
+		ai := &fakeCopilotAI{}
+		posts := 0
+		raw, _ := json.Marshal(queue.CopilotTurnPayload{
+			SessionID: sessID, GuildID: "guild-1", ChannelID: "thread-1", UserID: "dm-1", TurnSeq: 2,
+		})
+		w := newCopilotTestWorker()
+		if err := w.handleCopilotTurnWithDeps(context.Background(), st, ai, func(string, string) error {
+			posts++
+			return nil
+		}, raw); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(ai.calls) != 0 || len(st.recordedTurns) != 0 || posts != 0 {
+			t.Fatalf("stale pre-reset job ran side effects: ai=%d recorded=%d posts=%d, want 0/0/0",
+				len(ai.calls), len(st.recordedTurns), posts)
+		}
+	})
+
+	t.Run("missing_user_turn_skips_cleanly", func(t *testing.T) {
+		st := &fakeCopilotStore{
+			session: &db.CopilotSession{
+				ID:         sessID,
+				CampaignID: campID,
+				GuildID:    "guild-1",
+				ChannelID:  "thread-1",
+				UserID:     "dm-1",
+				Role:       db.CopilotRoleDM,
+				Status:     db.CopilotSessionActive,
+				TurnSeq:    2,
+			},
+			camp: &db.Campaign{ID: campID, Name: "Test", Config: json.RawMessage(`{}`)},
+			turns: []db.CopilotTurn{
+				{SessionID: sessID, TurnSeq: 1, Role: db.CopilotTurnRoleUser, Content: "turn 1"},
+			},
+		}
+		ai := &fakeCopilotAI{}
+		posts := 0
+		raw, _ := json.Marshal(queue.CopilotTurnPayload{
+			SessionID: sessID, GuildID: "guild-1", ChannelID: "thread-1", UserID: "dm-1", TurnSeq: 2,
+		})
+		w := newCopilotTestWorker()
+		if err := w.handleCopilotTurnWithDeps(context.Background(), st, ai, func(string, string) error {
+			posts++
+			return nil
+		}, raw); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(ai.calls) != 0 || len(st.recordedTurns) != 0 || posts != 0 {
+			t.Fatalf("missing user turn ran side effects: ai=%d recorded=%d posts=%d, want 0/0/0",
+				len(ai.calls), len(st.recordedTurns), posts)
+		}
+	})
+
+	t.Run("filters_future_turns_above_payload_turn_seq", func(t *testing.T) {
+		st := &fakeCopilotStore{
+			session: &db.CopilotSession{
+				ID:         sessID,
+				CampaignID: campID,
+				GuildID:    "guild-1",
+				ChannelID:  "thread-1",
+				UserID:     "dm-1",
+				Role:       db.CopilotRoleDM,
+				Status:     db.CopilotSessionActive,
+				TurnSeq:    2,
+			},
+			camp: &db.Campaign{ID: campID, Name: "Test", Config: json.RawMessage(`{}`)},
+			turns: []db.CopilotTurn{
+				{SessionID: sessID, TurnSeq: 1, Role: db.CopilotTurnRoleUser, Content: "first question"},
+				{SessionID: sessID, TurnSeq: 2, Role: db.CopilotTurnRoleUser, Content: "second future question"},
+			},
+		}
+		ai := &fakeCopilotAI{
+			responses: []litellm.ChatResult{{Content: "answer to first", FinishReason: "stop"}},
+		}
+		raw, _ := json.Marshal(queue.CopilotTurnPayload{
+			SessionID: sessID, GuildID: "guild-1", ChannelID: "thread-1", UserID: "dm-1", TurnSeq: 1,
+		})
+		w := newCopilotTestWorker()
+		if err := w.handleCopilotTurnWithDeps(context.Background(), st, ai, func(string, string) error { return nil }, raw); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(ai.calls) != 1 {
+			t.Fatalf("ai calls = %d, want 1", len(ai.calls))
+		}
+		for _, m := range ai.calls[0].msgs {
+			if strings.Contains(m.Content, "second future question") {
+				t.Fatalf("Turn 1 prompt leaked Turn 2 message: %+v", ai.calls[0].msgs)
+			}
+		}
+	})
+}
