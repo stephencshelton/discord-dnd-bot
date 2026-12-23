@@ -44,7 +44,10 @@ func TestCampaignConfigCommandRegistered(t *testing.T) {
 			subs[sub.Name] = sub
 		}
 	}
-	for _, want := range []string{"show", "export", "import", "toggle-module", "set-approval"} {
+	for _, want := range []string{
+		"show", "export", "import", "toggle-module", "set-approval",
+		"edit-persona", "edit-prompts", "edit-broadcast", "edit-event", "edit-event-outcomes",
+	} {
 		if _, ok := subs[want]; !ok {
 			t.Errorf("campaign-config missing subcommand %q", want)
 		}

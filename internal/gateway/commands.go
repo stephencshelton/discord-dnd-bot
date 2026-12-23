@@ -181,6 +181,50 @@ func allCommandSpecs() []commandSpec {
 						},
 					},
 				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "edit-persona",
+					Description: "Create or edit a campaign persona via a form (requires Manage Server)",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{
+							Name:         "key",
+							Description:  "Existing persona key to edit (leave blank to add a new persona)",
+							Required:     false,
+							Autocomplete: true,
+						},
+					},
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "edit-prompts",
+					Description: "Edit campaign prompt tuning fields via a form (requires Manage Server)",
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "edit-broadcast",
+					Description: "Edit in-world broadcast settings via a form (requires Manage Server)",
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "edit-event",
+					Description: "Create or edit an event's basic settings via a form (requires Manage Server)",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{
+							Name:         "key",
+							Description:  "Event key slug (existing to edit, or a new slug to create)",
+							Required:     true,
+							Autocomplete: true,
+						},
+					},
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "edit-event-outcomes",
+					Description: "Edit an existing event's outcomes and check settings (requires Manage Server)",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{
+							Name:         "key",
+							Description:  "Existing event key to edit outcomes for",
+							Required:     true,
+							Autocomplete: true,
+						},
+					},
+				},
 			},
 		}},
 

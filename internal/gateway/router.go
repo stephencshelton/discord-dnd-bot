@@ -341,6 +341,10 @@ func (g *Gateway) registerDefaultRoutes() {
 		PrefixCustomID(configComponentPrefix),
 		g.handleConfigButton,
 	)
+	g.router.RegisterModal(
+		PrefixCustomID(configEditModalPrefix),
+		g.handleConfigEditModalSubmit,
+	)
 	g.router.RegisterThreadMessage(g.handleEventThreadMessage)
 }
 

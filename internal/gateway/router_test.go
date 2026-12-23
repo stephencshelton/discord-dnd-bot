@@ -268,6 +268,12 @@ func TestRegisterDefaultRoutesCoversExistingFlows(t *testing.T) {
 		worldEditModalPrefix + ":location",
 		characterAddModalID,
 		reviewCustomID(reviewModal, pid),
+		configEditModalPersonaNewID,
+		configEditModalPersonaPrefix + "guide",
+		configEditModalPromptsID,
+		configEditModalBroadcastID,
+		configEditModalEventBasicPrefix + "tavern_rumors",
+		configEditModalEventOutcomesPrefix + "tavern_rumors",
 	}
 	for _, cid := range wantModals {
 		if g.router.matchModal(cid) == nil {
