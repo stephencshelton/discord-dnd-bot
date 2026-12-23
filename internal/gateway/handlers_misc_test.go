@@ -140,8 +140,25 @@ func TestAutocompleteCandidateBuilders(t *testing.T) {
 		t.Errorf("activeEventAutocompleteCandidates = %+v, want only active event %s", activeEvs, activeID)
 	}
 
-	if personas := personaAutocompleteCandidates(pack); len(personas) != 1 || personas[0].Value != "quartermaster" {
+	if personas := personaAutocompleteCandidates(pack); len(personas) != 1 || personas[0].Name != "Quartermaster (quartermaster)" || personas[0].Value != "quartermaster" {
 		t.Errorf("personaAutocompleteCandidates = %+v", personas)
+	}
+
+	// Personas whose display name already includes parentheses must still emit
+	// the human-readable label as Name and strictly the slug key as Value.
+	parenPack := &campaignpack.Pack{
+		Personas: map[string]campaignpack.Persona{
+			"zev": {Name: "Zev (Borant PR Agent)"},
+		},
+	}
+	zevChoices := filterAutocompleteChoices(personaAutocompleteCandidates(parenPack), "zev")
+	if len(zevChoices) != 1 {
+		t.Fatalf("zev autocomplete choices = %d, want 1", len(zevChoices))
+	}
+	zevChoice := zevChoices[0].(discord.AutocompleteChoiceString)
+	if zevChoice.Name != "Zev (Borant PR Agent) (zev)" || zevChoice.Value != "zev" {
+		t.Errorf("zev choice = {Name:%q Value:%q}, want Name=%q Value=%q",
+			zevChoice.Name, zevChoice.Value, "Zev (Borant PR Agent) (zev)", "zev")
 	}
 
 	olderID, newerID := uuid.New(), uuid.New()

@@ -771,6 +771,12 @@ func TestCopilotPlanPlayerExecution(t *testing.T) {
 	if len(st.claimedDrops) != 1 || st.claimedDrops[0] != dropID || dmReceipts != 1 {
 		t.Errorf("claimedDrops=%+v dmReceipts=%d", st.claimedDrops, dmReceipts)
 	}
+	if !strings.Contains(res.cardEmbed.Description, "Purchased 2x **Stimpack**") || strings.Contains(res.cardEmbed.Description, "(`stim`)") {
+		t.Errorf("shop_buy receipt should omit raw slug, got:\n%s", res.cardEmbed.Description)
+	}
+	if !strings.Contains(res.cardEmbed.Description, "Crafted **Field Salve**") || strings.Contains(res.cardEmbed.Description, "(`salve`)") {
+		t.Errorf("shop_craft receipt should omit raw slug, got:\n%s", res.cardEmbed.Description)
+	}
 	if !strings.Contains(res.cardEmbed.Description, "Meet at Pier 9 at midnight.") {
 		t.Errorf("receipt missing revealed drop text:\n%s", res.cardEmbed.Description)
 	}

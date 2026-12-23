@@ -152,10 +152,11 @@ func (g *Gateway) handleCopilotStart(ctx context.Context, ic *ictx) error {
 
 	personaName := ""
 	if personaKey != "" {
-		p, ok := pack.Personas[personaKey]
+		resolvedKey, p, ok := resolveCopilotPersona(personaKey, pack.Personas)
 		if !ok {
 			return ic.reply(formatUnknownCopilotPersona(personaKey, pack.Personas), true)
 		}
+		personaKey = resolvedKey
 		personaName = strings.TrimSpace(p.Name)
 		if personaName == "" {
 			personaName = personaKey
@@ -191,7 +192,7 @@ func (g *Gateway) handleCopilotStart(ctx context.Context, ic *ictx) error {
 
 		embed := copilotWelcomeEmbed(camp.Name, sess.Role, personaName)
 		components := copilotControlComponents(sess.ID)
-		if err := g.postCopilotWelcome(threadID, userID, embed, components); err != nil {
+		if err := g.postCopilotWelcome(ctx, threadID, userID, embed, components); err != nil {
 			log.Warn("post copilot thread welcome failed", "thread_id", threadID, "err", err)
 		}
 		return ic.followup(fmt.Sprintf("Started your private copilot session in <#%s>.", threadID))
@@ -223,6 +224,41 @@ func (g *Gateway) handleCopilotStart(ctx context.Context, ic *ictx) error {
 	embed := copilotWelcomeEmbed(camp.Name, sess.Role, personaName)
 	components := copilotControlComponents(sess.ID)
 	return ic.replyEmbedComponents(embed, components, false)
+}
+
+// resolveCopilotPersona resolves a /copilot start persona option against
+// campaign pack personas. It checks exact key first, then case-insensitive key,
+// then autocomplete display label ("<Name> (<key>)") or display name so a user
+// who edits or re-submits an autocomplete pill never hits a false unknown error.
+func resolveCopilotPersona(raw string, personas map[string]campaignpack.Persona) (string, campaignpack.Persona, bool) {
+	input := strings.TrimSpace(raw)
+	if input == "" || len(personas) == 0 {
+		return "", campaignpack.Persona{}, false
+	}
+	if p, ok := personas[input]; ok {
+		return input, p, true
+	}
+	keys := make([]string, 0, len(personas))
+	for k := range personas {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		if strings.EqualFold(k, input) {
+			return k, personas[k], true
+		}
+	}
+	for _, k := range keys {
+		p := personas[k]
+		name := strings.TrimSpace(p.Name)
+		if name == "" {
+			continue
+		}
+		if strings.EqualFold(name, input) || strings.EqualFold(fmt.Sprintf("%s (%s)", name, k), input) {
+			return k, p, true
+		}
+	}
+	return "", campaignpack.Persona{}, false
 }
 
 func formatUnknownCopilotPersona(key string, personas map[string]campaignpack.Persona) string {
@@ -266,7 +302,7 @@ func (g *Gateway) createCopilotPrivateThread(parentChannelID, name string) (stri
 	return th.ID().String(), nil
 }
 
-func (g *Gateway) postCopilotWelcome(threadID, userID string, embed discord.Embed, components []discord.LayoutComponent) error {
+func (g *Gateway) postCopilotWelcome(ctx context.Context, threadID, userID string, embed discord.Embed, components []discord.LayoutComponent) error {
 	tid, err := snowflake.Parse(threadID)
 	if err != nil {
 		return err
@@ -279,8 +315,18 @@ func (g *Gateway) postCopilotWelcome(threadID, userID string, embed discord.Embe
 	if uid, perr := snowflake.Parse(userID); perr == nil {
 		msg.AllowedMentions = &discord.AllowedMentions{Users: []snowflake.ID{uid}}
 	}
-	_, err = g.client.Rest.CreateMessage(tid, msg)
-	return err
+	sent, err := g.client.Rest.CreateMessage(tid, msg)
+	if err != nil {
+		return err
+	}
+	// Best-effort pin so Reset Context / Close Session controls remain one
+	// click away in long copilot threads without ever failing /copilot start.
+	if sent != nil {
+		if perr := g.client.Rest.PinMessage(tid, sent.ID); perr != nil {
+			logging.FromContext(ctx, g.logger()).Debug("pin copilot welcome message failed", "thread_id", threadID, "message_id", sent.ID, "err", perr)
+		}
+	}
+	return nil
 }
 
 func (g *Gateway) handleCopilotReset(ctx context.Context, ic *ictx) error {

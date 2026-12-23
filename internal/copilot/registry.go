@@ -34,6 +34,10 @@ type ToolSpec struct {
 	Name        string
 	Description string
 	Parameters  json.RawMessage
+	// DefinitionForRole optionally builds a role-scoped (description, parameters)
+	// pair for ToolsFor(role). Used by shared tools like propose_plan whose
+	// allowed action enum and parameter reference differ between RoleDM and RolePlayer.
+	DefinitionForRole func(role Role) (description string, parameters json.RawMessage)
 	// AllowedRole restricts this tool to a specific Role when non-empty (e.g.
 	// RoleDM). Empty means available to both RolePlayer and RoleDM.
 	AllowedRole Role
@@ -89,12 +93,17 @@ func (r *Registry) ToolsFor(role Role) []litellm.Tool {
 		if spec.AllowedRole != "" && spec.AllowedRole != role {
 			continue
 		}
+		desc := spec.Description
+		params := spec.Parameters
+		if spec.DefinitionForRole != nil {
+			desc, params = spec.DefinitionForRole(role)
+		}
 		out = append(out, litellm.Tool{
 			Type: "function",
 			Function: litellm.ToolFunction{
 				Name:        spec.Name,
-				Description: spec.Description,
-				Parameters:  spec.Parameters,
+				Description: desc,
+				Parameters:  params,
 			},
 		})
 	}

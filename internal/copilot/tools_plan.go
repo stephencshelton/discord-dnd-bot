@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -127,34 +128,115 @@ func AllowedActionForRole(role Role, actionKind string) bool {
 	}
 }
 
+// AllowedActionsForRole returns the sorted list of action kinds permitted for
+// role, derived directly from the RBAC maps so tool schemas, error messages,
+// and runtime checks share a single source of truth.
+func AllowedActionsForRole(role Role) []string {
+	var src map[string]bool
+	switch role {
+	case RolePlayer:
+		src = playerActionKinds
+	case RoleDM:
+		src = dmActionKinds
+	default:
+		return nil
+	}
+	out := make([]string, 0, len(src))
+	for k := range src {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}
+
+const (
+	proposePlanBaseDescription = "Validate and stage up to 5 role-authorized actions into a pending execution plan for explicit user confirmation. " +
+		"Mutations are never applied immediately; invalid parameters or campaign pack schema errors are returned without persisting a plan."
+
+	proposePlanDMParamRef = " Action params by kind: " +
+		"upsert_persona:{key,persona:{name,instructions,style?,appearance?,color?}}; " +
+		"upsert_event:{key,event:{label,mode,description?,access?,persona_key?,max_turns?,clock_key?,clock_cost?,meter_cost_key?,meter_cost?,currency_key?,currency_cost?,formula_key?,stat_key?,approval_kind?,success_outcome?,failure_outcome?}}; " +
+		"edit_prompts:{voice_style?,art_style?,notes_focus?,prep_focus?,recap_tone?,extract_focus?,critic_focus?}; " +
+		"edit_broadcast:{persona_key?,title?,schedule_interval_hours?,background_templates?,include_fronts?}; " +
+		"toggle_module:{module,enabled}; " +
+		"set_approval:{kind,mode}; " +
+		"set_clock:{key,label,max_value,unit?,current_value?,direction?,hard_capped?,visibility?}; " +
+		"tick_clock:{key,delta,reason?}; " +
+		"reset_clock:{key,reason?}; " +
+		"adjust_meter:{character_name? or character_id?,key,delta,label?,reason?}; " +
+		"send_drop:{recipient_user_id,kind,title,sealed_summary,reveal_payload:{reveal_text,...},persona_key?,opt_in_tag?}; " +
+		"invite_event:{event_key,target_user_id,hook_note?}; " +
+		"trigger_world_tick:{front_key?}; " +
+		"trigger_broadcast:{note?}."
+
+	proposePlanPlayerParamRef = " Action params by kind: " +
+		"shop_buy:{item_key,quantity?}; " +
+		"shop_craft:{recipe_key}; " +
+		"start_event:{event_key,note?}; " +
+		"claim_drop:{drop_id,decision:\"open\"|\"accept\"|\"decline\"}; " +
+		"set_drop_opt_in:{opt_in_tag,enabled}."
+)
+
+func proposePlanDefinitionForRole(role Role) (string, json.RawMessage) {
+	desc := proposePlanBaseDescription
+	switch role {
+	case RoleDM:
+		desc += proposePlanDMParamRef
+	case RolePlayer:
+		desc += proposePlanPlayerParamRef
+	}
+
+	kindProp := map[string]any{
+		"type":        "string",
+		"description": "Role-authorized action kind.",
+	}
+	if allowed := AllowedActionsForRole(role); len(allowed) > 0 {
+		kindProp["enum"] = allowed
+	}
+
+	schema := map[string]any{
+		"type":     "object",
+		"required": []string{"summary", "actions"},
+		"properties": map[string]any{
+			"summary": map[string]any{
+				"type":        "string",
+				"description": "Short human-readable summary of what this plan will do.",
+			},
+			"actions": map[string]any{
+				"type":     "array",
+				"minItems": 1,
+				"maxItems": MaxPlanActions,
+				"items": map[string]any{
+					"type":     "object",
+					"required": []string{"kind", "params"},
+					"properties": map[string]any{
+						"kind": kindProp,
+						"params": map[string]any{
+							"type":        "object",
+							"description": "Action-specific parameters matching the chosen kind.",
+						},
+					},
+					"additionalProperties": false,
+				},
+			},
+		},
+		"additionalProperties": false,
+	}
+	raw, err := json.Marshal(schema)
+	if err != nil {
+		// Schema is built exclusively from static JSON-safe maps/slices; panic
+		// surfaces any programmer bug immediately in unit tests.
+		panic(fmt.Sprintf("marshal propose_plan schema for role %q: %v", role, err))
+	}
+	return desc, json.RawMessage(raw)
+}
+
 func (r *Registry) registerPlanTools() {
 	r.register(ToolSpec{
-		Name: "propose_plan",
-		Description: "Validate and stage up to 5 role-authorized actions into a pending execution plan for explicit user confirmation. " +
-			"Mutations are never applied immediately; invalid parameters or campaign pack schema errors are returned without persisting a plan.",
-		Parameters: json.RawMessage(`{
-			"type":"object",
-			"required":["summary","actions"],
-			"properties":{
-				"summary":{"type":"string","description":"Short human-readable summary of what this plan will do."},
-				"actions":{
-					"type":"array",
-					"minItems":1,
-					"maxItems":5,
-					"items":{
-						"type":"object",
-						"required":["kind","params"],
-						"properties":{
-							"kind":{"type":"string","description":"Role-authorized action kind."},
-							"params":{"type":"object","description":"Action-specific parameters."}
-						},
-						"additionalProperties":false
-					}
-				}
-			},
-			"additionalProperties":false
-		}`),
-		Handler: r.handleProposePlan,
+		Name:              "propose_plan",
+		Description:       proposePlanBaseDescription,
+		DefinitionForRole: proposePlanDefinitionForRole,
+		Handler:           r.handleProposePlan,
 	})
 }
 
@@ -194,8 +276,8 @@ func (r *Registry) handleProposePlan(ctx context.Context, execCtx ExecContext, a
 	packMutated := false
 	for idx, act := range in.Actions {
 		if !AllowedActionForRole(execCtx.Role, act.Kind) {
-			return nil, fmt.Errorf("%w: action[%d] kind %q is not permitted for role %q",
-				ErrUnauthorized, idx, act.Kind, execCtx.Role)
+			return nil, fmt.Errorf("%w: action[%d] kind %q is not permitted for role %q (allowed kinds: %s)",
+				ErrUnauthorized, idx, act.Kind, execCtx.Role, strings.Join(AllowedActionsForRole(execCtx.Role), ", "))
 		}
 		if len(bytes.TrimSpace(act.Params)) == 0 {
 			return nil, fmt.Errorf("%w: action[%d] (%s): params object is required", ErrInvalidArguments, idx, act.Kind)
@@ -550,8 +632,14 @@ func ApplyConfigAction(pack *campaignpack.Pack, act PlanAction) (string, error) 
 	switch act.Kind {
 	case ActionUpsertPersona:
 		var p struct {
-			Key     string               `json:"key"`
-			Persona campaignpack.Persona `json:"persona"`
+			Key     string `json:"key"`
+			Persona struct {
+				Name         string  `json:"name"`
+				Instructions string  `json:"instructions"`
+				Style        string  `json:"style,omitempty"`
+				Appearance   *string `json:"appearance,omitempty"`
+				Color        int     `json:"color,omitempty"`
+			} `json:"persona"`
 		}
 		if err := decodeStrictJSON(act.Params, &p); err != nil {
 			return "", err
@@ -563,7 +651,20 @@ func ApplyConfigAction(pack *campaignpack.Pack, act PlanAction) (string, error) 
 		if pack.Personas == nil {
 			pack.Personas = make(map[string]campaignpack.Persona)
 		}
-		pack.Personas[key] = p.Persona
+		appearance := ""
+		if existing, ok := pack.Personas[key]; ok {
+			appearance = existing.Appearance
+		}
+		if p.Persona.Appearance != nil {
+			appearance = *p.Persona.Appearance
+		}
+		pack.Personas[key] = campaignpack.Persona{
+			Name:         p.Persona.Name,
+			Instructions: p.Persona.Instructions,
+			Style:        p.Persona.Style,
+			Appearance:   appearance,
+			Color:        p.Persona.Color,
+		}
 		if name := strings.TrimSpace(p.Persona.Name); name != "" {
 			return fmt.Sprintf("Updated persona `%s` (%s)", key, name), nil
 		}

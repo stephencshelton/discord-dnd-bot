@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
 	"github.com/stephencshelton/discord-dnd-bot/internal/drops"
 	"github.com/stephencshelton/discord-dnd-bot/internal/litellm"
@@ -685,5 +687,165 @@ func TestNewReadOnlyRegistryOmitsAndRejectsProposePlan(t *testing.T) {
 		if !errors.Is(err, ErrUnknownTool) {
 			t.Fatalf("Execute(propose_plan) for role %q = %v, want ErrUnknownTool", role, err)
 		}
+	}
+}
+
+// TestProposePlanRoleScopedSchemaAndEnum guards that ToolsFor(role) emits a
+// role-scoped JSON Schema enum of exact permitted action kinds and concise
+// parameter docs so models never hallucinate action names or parameter shapes.
+func TestProposePlanRoleScopedSchemaAndEnum(t *testing.T) {
+	st, _, _ := newFixtureStore()
+	reg := NewRegistry(st, nil)
+
+	extractProposePlan := func(role Role) (string, []string) {
+		t.Helper()
+		for _, tl := range reg.ToolsFor(role) {
+			if tl.Function.Name != "propose_plan" {
+				continue
+			}
+			var schema struct {
+				Properties struct {
+					Actions struct {
+						Items struct {
+							Properties struct {
+								Kind struct {
+									Enum []string `json:"enum"`
+								} `json:"kind"`
+							} `json:"properties"`
+						} `json:"items"`
+					} `json:"actions"`
+				} `json:"properties"`
+			}
+			if err := json.Unmarshal(tl.Function.Parameters, &schema); err != nil {
+				t.Fatalf("unmarshal propose_plan schema for %q: %v", role, err)
+			}
+			return tl.Function.Description, schema.Properties.Actions.Items.Properties.Kind.Enum
+		}
+		t.Fatalf("propose_plan not found in ToolsFor(%q)", role)
+		return "", nil
+	}
+
+	dmDesc, dmEnum := extractProposePlan(RoleDM)
+	wantDM := AllowedActionsForRole(RoleDM)
+	if len(wantDM) != 14 {
+		t.Fatalf("AllowedActionsForRole(RoleDM) count = %d, want 14", len(wantDM))
+	}
+	if !slices.Equal(dmEnum, wantDM) {
+		t.Errorf("DM propose_plan enum = %v, want %v", dmEnum, wantDM)
+	}
+	for _, snippet := range []string{"upsert_persona:{key,persona:{name,instructions,style?,appearance?,color?}}", "adjust_meter:{character_name? or character_id?,key,delta,label?,reason?}"} {
+		if !strings.Contains(dmDesc, snippet) {
+			t.Errorf("DM propose_plan description missing %q:\n%s", snippet, dmDesc)
+		}
+	}
+	if strings.Contains(dmDesc, "shop_buy:") {
+		t.Errorf("DM propose_plan description leaked player action docs:\n%s", dmDesc)
+	}
+
+	playerDesc, playerEnum := extractProposePlan(RolePlayer)
+	wantPlayer := AllowedActionsForRole(RolePlayer)
+	if len(wantPlayer) != 5 {
+		t.Fatalf("AllowedActionsForRole(RolePlayer) count = %d, want 5", len(wantPlayer))
+	}
+	if !slices.Equal(playerEnum, wantPlayer) {
+		t.Errorf("Player propose_plan enum = %v, want %v", playerEnum, wantPlayer)
+	}
+	for _, snippet := range []string{"shop_buy:{item_key,quantity?}", "claim_drop:{drop_id,decision:"} {
+		if !strings.Contains(playerDesc, snippet) {
+			t.Errorf("Player propose_plan description missing %q:\n%s", snippet, playerDesc)
+		}
+	}
+	if strings.Contains(playerDesc, "upsert_persona:") {
+		t.Errorf("Player propose_plan description leaked DM action docs:\n%s", playerDesc)
+	}
+}
+
+// TestProposePlanUnknownKindListsAllowedKinds ensures rejected action kinds
+// return ErrUnauthorized with the sorted allowed kinds for the caller's role.
+func TestProposePlanUnknownKindListsAllowedKinds(t *testing.T) {
+	st, campID, _ := newFixtureStore()
+	reg := NewRegistry(st, nil)
+
+	_, err := reg.Execute(context.Background(), ExecContext{
+		CampaignID:  campID,
+		GuildID:     "guild-1",
+		ActorUserID: "dm-1",
+		Role:        RoleDM,
+		SessionID:   uuid.New(),
+	}, litellm.ToolCall{
+		Function: litellm.ToolCallFunction{
+			Name:      "propose_plan",
+			Arguments: `{"summary":"Create persona","actions":[{"kind":"create_persona","params":{}}]}`,
+		},
+	})
+	if !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("err = %v, want ErrUnauthorized", err)
+	}
+	if !strings.Contains(err.Error(), "upsert_persona") || !strings.Contains(err.Error(), "adjust_meter") {
+		t.Errorf("error should list allowed DM kinds, got: %v", err)
+	}
+}
+
+// TestApplyConfigActionUpsertPersonaAppearance verifies upsert_persona accepts
+// and persists appearance, preserves existing appearance when omitted on an
+// update, and clears appearance when explicitly set to empty string.
+func TestApplyConfigActionUpsertPersonaAppearance(t *testing.T) {
+	pack := &campaignpack.Pack{}
+
+	// 1. Create with appearance.
+	_, err := ApplyConfigAction(pack, PlanAction{
+		Kind: ActionUpsertPersona,
+		Params: json.RawMessage(`{
+			"key": "zev",
+			"persona": {
+				"name": "Zev (Borant PR Agent)",
+				"instructions": "Be upbeat and corporate.",
+				"style": "corporate",
+				"appearance": "Small blue amphibious alien in a crisp suit."
+			}
+		}`),
+	})
+	if err != nil {
+		t.Fatalf("create persona with appearance failed: %v", err)
+	}
+	if got := pack.Personas["zev"].Appearance; got != "Small blue amphibious alien in a crisp suit." {
+		t.Fatalf("Appearance after create = %q, want saved appearance", got)
+	}
+
+	// 2. Update without appearance field -> must preserve existing appearance.
+	_, err = ApplyConfigAction(pack, PlanAction{
+		Kind: ActionUpsertPersona,
+		Params: json.RawMessage(`{
+			"key": "zev",
+			"persona": {
+				"name": "Zev (Borant PR Agent)",
+				"instructions": "Be upbeat and slightly nervous."
+			}
+		}`),
+	})
+	if err != nil {
+		t.Fatalf("update persona omitting appearance failed: %v", err)
+	}
+	if got := pack.Personas["zev"].Appearance; got != "Small blue amphibious alien in a crisp suit." {
+		t.Errorf("Appearance after omitted update = %q, want preserved appearance", got)
+	}
+
+	// 3. Explicit empty string clears appearance.
+	_, err = ApplyConfigAction(pack, PlanAction{
+		Kind: ActionUpsertPersona,
+		Params: json.RawMessage(`{
+			"key": "zev",
+			"persona": {
+				"name": "Zev (Borant PR Agent)",
+				"instructions": "Be upbeat.",
+				"appearance": ""
+			}
+		}`),
+	})
+	if err != nil {
+		t.Fatalf("update persona clearing appearance failed: %v", err)
+	}
+	if got := pack.Personas["zev"].Appearance; got != "" {
+		t.Errorf("Appearance after explicit clear = %q, want empty", got)
 	}
 }

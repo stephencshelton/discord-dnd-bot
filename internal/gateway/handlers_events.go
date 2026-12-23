@@ -1735,7 +1735,7 @@ func buildEventInviteReviewView(
 			targetText = fmt.Sprintf("**%s** (<@%s>)", cn, inv.TargetUserID)
 		}
 		var val strings.Builder
-		fmt.Fprintf(&val, "Player: %s · Event: `%s`", targetText, inv.EventTypeKey)
+		fmt.Fprintf(&val, "Player: %s", targetText)
 		if !inv.CreatedAt.IsZero() {
 			fmt.Fprintf(&val, " · <t:%d:R>", inv.CreatedAt.Unix())
 		}
