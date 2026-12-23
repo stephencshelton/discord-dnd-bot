@@ -423,6 +423,24 @@ To test slash commands, voice capture, S3 audio checkpointing, prompts, and work
    docker compose down -v
    ```
 
+#### Optional local LiteLLM proxy (`--profile litellm`)
+
+To run a self-contained local stack that mirrors the deployed proxy architecture 1:1 (no external LiteLLM cluster required, zero Go code changes), enable the stateless `litellm` profile alongside `stt`:
+
+```bash
+docker compose --profile litellm --profile stt up -d --build
+```
+
+Set `GOOGLE_AI_STUDIO_KEY`, `LITELLM_BASE_URL=http://litellm:4000`, `LITELLM_API_KEY=sk-local-dev`, `LITELLM_EMBED_DIM=1024`, and the logical route names (`dnd-chat`, `dnd-notes`, `dnd-recap`, `dnd-state`, `dnd-ask`, `dnd-lore`, `dnd-embed`, `dnd-image`, `voice-transcribe`) in your gitignored `.env` (see `.env.example`).
+
+[`litellm-config.yaml`](litellm-config.yaml) maps those logical routes to Google AI Studio Gemini models (with automatic fallback to GA `gemini-3.5-flash` on transient preview `503`s and 1024-dim `gemini-embedding-001` embeddings) and forwards `voice-transcribe` to the local `stt` (`speaches`) container at `http://stt:8000/v1` (so you do not need `LITELLM_TRANSCRIBE_BASE_URL`). LiteLLM listens on `http://127.0.0.1:${LITELLM_PORT:-4000}`.
+
+To swap any upstream model or reasoning effort locally without touching or restarting Go code, edit `litellm-config.yaml` and restart only the proxy:
+
+```bash
+docker compose --profile litellm restart litellm
+```
+
 ## Docker
 
 The multi-stage Dockerfile builds one service binary per image. The gateway and worker use separate tags so they can be deployed and scaled independently:

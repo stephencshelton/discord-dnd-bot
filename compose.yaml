@@ -189,6 +189,40 @@ services:
         condition: service_completed_successfully
     restart: unless-stopped
 
+  # Optional stateless local LiteLLM proxy mirroring the deployed logical routes
+  # in ./litellm-config.yaml. Enable with:
+  #   docker compose --profile litellm --profile stt up -d --build
+  # Gateway and worker intentionally do not depend_on this service so the base
+  # stack still works unchanged when pointing at an external/host LiteLLM proxy.
+  litellm:
+    image: ghcr.io/berriai/litellm:main-latest
+    profiles: ["litellm"]
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    environment:
+      GEMINI_API_KEY: ${GOOGLE_AI_STUDIO_KEY:-}
+      LITELLM_MASTER_KEY: ${LITELLM_API_KEY:-sk-local-dev}
+    ports:
+      # Bind to loopback only, consistent with every other local dev service.
+      - "127.0.0.1:${LITELLM_PORT:-4000}:4000"
+    volumes:
+      - ./litellm-config.yaml:/app/config.yaml:ro
+    healthcheck:
+      # Probe /health/liveliness (not /health, which calls every upstream model
+      # and burns quota or fails on transient preview 503s). Use python3 because
+      # it is guaranteed present in the LiteLLM Python runtime image.
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=3)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    restart: unless-stopped
+
   # Optional local CPU speech-to-text server (speaches / faster-whisper).
   # Enable with `docker compose --profile stt up -d --build` and set
   # LITELLM_TRANSCRIBE_BASE_URL=http://stt:8000 and
