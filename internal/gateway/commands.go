@@ -485,6 +485,15 @@ func allCommandSpecs() []commandSpec {
 					},
 				},
 				discord.ApplicationCommandOptionSubCommand{
+					Name:        "invite",
+					Description: "Start a configured event for a player (DM / Manage Server only)",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{Name: "type", Description: "Event type key from your campaign pack", Required: true, Autocomplete: true},
+						discord.ApplicationCommandOptionUser{Name: "player", Description: "Player to invite into the event", Required: true},
+						discord.ApplicationCommandOptionString{Name: "note", Description: "Optional opening context or hook for the scene"},
+					},
+				},
+				discord.ApplicationCommandOptionSubCommand{
 					Name:        "list",
 					Description: "List configured event types and your recent between-session events",
 				},

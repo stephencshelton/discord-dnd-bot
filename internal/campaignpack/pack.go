@@ -211,6 +211,26 @@ func ValidEventMode(m EventMode) bool {
 	return m == EventModeFormulaScene || m == EventModePersonaThread
 }
 
+// EventAccess controls who may initiate an async event via /event start vs
+// /event invite.
+type EventAccess string
+
+const (
+	// EventAccessPlayer allows any player in the server to initiate the event
+	// with /event start (default when access is omitted).
+	EventAccessPlayer EventAccess = "player"
+
+	// EventAccessDMOnly restricts initiation to a DM / server manager via
+	// /event invite (or /event start with Manage Server).
+	EventAccessDMOnly EventAccess = "dm_only"
+)
+
+// ValidEventAccess reports whether a is empty (defaults to player) or a
+// recognized EventAccess value.
+func ValidEventAccess(a EventAccess) bool {
+	return a == "" || a == EventAccessPlayer || a == EventAccessDMOnly
+}
+
 // EventOutcomeSpec defines the bounded mechanical and ledger effects of an
 // event outcome branch (e.g., success vs. failure). All fields are optional so
 // a campaign can emit ledger-only notes, meter deltas, currency deltas, or VTT
@@ -231,6 +251,7 @@ type EventTypeSpec struct {
 	Label          string            `json:"label"`
 	Description    string            `json:"description,omitempty"`
 	Mode           EventMode         `json:"mode"`
+	Access         EventAccess       `json:"access,omitempty"`
 	PersonaKey     string            `json:"persona_key,omitempty"`
 	ClockKey       string            `json:"clock_key,omitempty"`
 	ClockCost      int64             `json:"clock_cost,omitempty"`
@@ -263,6 +284,21 @@ func (e EventTypeSpec) EffectiveApprovalKind() string {
 		return k
 	}
 	return "async_event"
+}
+
+// EffectiveAccess returns the resolved access policy for this event type,
+// defaulting empty to EventAccessPlayer.
+func (e EventTypeSpec) EffectiveAccess() EventAccess {
+	if e.Access == EventAccessDMOnly {
+		return EventAccessDMOnly
+	}
+	return EventAccessPlayer
+}
+
+// IsDMOnly reports whether this event type requires Manage Server / DM
+// permission to initiate.
+func (e EventTypeSpec) IsDMOnly() bool {
+	return e.EffectiveAccess() == EventAccessDMOnly
 }
 
 // CatalogItemSpec declares a purchasable item in a campaign's between-session
@@ -736,6 +772,9 @@ func validateEventType(p *Pack, key string, e EventTypeSpec) error {
 	}
 	if !ValidEventMode(e.Mode) {
 		return fmt.Errorf("event %q: invalid mode %q (want %q or %q)", key, e.Mode, EventModeFormulaScene, EventModePersonaThread)
+	}
+	if !ValidEventAccess(e.Access) {
+		return fmt.Errorf("event %q: invalid access %q (want %q or %q)", key, e.Access, EventAccessPlayer, EventAccessDMOnly)
 	}
 	if e.PersonaKey != "" {
 		if err := validateKey("event persona", e.PersonaKey); err != nil {

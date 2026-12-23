@@ -108,3 +108,73 @@ func TestBuildEventListEmbedBoundsLargeLists(t *testing.T) {
 	embed := buildEventListEmbed("Kyonin", &campaignpack.Pack{Events: events}, recent)
 	assertEmbedWithinDiscordLimits(t, embed)
 }
+
+// TestCheckEventStartAccessEnforcesDMOnly verifies that dm_only events reject
+// non-manager players on /event start with an actionable /event invite message,
+// while allowing managers and player-access events through.
+func TestCheckEventStartAccessEnforcesDMOnly(t *testing.T) {
+	dmSpec := campaignpack.EventTypeSpec{
+		Label:  "Patron Summons",
+		Mode:   campaignpack.EventModePersonaThread,
+		Access: campaignpack.EventAccessDMOnly,
+	}
+	if msg := checkEventStartAccess(dmSpec, false); !strings.Contains(msg, "Patron Summons") || !strings.Contains(msg, "/event invite") {
+		t.Errorf("non-DM checkEventStartAccess(dm_only) = %q, want rejection mentioning label and /event invite", msg)
+	}
+	if msg := checkEventStartAccess(dmSpec, true); msg != "" {
+		t.Errorf("DM checkEventStartAccess(dm_only) = %q, want empty (allowed)", msg)
+	}
+
+	playerSpec := campaignpack.EventTypeSpec{
+		Label: "Workshop",
+		Mode:  campaignpack.EventModeFormulaScene,
+	}
+	if msg := checkEventStartAccess(playerSpec, false); msg != "" {
+		t.Errorf("non-DM checkEventStartAccess(player) = %q, want empty (allowed)", msg)
+	}
+}
+
+// TestValidateEventInviteTargetRejectsBotsAndMissing verifies /event invite
+// rejects missing user options, empty IDs, and bot accounts while accepting
+// normal player targets.
+func TestValidateEventInviteTargetRejectsBotsAndMissing(t *testing.T) {
+	if msg := validateEventInviteTarget(userInfo{}, false); msg == "" {
+		t.Error("missing user option should be rejected")
+	}
+	if msg := validateEventInviteTarget(userInfo{ID: "   "}, true); msg == "" {
+		t.Error("empty user ID should be rejected")
+	}
+	if msg := validateEventInviteTarget(userInfo{ID: "12345", DisplayName: "Bot", Bot: true}, true); !strings.Contains(strings.ToLower(msg), "bot") {
+		t.Errorf("bot target rejection = %q, want message mentioning bots", msg)
+	}
+	if msg := validateEventInviteTarget(userInfo{ID: "12345", DisplayName: "Alice", Bot: false}, true); msg != "" {
+		t.Errorf("valid player target returned unexpected error: %q", msg)
+	}
+}
+
+// TestFormatEventStartConfirmationMentionsInvitedPlayer verifies /event invite
+// confirmations mention the invited player and link the thread channel.
+func TestFormatEventStartConfirmationMentionsInvitedPlayer(t *testing.T) {
+	ev := &db.AsyncEvent{ID: uuid.New(), MaxTurns: 5}
+	threadSpec := campaignpack.EventTypeSpec{Label: "Patron Summons", Mode: campaignpack.EventModePersonaThread}
+	msg := formatEventStartConfirmation(threadSpec, ev, "998877", eventStartTarget{
+		userID:      "424242",
+		displayName: "Alice",
+		invitedByID: "111111",
+	})
+	for _, want := range []string{"<@424242>", "Patron Summons", "<#998877>", "Invited"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("invite persona_thread confirmation missing %q: %s", want, msg)
+		}
+	}
+
+	formulaSpec := campaignpack.EventTypeSpec{Label: "Solo Trial", Mode: campaignpack.EventModeFormulaScene}
+	fmsg := formatEventStartConfirmation(formulaSpec, ev, "998877", eventStartTarget{
+		userID:      "424242",
+		displayName: "Alice",
+		invitedByID: "111111",
+	})
+	if !strings.Contains(fmsg, "<@424242>") || !strings.Contains(fmsg, "Solo Trial") {
+		t.Errorf("invite formula_scene confirmation = %q, want mention and label", fmsg)
+	}
+}

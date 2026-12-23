@@ -234,8 +234,15 @@ func TestParsePackEvents(t *testing.T) {
 			"interview": {
 				"label": "Patron Interview",
 				"mode": "persona_thread",
+				"access": "dm_only",
 				"persona_key": "host",
 				"max_turns": 6
+			},
+			"open_chat": {
+				"label": "Open Chat",
+				"mode": "persona_thread",
+				"access": "player",
+				"persona_key": "host"
 			}
 		}
 	}`
@@ -246,12 +253,25 @@ func TestParsePackEvents(t *testing.T) {
 	if got := pack.Events["workshop"].EffectiveMaxTurns(); got != DefaultFormulaSceneMaxTurns {
 		t.Errorf("workshop EffectiveMaxTurns = %d, want %d", got, DefaultFormulaSceneMaxTurns)
 	}
+	if got := pack.Events["workshop"].EffectiveAccess(); got != EventAccessPlayer {
+		t.Errorf("workshop EffectiveAccess = %q, want %q", got, EventAccessPlayer)
+	}
+	if pack.Events["workshop"].IsDMOnly() {
+		t.Error("workshop with omitted access must not be DM-only")
+	}
 	if got := pack.Events["interview"].EffectiveMaxTurns(); got != 6 {
 		t.Errorf("interview EffectiveMaxTurns = %d, want 6", got)
+	}
+	if got := pack.Events["interview"].EffectiveAccess(); got != EventAccessDMOnly || !pack.Events["interview"].IsDMOnly() {
+		t.Errorf("interview access = %q (IsDMOnly=%v), want %q (true)", got, pack.Events["interview"].IsDMOnly(), EventAccessDMOnly)
+	}
+	if got := pack.Events["open_chat"].EffectiveAccess(); got != EventAccessPlayer || pack.Events["open_chat"].IsDMOnly() {
+		t.Errorf("open_chat access = %q (IsDMOnly=%v), want %q (false)", got, pack.Events["open_chat"].IsDMOnly(), EventAccessPlayer)
 	}
 
 	invalidCases := map[string]string{
 		"bad_mode":         `{"events":{"e":{"label":"E","mode":"unknown"}}}`,
+		"bad_access":       `{"events":{"e":{"label":"E","mode":"formula_scene","access":"invite_only"}}}`,
 		"missing_persona":  `{"events":{"e":{"label":"E","mode":"persona_thread","persona_key":"nope"}}}`,
 		"missing_formula":  `{"events":{"e":{"label":"E","mode":"formula_scene","formula_key":"nope"}}}`,
 		"clock_no_key":     `{"events":{"e":{"label":"E","mode":"formula_scene","clock_cost":2}}}`,

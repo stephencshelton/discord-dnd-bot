@@ -424,7 +424,7 @@ func (g *Gateway) handleAutocomplete(e *events.AutocompleteInteractionCreate) {
 			switch focused.Name {
 			case "type":
 				if pack, err := campaignpack.Parse(camp.Config); err == nil {
-					candidates = eventTypeAutocompleteCandidates(pack)
+					candidates = eventTypeAutocompleteCandidates(pack, canManage)
 				}
 			case "event_id":
 				if evs, err := g.store.ListAsyncEvents(ctx, camp.ID, userID, maxAutocompleteChoices); err == nil {
@@ -583,7 +583,7 @@ func shopAutocompleteCandidates(pack *campaignpack.Pack, focusedName, tab string
 	}
 }
 
-func eventTypeAutocompleteCandidates(pack *campaignpack.Pack) []autocompleteCandidate {
+func eventTypeAutocompleteCandidates(pack *campaignpack.Pack, includeDMOnly bool) []autocompleteCandidate {
 	if pack == nil || len(pack.Events) == 0 {
 		return nil
 	}
@@ -591,6 +591,9 @@ func eventTypeAutocompleteCandidates(pack *campaignpack.Pack) []autocompleteCand
 	out := make([]autocompleteCandidate, 0, len(keys))
 	for _, k := range keys {
 		spec := pack.Events[k]
+		if spec.IsDMOnly() && !includeDMOnly {
+			continue
+		}
 		name := k
 		if spec.Label != "" && spec.Label != k {
 			name = fmt.Sprintf("%s (%s)", spec.Label, k)

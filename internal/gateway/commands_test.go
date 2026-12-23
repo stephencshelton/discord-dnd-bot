@@ -205,6 +205,7 @@ func TestExpectedAutocompleteOptionsAreEnabled(t *testing.T) {
 		{"shop", "craft", "recipe"},
 		{"shop", "browse", "category"},
 		{"event", "start", "type"},
+		{"event", "invite", "type"},
 		{"event", "cancel", "event_id"},
 		{"drop", "send", "persona"},
 		{"session", "requeue", "session_id"},

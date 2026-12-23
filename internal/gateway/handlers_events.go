@@ -38,6 +38,8 @@ func (g *Gateway) handleEvent(ctx context.Context, ic *ictx) error {
 	switch ic.subcommand() {
 	case "start":
 		return g.handleEventStart(ctx, ic)
+	case "invite":
+		return g.handleEventInvite(ctx, ic)
 	case "list":
 		return g.handleEventList(ctx, ic)
 	case "cancel":
@@ -47,34 +49,116 @@ func (g *Gateway) handleEvent(ctx context.Context, ic *ictx) error {
 	}
 }
 
+// eventStartTarget identifies the player who will own a newly started async
+// event. When invitedByID is non-empty, the event was initiated on their behalf
+// by a DM via /event invite.
+type eventStartTarget struct {
+	userID      string
+	displayName string
+	invitedByID string
+}
+
+// checkEventStartAccess enforces campaignpack.EventAccessDMOnly on /event start.
+// Returns an actionable ephemeral rejection message when denied, or "" when allowed.
+func checkEventStartAccess(spec campaignpack.EventTypeSpec, canManageGuild bool) string {
+	if spec.IsDMOnly() && !canManageGuild {
+		return fmt.Sprintf("Event **%s** is invite-only and must be started by a DM with `/event invite`.", spec.Label)
+	}
+	return ""
+}
+
+// validateEventInviteTarget verifies that the /event invite player option
+// resolved to a non-empty, non-bot user. Returns an ephemeral error message
+// when invalid, or "" when valid.
+func validateEventInviteTarget(target userInfo, ok bool) string {
+	if !ok || strings.TrimSpace(target.ID) == "" {
+		return "Please select a valid player to invite."
+	}
+	if target.Bot {
+		return "Bots cannot be invited to between-session events."
+	}
+	return ""
+}
+
 func (g *Gateway) handleEventStart(ctx context.Context, ic *ictx) error {
-	log := logging.FromContext(ctx, g.logger())
-	camp, err := g.activeCampaign(ctx, ic.guildID())
+	camp, pack, typeKey, spec, note, errMsg, err := g.resolveEventStartInputs(ctx, ic)
 	if err != nil {
 		return err
 	}
+	if errMsg != "" {
+		return ic.reply(errMsg, true)
+	}
+	if denied := checkEventStartAccess(spec, ic.canManageGuild()); denied != "" {
+		return ic.reply(denied, true)
+	}
+	return g.launchAsyncEvent(ctx, ic, camp, pack, typeKey, spec, note, eventStartTarget{
+		userID:      ic.userID(),
+		displayName: ic.displayName(),
+	})
+}
+
+func (g *Gateway) handleEventInvite(ctx context.Context, ic *ictx) error {
+	if !ic.canManageGuild() {
+		return ic.reply("Only a server manager / DM can invite players to events.", true)
+	}
+	targetUser, ok := ic.optUserInfo("player")
+	if invalid := validateEventInviteTarget(targetUser, ok); invalid != "" {
+		return ic.reply(invalid, true)
+	}
+	camp, pack, typeKey, spec, note, errMsg, err := g.resolveEventStartInputs(ctx, ic)
+	if err != nil {
+		return err
+	}
+	if errMsg != "" {
+		return ic.reply(errMsg, true)
+	}
+	return g.launchAsyncEvent(ctx, ic, camp, pack, typeKey, spec, note, eventStartTarget{
+		userID:      targetUser.ID,
+		displayName: targetUser.DisplayName,
+		invitedByID: ic.userID(),
+	})
+}
+
+func (g *Gateway) resolveEventStartInputs(ctx context.Context, ic *ictx) (*db.Campaign, *campaignpack.Pack, string, campaignpack.EventTypeSpec, string, string, error) {
+	camp, err := g.activeCampaign(ctx, ic.guildID())
+	if err != nil {
+		return nil, nil, "", campaignpack.EventTypeSpec{}, "", "", err
+	}
 	if camp == nil {
-		return ic.reply("No active campaign in this server. Create or activate one with `/campaign`.", true)
+		return nil, nil, "", campaignpack.EventTypeSpec{}, "", "No active campaign in this server. Create or activate one with `/campaign`.", nil
 	}
 	pack, err := campaignpack.Parse(camp.Config)
 	if err != nil {
-		return fmt.Errorf("parse campaign pack: %w", err)
+		return nil, nil, "", campaignpack.EventTypeSpec{}, "", "", fmt.Errorf("parse campaign pack: %w", err)
 	}
 	if !pack.ModuleEnabled("events") {
-		return ic.reply("Between-session async events are disabled for this campaign. Enable them with `/campaign-config toggle-module module:events enabled:true`.", true)
+		return nil, nil, "", campaignpack.EventTypeSpec{}, "", "Between-session async events are disabled for this campaign. Enable them with `/campaign-config toggle-module module:events enabled:true`.", nil
 	}
 
 	typeKey := strings.TrimSpace(ic.optString("type"))
 	spec, ok := pack.Events[typeKey]
 	if !ok {
-		return ic.reply(formatUnknownEventType(typeKey, pack.Events), true)
+		return nil, nil, "", campaignpack.EventTypeSpec{}, "", formatUnknownEventType(typeKey, pack.Events), nil
 	}
 
 	note := strings.TrimSpace(ic.optString("note"))
 	if len([]rune(note)) > asyncevents.MaxPlayerTurnLen {
-		return ic.reply(fmt.Sprintf("Opening note is too long (max %d characters).", asyncevents.MaxPlayerTurnLen), true)
+		return nil, nil, "", campaignpack.EventTypeSpec{}, "", fmt.Sprintf("Opening note is too long (max %d characters).", asyncevents.MaxPlayerTurnLen), nil
 	}
+	return camp, pack, typeKey, spec, note, "", nil
+}
 
+func (g *Gateway) launchAsyncEvent(
+	ctx context.Context,
+	ic *ictx,
+	camp *db.Campaign,
+	pack *campaignpack.Pack,
+	typeKey string,
+	spec campaignpack.EventTypeSpec,
+	note string,
+	target eventStartTarget,
+) error {
+	log := logging.FromContext(ctx, g.logger())
 	if err := ic.ack(false); err != nil {
 		return err
 	}
@@ -83,7 +167,7 @@ func (g *Gateway) handleEventStart(ctx context.Context, ic *ictx) error {
 	chars, err := g.store.ListPCs(ctx, camp.ID)
 	if err == nil {
 		for _, ch := range chars {
-			if ch.DiscordUserID == ic.userID() {
+			if ch.DiscordUserID == target.userID {
 				id := ch.ID
 				charID = &id
 				break
@@ -92,7 +176,7 @@ func (g *Gateway) handleEventStart(ctx context.Context, ic *ictx) error {
 	}
 
 	var externalActorID string
-	if snap, serr := g.store.GetCharacterSnapshotByUser(ctx, camp.ID, ic.userID()); serr == nil && snap != nil {
+	if snap, serr := g.store.GetCharacterSnapshotByUser(ctx, camp.ID, target.userID); serr == nil && snap != nil {
 		externalActorID = snap.ExternalActorID
 	}
 
@@ -105,7 +189,7 @@ func (g *Gateway) handleEventStart(ctx context.Context, ic *ictx) error {
 	ev, created, err := g.store.CreateAsyncEvent(ctx, db.AsyncEvent{
 		CampaignID:     camp.ID,
 		CharacterID:    charID,
-		UserID:         ic.userID(),
+		UserID:         target.userID,
 		EventTypeKey:   typeKey,
 		Mode:           string(spec.Mode),
 		Status:         string(asyncevents.StatusPending),
@@ -123,7 +207,7 @@ func (g *Gateway) handleEventStart(ctx context.Context, ic *ictx) error {
 		return ic.followup(fmt.Sprintf("Event `%s` is already running (`%s`).", spec.Label, ev.ID))
 	}
 
-	if err := asyncevents.ChargeCosts(ctx, g.store, camp.ID, ev.ID, ic.userID(), externalActorID, typeKey, spec); err != nil {
+	if err := asyncevents.ChargeCosts(ctx, g.store, camp.ID, ev.ID, target.userID, externalActorID, typeKey, spec); err != nil {
 		_, _, _ = g.store.TransitionAsyncEventStatus(ctx, ev.ID, ev.Status, string(asyncevents.StatusCancelled), ev.TurnCount, ev.State)
 		log.Warn("async event cost check failed", "event_id", ev.ID, "event_type", typeKey, "err", err)
 		return ic.followup(formatCostError(spec, err))
@@ -131,10 +215,15 @@ func (g *Gateway) handleEventStart(ctx context.Context, ic *ictx) error {
 
 	postChannel := targetChannel
 	if spec.Mode == campaignpack.EventModePersonaThread && g.client != nil {
-		if tid, terr := g.createEventThread(targetChannel, spec.Label, ic.displayName()); terr == nil && tid != "" {
+		if tid, terr := g.createEventThread(targetChannel, spec.Label, target.displayName); terr == nil && tid != "" {
 			if serr := g.store.SetAsyncEventThread(ctx, ev.ID, tid); serr == nil {
 				ev.ThreadID = tid
 				postChannel = tid
+			}
+			// Mention the invited player inside the new thread so Discord adds
+			// them to the thread and notifies them immediately.
+			if target.invitedByID != "" {
+				g.postEventThreadNotice(tid, fmt.Sprintf("<@%s> — <@%s> invited you to **%s**.", target.userID, target.invitedByID, spec.Label))
 			}
 		}
 	}
@@ -143,7 +232,7 @@ func (g *Gateway) handleEventStart(ctx context.Context, ic *ictx) error {
 	forceResolve := spec.Mode == campaignpack.EventModeFormulaScene
 	reserved, ok, err := g.store.ReserveAsyncEventTurn(ctx, ev.ID, note, incrementTurn, forceResolve, now)
 	if err != nil || !ok {
-		if rerr := asyncevents.RefundCosts(ctx, g.store, camp.ID, ev.ID, ic.userID(), externalActorID, typeKey, spec); rerr != nil {
+		if rerr := asyncevents.RefundCosts(ctx, g.store, camp.ID, ev.ID, target.userID, externalActorID, typeKey, spec); rerr != nil {
 			log.Error("failed to refund async event costs after reserve failure", "event_id", ev.ID, "err", rerr)
 		}
 		_, _, _ = g.store.TransitionAsyncEventStatus(ctx, ev.ID, ev.Status, string(asyncevents.StatusCancelled), ev.TurnCount, ev.State)
@@ -160,20 +249,34 @@ func (g *Gateway) handleEventStart(ctx context.Context, ic *ictx) error {
 		TurnNumber: reserved.WorkerSeq,
 		Resolve:    reserved.ShouldClose,
 	}); err != nil {
-		if rerr := asyncevents.RefundCosts(ctx, g.store, camp.ID, ev.ID, ic.userID(), externalActorID, typeKey, spec); rerr != nil {
+		if rerr := asyncevents.RefundCosts(ctx, g.store, camp.ID, ev.ID, target.userID, externalActorID, typeKey, spec); rerr != nil {
 			log.Error("failed to refund async event costs after enqueue failure", "event_id", ev.ID, "err", rerr)
 		}
 		_, _, _ = g.store.TransitionAsyncEventStatus(ctx, ev.ID, reserved.Event.Status, string(asyncevents.StatusCancelled), reserved.Event.TurnCount, reserved.Event.State)
 		return fmt.Errorf("enqueue async_event_turn: %w", err)
 	}
 
+	msg := formatEventStartConfirmation(spec, ev, postChannel, target)
 	if spec.Mode == campaignpack.EventModePersonaThread {
-		where := fmt.Sprintf("<#%s>", postChannel)
-		msg := fmt.Sprintf("🎭 Started **%s** (`%s`) in %s (%d max turns). Opening turn is queued now.",
-			spec.Label, ev.ID, where, ev.MaxTurns)
 		return ic.followupWithComponents(msg, eventActionRow(ev.ID))
 	}
-	return ic.followup(fmt.Sprintf("🎲 Started **%s** (`%s`). Resolving and narrating now — I'll post the result shortly.", spec.Label, ev.ID))
+	return ic.followup(msg)
+}
+
+func formatEventStartConfirmation(spec campaignpack.EventTypeSpec, ev *db.AsyncEvent, postChannel string, target eventStartTarget) string {
+	if target.invitedByID != "" {
+		if spec.Mode == campaignpack.EventModePersonaThread {
+			return fmt.Sprintf("🎭 Invited <@%s> to **%s** (`%s`) in <#%s> (%d max turns). Opening turn is queued now.",
+				target.userID, spec.Label, ev.ID, postChannel, ev.MaxTurns)
+		}
+		return fmt.Sprintf("🎲 Started **%s** (`%s`) for <@%s>. Resolving and narrating now — I'll post the result shortly.",
+			spec.Label, ev.ID, target.userID)
+	}
+	if spec.Mode == campaignpack.EventModePersonaThread {
+		return fmt.Sprintf("🎭 Started **%s** (`%s`) in <#%s> (%d max turns). Opening turn is queued now.",
+			spec.Label, ev.ID, postChannel, ev.MaxTurns)
+	}
+	return fmt.Sprintf("🎲 Started **%s** (`%s`). Resolving and narrating now — I'll post the result shortly.", spec.Label, ev.ID)
 }
 
 func (g *Gateway) handleEventList(ctx context.Context, ic *ictx) error {
@@ -385,6 +488,19 @@ func (g *Gateway) createEventThread(parentChannelID, eventLabel, userName string
 	return th.ID().String(), nil
 }
 
+func (g *Gateway) postEventThreadNotice(threadID, content string) {
+	if g.client == nil || strings.TrimSpace(threadID) == "" || strings.TrimSpace(content) == "" {
+		return
+	}
+	tid, err := snowflake.Parse(threadID)
+	if err != nil {
+		return
+	}
+	if _, err := g.client.Rest.CreateMessage(tid, discord.MessageCreate{Content: content}); err != nil {
+		g.logger().Warn("post event invite notice failed", "thread_id", threadID, "err", err)
+	}
+}
+
 func formatCostError(spec campaignpack.EventTypeSpec, err error) string {
 	switch {
 	case errors.Is(err, trackers.ErrInsufficientClock):
@@ -467,6 +583,9 @@ func buildEventListEmbed(campaignName string, pack *campaignpack.Pack, recent []
 			spec := pack.Events[k]
 			var b strings.Builder
 			fmt.Fprintf(&b, "• `%s` — **%s** (`%s`", k, spec.Label, spec.Mode)
+			if spec.IsDMOnly() {
+				b.WriteString(", invite-only")
+			}
 			if spec.ClockCost > 0 {
 				fmt.Fprintf(&b, ", cost %d %s", spec.ClockCost, spec.ClockKey)
 			}

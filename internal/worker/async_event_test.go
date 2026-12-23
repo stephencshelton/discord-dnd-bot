@@ -338,3 +338,77 @@ func TestHandleAsyncEventTurnCancelledDuringLLMNoPhantomOutcome(t *testing.T) {
 		t.Fatalf("status = %q, want cancelled", store.ev.Status)
 	}
 }
+
+// TestRunPersonaThreadOutcomeLeadsWithLedgerSummary verifies that resolving a
+// persona_thread event leads its proposal Explanation with
+// success_outcome.ledger_summary when configured, and falls back to the generic
+// completion string when ledger_summary is empty.
+func TestRunPersonaThreadOutcomeLeadsWithLedgerSummary(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"The patron nods in approval."},"finish_reason":"stop"}]}`))
+	}))
+	defer srv.Close()
+
+	w := newTestWorker()
+	w.cfg.LiteLLM.ChatModel = "test-chat"
+	w.ai = litellm.New(srv.URL, "k", 5*time.Second)
+
+	campID := uuid.New()
+	packJSON := []byte(`{
+		"version": 1,
+		"modules": {"events": true},
+		"personas": {"host": {"name": "The Host", "instructions": "Be terse."}},
+		"events": {
+			"interview": {
+				"label": "Patron Interview",
+				"mode": "persona_thread",
+				"persona_key": "host",
+				"max_turns": 5,
+				"success_outcome": {
+					"ledger_summary": "Earned the patron's backing for the expedition.",
+					"meter_key": "popularity",
+					"meter_delta": 1
+				}
+			}
+		}
+	}`)
+	camp := &db.Campaign{ID: campID, Name: "Test", Config: packJSON}
+	ev := &db.AsyncEvent{
+		ID:           uuid.New(),
+		CampaignID:   campID,
+		UserID:       "u1",
+		EventTypeKey: "interview",
+		Mode:         string(campaignpack.EventModePersonaThread),
+		Status:       string(asyncevents.StatusResolving),
+		TurnCount:    5,
+		MaxTurns:     5,
+		State:        map[string]any{},
+		ExpiresAt:    time.Now().UTC().Add(time.Hour),
+	}
+	store := &fakeAsyncEventStore{camp: camp, ev: ev}
+	raw, _ := json.Marshal(queue.AsyncEventTurnPayload{
+		EventID:    ev.ID.String(),
+		TurnNumber: 10,
+		Resolve:    true,
+	})
+	if err := w.handleAsyncEventTurnWithStore(context.Background(), store, raw); err != nil {
+		t.Fatalf("handleAsyncEventTurnWithStore error: %v", err)
+	}
+	if len(store.proposals) != 1 {
+		t.Fatalf("proposals created = %d, want 1", len(store.proposals))
+	}
+	got := store.proposals[0].Explanation
+	if !strings.HasPrefix(got, "Earned the patron's backing for the expedition.") {
+		t.Errorf("proposal Explanation = %q, want prefix from outcome.ledger_summary", got)
+	}
+	if strings.HasPrefix(got, "Completed Patron Interview") {
+		t.Errorf("proposal Explanation should not lead with generic completion text: %q", got)
+	}
+
+	// Fallback when ledger_summary is absent.
+	fallback := personaThreadOutcomeSummary(campaignpack.EventTypeSpec{Label: "Patron Interview"}, 5, 5)
+	if fallback != "Completed Patron Interview (5/5 turns)." {
+		t.Errorf("fallback summary = %q, want %q", fallback, "Completed Patron Interview (5/5 turns).")
+	}
+}
