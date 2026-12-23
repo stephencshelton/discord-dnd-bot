@@ -160,7 +160,10 @@ func (w *Worker) handleGenerateBroadcastWithDeps(
 	}
 
 	campCtx := loadCampaignContext(ctx, store, camp, log)
-	sysPrompt := prompts.BroadcastSystem(personaName, personaInstructions, personaStyle, title)
+	sysPrompt := prompts.ApplyTuning(
+		prompts.BroadcastSystem(personaName, personaInstructions, personaStyle, title),
+		packVoiceStyle(pack), "",
+	)
 	userPrompt := prompts.BroadcastUser(
 		camp.Name, title,
 		bundle.HighlightExcerpts,

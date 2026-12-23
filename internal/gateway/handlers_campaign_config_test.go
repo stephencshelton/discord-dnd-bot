@@ -16,6 +16,7 @@ import (
 	"github.com/disgoorg/disgo/discord"
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
+	"github.com/stephencshelton/discord-dnd-bot/internal/db"
 )
 
 // TestCampaignConfigCommandRegistered guards that /campaign-config is
@@ -121,6 +122,52 @@ func TestFormatCampaignConfigSummary(t *testing.T) {
 		if !strings.Contains(full, want) {
 			t.Errorf("full summary missing %q:\n%s", want, full)
 		}
+	}
+	if strings.Contains(full, "**Prompt Tuning**") {
+		t.Errorf("summary without PromptTuning should omit Prompt Tuning section:\n%s", full)
+	}
+
+	longFocus := strings.Repeat("é", maxPromptPreviewRunes+10)
+	tuned := formatCampaignConfigSummary("Tuned Campaign", &campaignpack.Pack{
+		Version: campaignpack.SupportedVersion,
+		Prompts: &campaignpack.PromptTuning{
+			VoiceStyle: "Dry noir\nnarration.",
+			ArtStyle:   "ink wash",
+			NotesFocus: longFocus,
+			RecapTone:  "   ",
+		},
+	})
+	for _, want := range []string{
+		"**Prompt Tuning**",
+		"`voice_style` (19 runes): Dry noir narration.",
+		"`art_style` (8 runes): ink wash",
+		fmt.Sprintf("`notes_focus` (%d runes): %s…", maxPromptPreviewRunes+10, strings.Repeat("é", maxPromptPreviewRunes)),
+	} {
+		if !strings.Contains(tuned, want) {
+			t.Errorf("tuned summary missing %q:\n%s", want, tuned)
+		}
+	}
+	for _, omitted := range []string{"`recap_tone`", "`prep_focus`", "`extract_focus`", "`critic_focus`"} {
+		if strings.Contains(tuned, omitted) {
+			t.Errorf("tuned summary should omit empty field %s:\n%s", omitted, tuned)
+		}
+	}
+}
+
+// TestCampaignPromptTuningFallback ensures invalid or missing campaign packs
+// degrade cleanly to zero PromptTuning without crashing slash commands.
+func TestCampaignPromptTuningFallback(t *testing.T) {
+	if got := campaignPromptTuning(nil, nil); got != (campaignpack.PromptTuning{}) {
+		t.Errorf("nil campaign tuning = %+v, want zero", got)
+	}
+	bad := &db.Campaign{Config: json.RawMessage(`{"unknown":true}`)}
+	if got := campaignPromptTuning(bad, nil); got != (campaignpack.PromptTuning{}) {
+		t.Errorf("invalid pack tuning = %+v, want zero", got)
+	}
+	good := &db.Campaign{Config: json.RawMessage(`{"version":1,"prompts":{"voice_style":"Crisp.","prep_focus":"Watch clocks."}}`)}
+	got := campaignPromptTuning(good, nil)
+	if got.VoiceStyle != "Crisp." || got.PrepFocus != "Watch clocks." {
+		t.Errorf("valid pack tuning = %+v, want VoiceStyle/PrepFocus populated", got)
 	}
 }
 

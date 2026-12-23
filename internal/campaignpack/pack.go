@@ -133,6 +133,27 @@ const (
 	// MaxChannelIDLen bounds Discord snowflake IDs (64-bit unsigned decimal
 	// integers are at most 20 digits; 32 leaves margin without allowing prose).
 	MaxChannelIDLen = 32
+
+	// MaxPromptVoiceStyleRunes bounds campaign-wide voice/style preferences so
+	// pack prose cannot crowd out grounding rules or session context.
+	MaxPromptVoiceStyleRunes = 400
+
+	// MaxPromptArtStyleRunes bounds custom image-generation style hints so the
+	// user's scene description remains the dominant part of the art prompt.
+	MaxPromptArtStyleRunes = 300
+
+	// MaxPromptFocusRunes bounds per-surface focus guidance (notes_focus,
+	// prep_focus, extract_focus) so instructions stay concise and subordinate
+	// to core system rules.
+	MaxPromptFocusRunes = 600
+
+	// MaxPromptRecapToneRunes bounds /recap tone preferences so recall stays
+	// tight within its 120-word budget.
+	MaxPromptRecapToneRunes = 300
+
+	// MaxPromptCriticFocusRunes bounds critic filter focus preferences so the
+	// editor's selectivity rules stay dominant.
+	MaxPromptCriticFocusRunes = 400
 )
 
 // ApprovalMode controls whether a proposed campaign-state or action change
@@ -384,6 +405,35 @@ type BroadcastSpec struct {
 	IncludeFronts         bool     `json:"include_fronts,omitempty"`
 }
 
+// PromptTuning holds optional per-campaign prompt style and focus preferences
+// stored inside a campaign pack. Every field is optional; empty values leave
+// the bot's default prompts byte-for-byte unchanged. Callers inject these
+// strictly subordinate to grounding, no-invention, heading, JSON schema, and
+// untrusted-data rules.
+type PromptTuning struct {
+	VoiceStyle   string `json:"voice_style,omitempty"`
+	ArtStyle     string `json:"art_style,omitempty"`
+	NotesFocus   string `json:"notes_focus,omitempty"`
+	PrepFocus    string `json:"prep_focus,omitempty"`
+	RecapTone    string `json:"recap_tone,omitempty"`
+	ExtractFocus string `json:"extract_focus,omitempty"`
+	CriticFocus  string `json:"critic_focus,omitempty"`
+}
+
+// IsEmpty reports whether t is nil or has no non-whitespace tuning fields set.
+func (t *PromptTuning) IsEmpty() bool {
+	if t == nil {
+		return true
+	}
+	return strings.TrimSpace(t.VoiceStyle) == "" &&
+		strings.TrimSpace(t.ArtStyle) == "" &&
+		strings.TrimSpace(t.NotesFocus) == "" &&
+		strings.TrimSpace(t.PrepFocus) == "" &&
+		strings.TrimSpace(t.RecapTone) == "" &&
+		strings.TrimSpace(t.ExtractFocus) == "" &&
+		strings.TrimSpace(t.CriticFocus) == ""
+}
+
 // Pack is the root declarative configuration stored in campaigns.config.
 type Pack struct {
 	Version          int                      `json:"version,omitempty"`
@@ -396,6 +446,7 @@ type Pack struct {
 	Catalog          *CatalogSpec             `json:"catalog,omitempty"`
 	Fronts           map[string]FrontSpec     `json:"fronts,omitempty"`
 	Broadcast        *BroadcastSpec           `json:"broadcast,omitempty"`
+	Prompts          *PromptTuning            `json:"prompts,omitempty"`
 }
 
 // Default returns a valid empty v1 campaign pack.
@@ -543,6 +594,12 @@ func Validate(p *Pack) error {
 
 	if p.Broadcast != nil {
 		if err := validateBroadcast(p, p.Broadcast); err != nil {
+			return err
+		}
+	}
+
+	if p.Prompts != nil {
+		if err := validatePromptTuning(p.Prompts); err != nil {
 			return err
 		}
 	}
@@ -994,6 +1051,28 @@ func validateBroadcast(p *Pack, b *BroadcastSpec) error {
 		}
 		if n := utf8.RuneCountInString(tmpl); n > MaxEventDescriptionLen {
 			return fmt.Errorf("broadcast: background_templates[%d] exceeds max length (%d > %d)", idx, n, MaxEventDescriptionLen)
+		}
+	}
+	return nil
+}
+
+func validatePromptTuning(pt *PromptTuning) error {
+	checks := []struct {
+		field string
+		val   string
+		max   int
+	}{
+		{"voice_style", pt.VoiceStyle, MaxPromptVoiceStyleRunes},
+		{"art_style", pt.ArtStyle, MaxPromptArtStyleRunes},
+		{"notes_focus", pt.NotesFocus, MaxPromptFocusRunes},
+		{"prep_focus", pt.PrepFocus, MaxPromptFocusRunes},
+		{"recap_tone", pt.RecapTone, MaxPromptRecapToneRunes},
+		{"extract_focus", pt.ExtractFocus, MaxPromptFocusRunes},
+		{"critic_focus", pt.CriticFocus, MaxPromptCriticFocusRunes},
+	}
+	for _, c := range checks {
+		if n := utf8.RuneCountInString(c.val); n > c.max {
+			return fmt.Errorf("prompts.%s exceeds max length (%d > %d)", c.field, n, c.max)
 		}
 	}
 	return nil

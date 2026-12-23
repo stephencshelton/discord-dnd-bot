@@ -151,7 +151,7 @@ func (w *Worker) handleWorldTickWithStore(
 	)
 
 	chatRes, err := w.ai.Chat(ctx, w.cfg.LiteLLM.ChatModel, []litellm.Message{
-		{Role: "system", Content: prompts.WorldFrontTickSystem},
+		{Role: "system", Content: prompts.ApplyTuning(prompts.WorldFrontTickSystem, packVoiceStyle(pack), "")},
 		{Role: "user", Content: userPrompt},
 	}, w.cfg.LiteLLM.ChatTokens())
 	if err != nil {

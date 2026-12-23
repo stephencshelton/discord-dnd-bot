@@ -13,9 +13,11 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/audio"
+	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
 	"github.com/stephencshelton/discord-dnd-bot/internal/discordfmt"
 	"github.com/stephencshelton/discord-dnd-bot/internal/litellm"
+	"github.com/stephencshelton/discord-dnd-bot/internal/logging"
 	"github.com/stephencshelton/discord-dnd-bot/internal/metrics"
 	"github.com/stephencshelton/discord-dnd-bot/internal/prompts"
 	"github.com/stephencshelton/discord-dnd-bot/internal/queue"
@@ -60,8 +62,10 @@ func (w *Worker) handleTranscribeSession(ctx context.Context, raw json.RawMessag
 	// roster steers Whisper's spelling and then corrects the notes.
 	camp, cerr := w.store.GetCampaign(ctx, sess.CampaignID)
 	campName, campSystem, campPremise := "", "", ""
+	var tuning campaignpack.PromptTuning
 	if cerr == nil {
 		campName, campSystem, campPremise = camp.Name, camp.System, camp.Premise
+		tuning = campaignPromptTuning(camp, logging.FromContext(ctx, w.log))
 	}
 	roster := w.loadRoster(ctx, sess.CampaignID, names)
 
@@ -104,7 +108,7 @@ func (w *Worker) handleTranscribeSession(ctx context.Context, raw json.RawMessag
 	sort.Strings(participantNames)
 
 	notes, err := w.chatComplete(ctx, "notes", w.cfg.LiteLLM.Notes(), []litellm.Message{
-		{Role: "system", Content: prompts.SessionNotesSystem},
+		{Role: "system", Content: prompts.ApplyTuning(prompts.SessionNotesSystem, tuning.VoiceStyle, tuning.NotesFocus)},
 		{Role: "user", Content: prompts.SessionNotesUser(campName, campSystem, campPremise, sessionDate, participantNames, roster.characters, roster.entities, transcript)},
 	}, w.cfg.LiteLLM.NotesTokens())
 	if err != nil {

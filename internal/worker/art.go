@@ -12,6 +12,7 @@ import (
 
 	"github.com/disgoorg/disgo/discord"
 
+	"github.com/stephencshelton/discord-dnd-bot/internal/logging"
 	"github.com/stephencshelton/discord-dnd-bot/internal/metrics"
 	"github.com/stephencshelton/discord-dnd-bot/internal/prompts"
 	"github.com/stephencshelton/discord-dnd-bot/internal/queue"
@@ -32,10 +33,12 @@ func (w *Worker) handleGenerateArt(ctx context.Context, raw json.RawMessage) err
 
 	// Enrich the prompt with campaign-appropriate style if we can resolve one.
 	system := ""
-	if camp, cerr := w.store.GetActiveCampaign(ctx, p.GuildID); cerr == nil {
+	artStyle := ""
+	if camp, cerr := w.store.GetActiveCampaign(ctx, p.GuildID); cerr == nil && camp != nil {
 		system = camp.System
+		artStyle = campaignPromptTuning(camp, logging.FromContext(ctx, w.log)).ArtStyle
 	}
-	fullPrompt := prompts.ArtPrompt(system, p.Prompt)
+	fullPrompt := prompts.ArtPromptWithStyle(system, p.Prompt, artStyle)
 
 	url, b64, err := w.ai.GenerateImage(ctx, w.cfg.LiteLLM.ImageModel, fullPrompt, "1024x1024")
 	if err != nil {
