@@ -453,3 +453,93 @@ func TestArtPromptWithStyle(t *testing.T) {
 		t.Errorf("custom artStyle should override default cyberpunk hint: %q", custom)
 	}
 }
+
+// TestArtPromptWithContext verifies that empty/unusable subjects leave
+// ArtPromptWithStyle output byte-for-byte unchanged, while populated subjects
+// render a clean visual reference section bounded by MaxArtContextSubjects,
+// MaxArtSubjectDescRunes, and MaxArtContextTotalRunes.
+func TestArtPromptWithContext(t *testing.T) {
+	base := ArtPromptWithStyle("D&D 5e", "a quiet tavern", "oil painting")
+	if got := ArtPromptWithContext("D&D 5e", "a quiet tavern", "oil painting", nil); got != base {
+		t.Errorf("nil subjects altered base prompt:\ngot:  %q\nwant: %q", got, base)
+	}
+	if got := ArtPromptWithContext("D&D 5e", "a quiet tavern", "oil painting", []ArtSubjectReference{
+		{Name: "   ", Kind: "npc", Description: "ignored"},
+		{Name: "Nameless", Kind: "npc", Description: "   "},
+	}); got != base {
+		t.Errorf("unusable subjects altered base prompt:\ngot:  %q\nwant: %q", got, base)
+	}
+
+	got := ArtPromptWithContext("D&D 5e", "Odette interviews Kessa", "", []ArtSubjectReference{
+		{Name: "Odette", Kind: "persona", Description: "Tall brass automaton\nwith amber lenses."},
+		{Name: "Kessa", Kind: "player character", Description: "Elf Rogue — silver-streaked hair and dark cloak."},
+	})
+	if !strings.HasPrefix(got, ArtPromptWithStyle("D&D 5e", "Odette interviews Kessa", "")+"\n\nVisual reference for named subjects:\n") {
+		t.Fatalf("unexpected header/prefix:\n%s", got)
+	}
+	for _, want := range []string{
+		"- Odette (persona): Tall brass automaton with amber lenses.",
+		"- Kessa (player character): Elf Rogue — silver-streaked hair and dark cloak.",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing line %q in:\n%s", want, got)
+		}
+	}
+
+	// Enforce MaxArtContextSubjects and MaxArtSubjectDescRunes.
+	var many []ArtSubjectReference
+	longDesc := strings.Repeat("a", MaxArtSubjectDescRunes+80)
+	for i := 0; i < MaxArtContextSubjects+3; i++ {
+		many = append(many, ArtSubjectReference{
+			Name:        fmt.Sprintf("Subject%02d", i),
+			Kind:        "npc",
+			Description: longDesc,
+		})
+	}
+	bounded := ArtPromptWithContext("D&D 5e", "ensemble scene", "", many)
+	idx := strings.Index(bounded, "Visual reference for named subjects:")
+	if idx < 0 {
+		t.Fatalf("missing visual reference block:\n%s", bounded)
+	}
+	block := bounded[idx:]
+	if n := utf8.RuneCountInString(block); n > MaxArtContextTotalRunes {
+		t.Errorf("visual reference block is %d runes, want <= %d", n, MaxArtContextTotalRunes)
+	}
+	lines := strings.Split(block, "\n")
+	if count := len(lines) - 1; count > MaxArtContextSubjects {
+		t.Errorf("included %d subjects, want <= %d", count, MaxArtContextSubjects)
+	}
+	for _, line := range lines[1:] {
+		colon := strings.Index(line, ": ")
+		if colon < 0 {
+			t.Fatalf("malformed subject line: %q", line)
+		}
+		desc := line[colon+2:]
+		if n := utf8.RuneCountInString(desc); n > MaxArtSubjectDescRunes {
+			t.Errorf("subject desc is %d runes, want <= %d: %q", n, MaxArtSubjectDescRunes, desc)
+		}
+		if !strings.HasSuffix(desc, "…") {
+			t.Errorf("expected truncated desc to end with ellipsis: %q", desc)
+		}
+	}
+
+	// Enforce MaxArtContextTotalRunes stops cleanly before overflow even when
+	// subject count is still under MaxArtContextSubjects.
+	wideSubjects := make([]ArtSubjectReference, MaxArtContextSubjects)
+	for i := range wideSubjects {
+		wideSubjects[i] = ArtSubjectReference{
+			Name:        fmt.Sprintf("VeryLongCanonicalSubjectName%02d", i),
+			Kind:        "world entity",
+			Description: strings.Repeat("w", MaxArtSubjectDescRunes),
+		}
+	}
+	wideOut := ArtPromptWithContext("D&D 5e", "wide scene", "", wideSubjects)
+	wideBlock := wideOut[strings.Index(wideOut, "Visual reference for named subjects:"):]
+	if n := utf8.RuneCountInString(wideBlock); n > MaxArtContextTotalRunes {
+		t.Errorf("wide visual reference block is %d runes, want <= %d", n, MaxArtContextTotalRunes)
+	}
+	// With 6 * (~390) > 2000, the 6th subject must have been dropped cleanly.
+	if strings.Contains(wideBlock, "VeryLongCanonicalSubjectName05") {
+		t.Errorf("expected last subject to be dropped by total rune cap:\n%s", wideBlock)
+	}
+}
