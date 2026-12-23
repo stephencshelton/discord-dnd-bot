@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"strings"
 
@@ -15,6 +16,30 @@ import (
 	"github.com/stephencshelton/discord-dnd-bot/internal/metrics"
 	"github.com/stephencshelton/discord-dnd-bot/internal/prompts"
 	"github.com/stephencshelton/discord-dnd-bot/internal/queue"
+)
+
+// Fixed prompt-context bounds for /prep and /recap (not deployment knobs —
+// sized so Discord-facing briefings stay focused on active threads instead of
+// dumping an entire 150-entity campaign or unbounded ledger history).
+const (
+	// prepLedgerLimit caps how many recent campaign_ledger entries /prep
+	// includes so between-session downtime, shop/crafting, and off-screen
+	// outcomes are visible without crowding out the last session's notes.
+	prepLedgerLimit = 10
+
+	// maxPrepWorldFronts caps how many active world_fronts /prep includes so
+	// off-screen faction clocks stay scannable at the start of a session.
+	maxPrepWorldFronts = 10
+
+	// maxPrepKeyEntities caps non-quest/non-hook world entities passed to /prep
+	// so large campaigns prioritize recently updated active entities instead of
+	// flooding the context window.
+	maxPrepKeyEntities = 30
+
+	// recapLedgerLimit caps how many recent between-session ledger entries
+	// /recap includes so it can note downtime developments within its 120-word
+	// recall budget.
+	recapLedgerLimit = 5
 )
 
 // handleLore answers a free-form worldbuilding question with the chat model.
@@ -71,9 +96,15 @@ func (g *Gateway) handleRecap(ctx context.Context, ic *ictx) error {
 	}
 	defer cancel()
 	characters, knownEntities := g.nameRoster(ctx, camp.ID)
+	var recentLedger []string
+	if entries, lerr := g.store.ListLedgerEntries(ctx, camp.ID, "", recapLedgerLimit); lerr != nil {
+		logging.FromContext(ctx, g.log).Warn("load campaign ledger for recap", "campaign", camp.ID, "err", lerr)
+	} else {
+		recentLedger = formatLedgerForPrompt(entries)
+	}
 	msgs := []litellm.Message{
 		{Role: "system", Content: prompts.RecapSystem},
-		{Role: "user", Content: prompts.RecapUser(camp.Name, notes, characters, knownEntities)},
+		{Role: "user", Content: prompts.RecapUser(camp.Name, notes, characters, knownEntities, recentLedger)},
 	}
 	recap, truncated, err := g.chat(ctx, "recap", g.cfg.LiteLLM.Recap(), msgs, g.cfg.LiteLLM.RecapTokens())
 	if err != nil {
@@ -189,25 +220,26 @@ func (g *Gateway) handlePrep(ctx context.Context, ic *ictx) error {
 		}
 	}
 
-	// Current world state: active quests, open story hooks, key NPCs/locations/
-	// factions, and PCs.
+	// Current world state: active quests, open story hooks, capped/prioritized
+	// key NPCs/locations/factions, PCs, active world fronts, and recent ledger.
+	log := logging.FromContext(ctx, g.log)
 	var activeQuests, openHooks, keyEntities []string
-	if entities, eerr := g.store.ListAllWorldEntities(ctx, camp.ID); eerr == nil {
+	if entities, eerr := g.store.ListAllWorldEntities(ctx, camp.ID); eerr != nil {
+		log.Warn("load world entities for prep", "campaign", camp.ID, "err", eerr)
+	} else {
 		for _, ent := range entities {
-			line := entityPrepLine(ent)
 			switch ent.Kind {
 			case db.KindQuest:
 				if isActiveQuest(ent) {
-					activeQuests = append(activeQuests, line)
+					activeQuests = append(activeQuests, entityPrepLine(ent))
 				}
 			case db.KindHook:
 				if isOpenHook(ent) {
-					openHooks = append(openHooks, line)
+					openHooks = append(openHooks, entityPrepLine(ent))
 				}
-			default:
-				keyEntities = append(keyEntities, line)
 			}
 		}
+		keyEntities = selectPrepKeyEntities(entities, maxPrepKeyEntities)
 	}
 	var characters []string
 	if pcs, perr := g.store.ListPCs(ctx, camp.ID); perr == nil {
@@ -223,15 +255,27 @@ func (g *Gateway) handlePrep(ctx context.Context, ic *ictx) error {
 			characters = append(characters, line)
 		}
 	}
+	var activeFronts []string
+	if fronts, ferr := g.store.ListWorldFronts(ctx, camp.ID); ferr != nil {
+		log.Warn("load world fronts for prep", "campaign", camp.ID, "err", ferr)
+	} else {
+		activeFronts = formatActiveFrontsForPrep(fronts, maxPrepWorldFronts)
+	}
+	var recentLedger []string
+	if entries, lerr := g.store.ListLedgerEntries(ctx, camp.ID, "", prepLedgerLimit); lerr != nil {
+		log.Warn("load campaign ledger for prep", "campaign", camp.ID, "err", lerr)
+	} else {
+		recentLedger = formatLedgerForPrompt(entries)
+	}
 
 	// If there's genuinely nothing to work from, say so instead of an empty sheet.
-	if lastNotes == "" && len(activeQuests) == 0 && len(openHooks) == 0 && len(keyEntities) == 0 && len(characters) == 0 {
+	if lastNotes == "" && len(activeQuests) == 0 && len(openHooks) == 0 && len(keyEntities) == 0 && len(characters) == 0 && len(activeFronts) == 0 && len(recentLedger) == 0 {
 		return ic.followup("There's nothing to prep from yet — record a session with `/session start`, or add quests/NPCs/characters with `/world add` and `/character add`.")
 	}
 
 	msgs := []litellm.Message{
 		{Role: "system", Content: prompts.PrepSystem},
-		{Role: "user", Content: prompts.PrepUser(camp.Name, camp.System, lastDate, lastNotes, activeQuests, openHooks, keyEntities, characters)},
+		{Role: "user", Content: prompts.PrepUser(camp.Name, camp.System, lastDate, lastNotes, activeQuests, openHooks, keyEntities, characters, activeFronts, recentLedger)},
 	}
 	briefing, truncated, err := g.chat(ctx, "prep", g.cfg.LiteLLM.Recap(), msgs, g.cfg.LiteLLM.PrepTokens())
 	if err != nil {
@@ -284,6 +328,89 @@ func entityPrepLine(e db.WorldEntity) string {
 		line += " (" + summary + ")"
 	}
 	return line
+}
+
+// selectPrepKeyEntities filters non-quest/non-hook world entities, prioritizes
+// active and most recently updated entries, and caps the result to max so a
+// large campaign does not flood /prep's prompt.
+func selectPrepKeyEntities(entities []db.WorldEntity, max int) []string {
+	candidates := make([]db.WorldEntity, 0, len(entities))
+	for _, ent := range entities {
+		if ent.Kind == db.KindQuest || ent.Kind == db.KindHook {
+			continue
+		}
+		candidates = append(candidates, ent)
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		ai, aj := isActivePrepEntity(candidates[i]), isActivePrepEntity(candidates[j])
+		if ai != aj {
+			return ai
+		}
+		if !candidates[i].UpdatedAt.Equal(candidates[j].UpdatedAt) {
+			return candidates[i].UpdatedAt.After(candidates[j].UpdatedAt)
+		}
+		return strings.ToLower(candidates[i].Name) < strings.ToLower(candidates[j].Name)
+	})
+	if max > 0 && len(candidates) > max {
+		candidates = candidates[:max]
+	}
+	out := make([]string, 0, len(candidates))
+	for _, ent := range candidates {
+		out = append(out, entityPrepLine(ent))
+	}
+	return out
+}
+
+// isActivePrepEntity reports whether a non-quest/non-hook world entity is still
+// active in play (as opposed to explicitly dead, destroyed, disbanded, or
+// retired). Entities without a status default to active.
+func isActivePrepEntity(e db.WorldEntity) bool {
+	status, _ := e.Metadata["status"].(string)
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "dead", "deceased", "destroyed", "disbanded", "inactive", "archived", "retired", "closed":
+		return false
+	default:
+		return true
+	}
+}
+
+// formatActiveFrontsForPrep formats non-completed world fronts for /prep,
+// capping the result to max entries.
+func formatActiveFrontsForPrep(fronts []db.WorldFront, max int) []string {
+	out := make([]string, 0, len(fronts))
+	for _, f := range fronts {
+		if strings.EqualFold(strings.TrimSpace(f.Status), "completed") {
+			continue
+		}
+		line := fmt.Sprintf("%s [%s, %d/%d]", strings.TrimSpace(f.Name), strings.TrimSpace(f.Status), f.Progress, f.MaxProgress)
+		if g := strings.TrimSpace(f.Goal); g != "" {
+			line += " — " + g
+		}
+		out = append(out, line)
+		if max > 0 && len(out) >= max {
+			break
+		}
+	}
+	return out
+}
+
+// formatLedgerForPrompt renders recent campaign_ledger entries as compact
+// "Title: Summary" lines for /prep and /recap prompts.
+func formatLedgerForPrompt(entries []db.LedgerEntry) []string {
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		title := strings.TrimSpace(e.Title)
+		summary := strings.TrimSpace(e.Summary)
+		switch {
+		case title != "" && summary != "":
+			out = append(out, fmt.Sprintf("%s: %s", title, summary))
+		case title != "":
+			out = append(out, title)
+		case summary != "":
+			out = append(out, summary)
+		}
+	}
+	return out
 }
 
 // isActiveQuest reports whether a quest entity's status metadata marks it as

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -57,6 +58,42 @@ type asyncEventStore interface {
 	GetCharacterSnapshotByUser(ctx context.Context, campaignID uuid.UUID, discordUserID string) (*vtt.SheetSnapshot, error)
 	RecentCompletedNotes(ctx context.Context, campaignID uuid.UUID, limit int) ([]string, error)
 	ListLedgerEntries(ctx context.Context, campaignID uuid.UUID, kind string, limit int) ([]db.LedgerEntry, error)
+}
+
+// rosterStore is an optional subset of *db.Store used to load canonical PC and
+// world-entity name rosters for between-session prompts (async events,
+// broadcasts, world ticks). Stores that implement it (including *db.Store) get
+// canonical spelling grounding automatically; minimal unit-test fakes that do
+// not implement it still receive camp.System and camp.Premise.
+type rosterStore interface {
+	ListPCs(ctx context.Context, campaignID uuid.UUID) ([]db.PlayerCharacter, error)
+	ListAllWorldEntities(ctx context.Context, campaignID uuid.UUID) ([]db.WorldEntity, error)
+}
+
+func loadCampaignContext(ctx context.Context, store any, camp *db.Campaign, log *slog.Logger) prompts.CampaignContext {
+	if camp == nil {
+		return prompts.CampaignContext{}
+	}
+	cc := prompts.CampaignContext{
+		System:  camp.System,
+		Premise: camp.Premise,
+	}
+	rs, ok := store.(rosterStore)
+	if !ok {
+		return cc
+	}
+	pcs, err := rs.ListPCs(ctx, camp.ID)
+	if err != nil && log != nil {
+		log.Warn("load player characters for campaign context", "campaign", camp.ID, "err", err)
+	}
+	entities, err := rs.ListAllWorldEntities(ctx, camp.ID)
+	if err != nil && log != nil {
+		log.Warn("load world entities for campaign context", "campaign", camp.ID, "err", err)
+	}
+	r := buildRoster(pcs, entities, nil)
+	cc.Characters = r.characters
+	cc.KnownEntities = r.entities
+	return cc
 }
 
 func (w *Worker) handleAsyncEventTurn(ctx context.Context, raw json.RawMessage) error {
@@ -139,6 +176,7 @@ func (w *Worker) handleAsyncEventTurnWithStore(ctx context.Context, store asyncE
 	characterName, externalActorID, sheetVars, statBonus := resolveEventCharacterContext(ctx, store, ev, spec.StatKey)
 	highlights := loadHighlightReelExcerpts(ctx, store, camp.ID)
 	ledgerExcerpts := loadLedgerExcerpts(ctx, store, camp.ID)
+	campCtx := loadCampaignContext(ctx, store, camp, log)
 
 	var persona campaignpack.Persona
 	if spec.PersonaKey != "" {
@@ -147,9 +185,9 @@ func (w *Worker) handleAsyncEventTurnWithStore(ctx context.Context, store asyncE
 
 	switch campaignpack.EventMode(ev.Mode) {
 	case campaignpack.EventModeFormulaScene:
-		return w.runFormulaScene(ctx, store, camp, pack, ev, spec, persona, turns, existingPersonaTurn, targetChannel, characterName, externalActorID, sheetVars, statBonus, highlights, ledgerExcerpts, p.TurnNumber)
+		return w.runFormulaScene(ctx, store, camp, pack, ev, spec, persona, turns, existingPersonaTurn, targetChannel, characterName, externalActorID, sheetVars, statBonus, highlights, ledgerExcerpts, campCtx, p.TurnNumber)
 	case campaignpack.EventModePersonaThread:
-		return w.runPersonaThreadTurn(ctx, store, camp, pack, ev, spec, persona, turns, existingPersonaTurn, targetChannel, characterName, externalActorID, highlights, ledgerExcerpts, p.TurnNumber, p.Resolve)
+		return w.runPersonaThreadTurn(ctx, store, camp, pack, ev, spec, persona, turns, existingPersonaTurn, targetChannel, characterName, externalActorID, highlights, ledgerExcerpts, campCtx, p.TurnNumber, p.Resolve)
 	default:
 		return queue.Permanent(fmt.Errorf("unsupported async event mode %q", ev.Mode))
 	}
@@ -172,6 +210,7 @@ func (w *Worker) runFormulaScene(
 	statBonus int,
 	highlights []string,
 	ledgerExcerpts []string,
+	campCtx prompts.CampaignContext,
 	turnNumber int,
 ) error {
 	var (
@@ -216,7 +255,7 @@ func (w *Worker) runFormulaScene(
 		}
 		sysPrompt := prompts.AsyncEventFormulaNarrationSystem(persona.Name, persona.Instructions, persona.Style)
 		userPrompt := prompts.AsyncEventFormulaNarrationUser(
-			camp.Name, spec.Label, characterName, mechSummary, outcomeSummary, playerNote, highlights, ledgerExcerpts,
+			camp.Name, spec.Label, characterName, mechSummary, outcomeSummary, playerNote, highlights, ledgerExcerpts, campCtx,
 		)
 		chatRes, err := w.ai.Chat(ctx, w.cfg.LiteLLM.ChatModel, []litellm.Message{
 			{Role: "system", Content: sysPrompt},
@@ -299,6 +338,7 @@ func (w *Worker) runPersonaThreadTurn(
 	externalActorID string,
 	highlights []string,
 	ledgerExcerpts []string,
+	campCtx prompts.CampaignContext,
 	turnNumber int,
 	forceResolve bool,
 ) error {
@@ -329,7 +369,7 @@ func (w *Worker) runPersonaThreadTurn(
 			displayTurn, ev.MaxTurns, isFinal,
 		)
 		userPrompt := prompts.AsyncEventPersonaTurnUser(
-			camp.Name, spec.Label, characterName, highlights, ledgerExcerpts, promptTurns,
+			camp.Name, spec.Label, characterName, highlights, ledgerExcerpts, promptTurns, campCtx,
 		)
 		chatRes, err := w.ai.Chat(ctx, w.cfg.LiteLLM.ChatModel, []litellm.Message{
 			{Role: "system", Content: sysPrompt},

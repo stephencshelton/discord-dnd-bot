@@ -145,8 +145,9 @@ func (w *Worker) handleWorldTickWithStore(
 	}
 
 	ledgerExcerpts := loadWorldTickLedgerExcerpts(ctx, store, campaignID)
+	campCtx := loadCampaignContext(ctx, store, camp, log)
 	userPrompt := prompts.WorldFrontTickUser(
-		camp.Name, engineFront.Name, engineFront.Goal, mechSummary, hookLines, ledgerExcerpts,
+		camp.Name, engineFront.Name, engineFront.Goal, mechSummary, hookLines, ledgerExcerpts, campCtx,
 	)
 
 	chatRes, err := w.ai.Chat(ctx, w.cfg.LiteLLM.ChatModel, []litellm.Message{

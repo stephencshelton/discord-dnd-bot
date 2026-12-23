@@ -3,6 +3,7 @@ package extract
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
@@ -25,14 +26,20 @@ func FilterByConfidence(proposals []db.StateProposal, min float64) []db.StatePro
 }
 
 // CriticCandidate renders a proposal into the compact one-block summary the
-// critic pass scores. It's kept here so the summary the editor sees stays in
-// sync with what's actually being proposed.
+// critic pass scores. It includes all structured Patch fields (sorted
+// deterministically by key) alongside description so metadata-only updates
+// (e.g. attitude shifts, promises, grudges, deadlines) are visible to the
+// editor rather than appearing blank.
 func CriticCandidate(p db.StateProposal) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s: %s", p.EntityKind, p.EntityName)
 	if d := strings.TrimSpace(p.Description()); d != "" {
 		b.WriteString("\n")
 		b.WriteString(d)
+	}
+	if fields := formatPatchFields(p.Patch); fields != "" {
+		b.WriteString("\nFields: ")
+		b.WriteString(fields)
 	}
 	if e := strings.TrimSpace(p.Explanation); e != "" && e != strings.TrimSpace(p.Description()) {
 		b.WriteString("\nChange: ")
@@ -44,6 +51,62 @@ func CriticCandidate(p db.StateProposal) string {
 	}
 	fmt.Fprintf(&b, "\nConfidence: %.2f", p.Confidence)
 	return b.String()
+}
+
+// formatPatchFields renders non-description Patch entries in sorted key order
+// so CriticCandidate output is deterministic and exposes structured metadata.
+func formatPatchFields(patch map[string]any) string {
+	if len(patch) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(patch))
+	for k := range patch {
+		if k == "description" {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	if len(keys) == 0 {
+		return ""
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		val := formatPatchValue(patch[k])
+		if val == "" {
+			continue
+		}
+		parts = append(parts, k+": "+val)
+	}
+	return strings.Join(parts, "; ")
+}
+
+func formatPatchValue(v any) string {
+	if v == nil {
+		return ""
+	}
+	switch t := v.(type) {
+	case string:
+		return strings.TrimSpace(t)
+	case []string:
+		cleaned := make([]string, 0, len(t))
+		for _, s := range t {
+			if s = strings.TrimSpace(s); s != "" {
+				cleaned = append(cleaned, s)
+			}
+		}
+		return strings.Join(cleaned, ", ")
+	case []any:
+		cleaned := make([]string, 0, len(t))
+		for _, item := range t {
+			if s := formatPatchValue(item); s != "" {
+				cleaned = append(cleaned, s)
+			}
+		}
+		return strings.Join(cleaned, ", ")
+	default:
+		return strings.TrimSpace(fmt.Sprint(v))
+	}
 }
 
 // criticResult mirrors the critic pass's strict-JSON contract: the indices
