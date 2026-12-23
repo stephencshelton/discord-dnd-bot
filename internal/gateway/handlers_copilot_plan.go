@@ -69,6 +69,11 @@ type copilotPlanStore interface {
 	ListPCs(ctx context.Context, campaignID uuid.UUID) ([]db.PlayerCharacter, error)
 	GetPCByName(ctx context.Context, campaignID uuid.UUID, name string) (*db.PlayerCharacter, error)
 	GetCharacterSnapshotByUser(ctx context.Context, campaignID uuid.UUID, discordUserID string) (*vtt.SheetSnapshot, error)
+	ListVTTActorsWithLinks(ctx context.Context, campaignID uuid.UUID) ([]vtt.ActorWithLink, error)
+	UpsertVTTActorLink(ctx context.Context, link vtt.ActorLink) (*vtt.ActorLink, error)
+	DeleteVTTActorLink(ctx context.Context, campaignID uuid.UUID, externalActorID string) error
+	CreateBridgeToken(ctx context.Context, campaignID uuid.UUID, label, tokenHash string) (*vtt.BridgeToken, error)
+	RevokeBridgeToken(ctx context.Context, campaignID, tokenID uuid.UUID) error
 
 	CreateSealedDrop(ctx context.Context, d db.SealedDrop) (*db.SealedDrop, bool, error)
 	MarkDropDelivered(ctx context.Context, dropID uuid.UUID) error
@@ -127,8 +132,9 @@ type copilotPlanClickReq struct {
 }
 
 type copilotPlanClickResult struct {
-	ephemeralErr string
-	cardEmbed    *discord.Embed
+	ephemeralErr       string
+	cardEmbed          *discord.Embed
+	ephemeralFollowups []string
 }
 
 type copilotStepReceipt struct {
@@ -213,6 +219,20 @@ func (g *Gateway) handleCopilotPlanApprove(ctx context.Context, e *events.Compon
 			},
 		); uerr != nil {
 			log.Warn("update copilot plan card failed", "plan_id", planID, "err", uerr)
+		}
+	}
+	// Deliver sensitive one-time outputs (such as newly minted VTT bridge
+	// tokens) exclusively via ephemeral followups visible only to the clicking
+	// DM — never in the thread embed, database, or logs.
+	for _, msg := range res.ephemeralFollowups {
+		if _, ferr := e.Client().Rest.CreateFollowupMessage(
+			e.ApplicationID(), e.Token(),
+			discord.MessageCreate{
+				Content: msg,
+				Flags:   discord.MessageFlagEphemeral,
+			},
+		); ferr != nil {
+			log.Warn("send copilot plan secret ephemeral followup failed", "plan_id", planID, "err", ferr)
 		}
 	}
 }
@@ -357,6 +377,7 @@ func approveCopilotPlanCore(ctx context.Context, deps copilotPlanDeps, req copil
 
 	planRole := copilot.Role(plan.Role)
 	receipts := make([]copilotStepReceipt, 0, len(actions))
+	var ephemeralFollowups []string
 	failed := false
 
 	for idx := 0; idx < len(actions); {
@@ -393,7 +414,7 @@ func approveCopilotPlanCore(ctx context.Context, deps copilotPlanDeps, req copil
 		}
 
 		idemKey := fmt.Sprintf("copilot:%s:%d", plan.ID.String(), idx)
-		msg, stepErr := executeCopilotDomainAction(ctx, deps, plan, sess, camp, pack, act, idemKey, req.ActorDisplayName, req.GuildID != "")
+		msg, secretMsg, stepErr := executeCopilotDomainAction(ctx, deps, plan, sess, camp, pack, act, idemKey, req.ActorDisplayName, req.GuildID != "")
 		if stepErr != nil {
 			receipts = append(receipts, copilotStepReceipt{
 				Index:   idx + 1,
@@ -403,6 +424,9 @@ func approveCopilotPlanCore(ctx context.Context, deps copilotPlanDeps, req copil
 			})
 			failed = true
 			break
+		}
+		if secretMsg != "" {
+			ephemeralFollowups = append(ephemeralFollowups, secretMsg)
 		}
 		receipts = append(receipts, copilotStepReceipt{
 			Index:   idx + 1,
@@ -426,7 +450,10 @@ func approveCopilotPlanCore(ctx context.Context, deps copilotPlanDeps, req copil
 	recordCopilotSystemReceipt(ctx, deps.store, plan.SessionID, formatCopilotExecSystemReceipt(plan.Summary, failed, receipts))
 
 	embed := buildCopilotPlanOutcomeEmbed(title, color, plan.Summary, "", receipts)
-	return copilotPlanClickResult{cardEmbed: &embed}
+	return copilotPlanClickResult{
+		cardEmbed:          &embed,
+		ephemeralFollowups: ephemeralFollowups,
+	}
 }
 
 func executeCopilotConfigBatch(
@@ -516,6 +543,214 @@ func executeCopilotConfigBatch(
 }
 
 func executeCopilotDomainAction(
+	ctx context.Context,
+	deps copilotPlanDeps,
+	plan *db.CopilotPlan,
+	sess *db.CopilotSession,
+	camp *db.Campaign,
+	pack *campaignpack.Pack,
+	act copilot.PlanAction,
+	idemKey, actorDisplayName string,
+	inGuild bool,
+) (receipt string, ephemeralSecret string, err error) {
+	if act.Kind == copilot.ActionLinkVTTActor {
+		msg, lerr := executeCopilotLinkVTTActor(ctx, deps, plan, camp, act)
+		return msg, "", lerr
+	}
+	if act.Kind == copilot.ActionManageVTTToken {
+		return executeCopilotManageVTTToken(ctx, deps, plan, camp, act)
+	}
+	msg, derr := executeCopilotStandardDomainAction(ctx, deps, plan, sess, camp, pack, act, idemKey, actorDisplayName, inGuild)
+	return msg, "", derr
+}
+
+func executeCopilotLinkVTTActor(
+	ctx context.Context,
+	deps copilotPlanDeps,
+	plan *db.CopilotPlan,
+	camp *db.Campaign,
+	act copilot.PlanAction,
+) (string, error) {
+	var p struct {
+		ExternalActorID   string `json:"external_actor_id"`
+		DiscordUserID     string `json:"discord_user_id,omitempty"`
+		PlayerCharacterID string `json:"player_character_id,omitempty"`
+		IsPrimary         *bool  `json:"is_primary,omitempty"`
+		Unlink            bool   `json:"unlink,omitempty"`
+	}
+	if err := json.Unmarshal(act.Params, &p); err != nil {
+		return "", fmt.Errorf("invalid link_vtt_actor params: %w", err)
+	}
+	actorID := strings.TrimSpace(p.ExternalActorID)
+	if actorID == "" {
+		return "", fmt.Errorf("external_actor_id is required")
+	}
+
+	actors, err := deps.store.ListVTTActorsWithLinks(ctx, camp.ID)
+	if err != nil {
+		return "", fmt.Errorf("list vtt actors: %w", err)
+	}
+	var (
+		matchedActor *vtt.ActorWithLink
+		actorName    string
+	)
+	for i := range actors {
+		if actors[i].Snapshot.ExternalActorID == actorID {
+			a := actors[i]
+			matchedActor = &a
+			actorName = strings.TrimSpace(a.Snapshot.Name)
+			break
+		}
+	}
+	displayActor := fmt.Sprintf("`%s`", actorID)
+	if actorName != "" {
+		displayActor = fmt.Sprintf("**%s**", actorName)
+	}
+
+	planRole := copilot.Role(plan.Role)
+	targetUserID := strings.TrimSpace(p.DiscordUserID)
+
+	var pcID *uuid.UUID
+	if pcIDStr := strings.TrimSpace(p.PlayerCharacterID); pcIDStr != "" {
+		parsed, perr := uuid.Parse(pcIDStr)
+		if perr != nil {
+			return "", fmt.Errorf("player_character_id must be a valid UUID")
+		}
+		pcID = &parsed
+	}
+
+	if planRole == copilot.RolePlayer {
+		if p.Unlink {
+			return "", fmt.Errorf("players cannot unlink VTT actors")
+		}
+		if targetUserID == "" {
+			targetUserID = plan.ActorUserID
+		}
+		if targetUserID != plan.ActorUserID {
+			return "", fmt.Errorf("players can only link VTT actors to themselves")
+		}
+		if matchedActor == nil {
+			return "", fmt.Errorf("VTT actor `%s` was not found in this campaign", actorID)
+		}
+		// Execution-time anti-hijack guard: re-verify current owner in case
+		// another player or DM linked this actor between plan proposal and approval.
+		ownerID, _ := copilot.EffectiveActorOwner(*matchedActor)
+		if ownerID != "" && ownerID != plan.ActorUserID {
+			return "", fmt.Errorf("VTT actor %s is already linked to another player", displayActor)
+		}
+		if pcID != nil {
+			pcs, lerr := deps.store.ListPCs(ctx, camp.ID)
+			if lerr != nil {
+				return "", fmt.Errorf("list player characters: %w", lerr)
+			}
+			ownsPC := false
+			for _, pc := range pcs {
+				if pc.ID == *pcID && pc.DiscordUserID == plan.ActorUserID {
+					ownsPC = true
+					break
+				}
+			}
+			if !ownsPC {
+				return "", fmt.Errorf("you can only link your own player character record")
+			}
+		}
+	} else {
+		if p.Unlink {
+			if err := deps.store.DeleteVTTActorLink(ctx, camp.ID, actorID); err != nil {
+				if errors.Is(err, vtt.ErrNotFound) {
+					return "", fmt.Errorf("no explicit link found for VTT actor %s", displayActor)
+				}
+				return "", fmt.Errorf("delete vtt actor link: %w", err)
+			}
+			return fmt.Sprintf("Unlinked VTT actor %s", displayActor), nil
+		}
+		if targetUserID == "" {
+			return "", fmt.Errorf("discord_user_id is required when linking a VTT actor as DM")
+		}
+		if matchedActor == nil {
+			return "", fmt.Errorf("VTT actor `%s` was not found in this campaign", actorID)
+		}
+	}
+
+	isPrimary := true
+	if p.IsPrimary != nil {
+		isPrimary = *p.IsPrimary
+	}
+	if _, err := deps.store.UpsertVTTActorLink(ctx, vtt.ActorLink{
+		CampaignID:        camp.ID,
+		ExternalActorID:   actorID,
+		DiscordUserID:     targetUserID,
+		PlayerCharacterID: pcID,
+		IsPrimary:         isPrimary,
+	}); err != nil {
+		return "", fmt.Errorf("save vtt actor link: %w", err)
+	}
+	if isPrimary {
+		return fmt.Sprintf("Linked %s to <@%s> (primary)", displayActor, targetUserID), nil
+	}
+	return fmt.Sprintf("Linked %s to <@%s>", displayActor, targetUserID), nil
+}
+
+func executeCopilotManageVTTToken(
+	ctx context.Context,
+	deps copilotPlanDeps,
+	plan *db.CopilotPlan,
+	camp *db.Campaign,
+	act copilot.PlanAction,
+) (receipt string, ephemeralSecret string, err error) {
+	if copilot.Role(plan.Role) != copilot.RoleDM {
+		return "", "", fmt.Errorf("manage_vtt_token is restricted to DM Copilot")
+	}
+	var p struct {
+		Operation string `json:"operation"`
+		Label     string `json:"label,omitempty"`
+		TokenID   string `json:"token_id,omitempty"`
+	}
+	if err := json.Unmarshal(act.Params, &p); err != nil {
+		return "", "", fmt.Errorf("invalid manage_vtt_token params: %w", err)
+	}
+
+	switch strings.ToLower(strings.TrimSpace(p.Operation)) {
+	case "create":
+		label := strings.TrimSpace(p.Label)
+		if label == "" {
+			return "", "", fmt.Errorf("label is required when operation is create")
+		}
+		rawToken, tokenHash, err := vtt.GenerateToken()
+		if err != nil {
+			return "", "", fmt.Errorf("generate vtt bridge token: %w", err)
+		}
+		tok, err := deps.store.CreateBridgeToken(ctx, camp.ID, label, tokenHash)
+		if err != nil {
+			return "", "", fmt.Errorf("create vtt bridge token: %w", err)
+		}
+		// Never embed rawToken in the public receipt, DB, or logs; return it
+		// strictly through the ephemeral followup channel.
+		ephemeralMsg := fmt.Sprintf(
+			"🔐 **VTT Bridge Token** (`%s`, id `%s`)\nShown once — copy into Foundry `discord-dnd-bridge` settings:\n```\n%s\n```",
+			tok.Label, tok.ID, rawToken,
+		)
+		return fmt.Sprintf("Minted VTT bridge token **%s** (sent privately in an ephemeral message)", tok.Label), ephemeralMsg, nil
+
+	case "revoke":
+		tokenID, err := uuid.Parse(strings.TrimSpace(p.TokenID))
+		if err != nil {
+			return "", "", fmt.Errorf("token_id must be a valid UUID")
+		}
+		if err := deps.store.RevokeBridgeToken(ctx, camp.ID, tokenID); err != nil {
+			if errors.Is(err, vtt.ErrNotFound) {
+				return "", "", fmt.Errorf("VTT bridge token `%s` was not found or is already revoked", tokenID)
+			}
+			return "", "", fmt.Errorf("revoke vtt bridge token: %w", err)
+		}
+		return fmt.Sprintf("Revoked VTT bridge token `%s`", tokenID), "", nil
+
+	default:
+		return "", "", fmt.Errorf("operation must be \"create\" or \"revoke\"")
+	}
+}
+
+func executeCopilotStandardDomainAction(
 	ctx context.Context,
 	deps copilotPlanDeps,
 	plan *db.CopilotPlan,

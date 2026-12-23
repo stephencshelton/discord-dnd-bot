@@ -115,6 +115,8 @@ type Store interface {
 	ListPCs(ctx context.Context, campaignID uuid.UUID) ([]db.PlayerCharacter, error)
 	GetCharacterSnapshotByUser(ctx context.Context, campaignID uuid.UUID, discordUserID string) (*vtt.SheetSnapshot, error)
 	ListCharacterSnapshots(ctx context.Context, campaignID uuid.UUID) ([]vtt.SheetSnapshot, error)
+	ListVTTActorsWithLinks(ctx context.Context, campaignID uuid.UUID) ([]vtt.ActorWithLink, error)
+	ListBridgeTokens(ctx context.Context, campaignID uuid.UUID) ([]vtt.BridgeToken, error)
 	ListPendingOutboxByActor(ctx context.Context, campaignID uuid.UUID, externalActorID string) ([]vtt.Mutation, error)
 	ListClocks(ctx context.Context, campaignID uuid.UUID, includeDMOnly bool) ([]trackers.Clock, error)
 	ListCharacterTrackers(ctx context.Context, campaignID uuid.UUID, characterID *uuid.UUID) ([]trackers.CharacterTracker, error)

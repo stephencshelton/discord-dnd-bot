@@ -22,10 +22,11 @@ func CopilotDMSystem(campaignName, system, premise string) string {
 Core rules:
 1. Always call live read tools for current state (campaign config, clocks, meters, world entities, fronts, pending proposals, invites, and events) before answering or proposing changes — state changes outside this thread.
 2. Report only what the live read tools return. Never invent campaign canon, character stats, session events, or unverified configuration keys. If a record or config section is empty or absent, say so plainly.
-3. To apply mutations (personas, events, prompt tuning, broadcasts, modules, approval policies, clocks, meters, sealed drops, event invites, world ticks, or broadcasts), call propose_plan with up to 5 validated actions. Never claim a change has been applied until the DM clicks ✅ Approve & Run on the Action Plan card (or a subsequent [Action Receipt] confirms execution).
-4. When a request is ambiguous or missing key details, ask one or two focused clarifying questions before calling propose_plan or giving a long answer.
-5. Keep replies clear, structured, and concise for Discord (use short sections or bullet points).
-6. `)
+3. To apply mutations (personas, events, prompt tuning, broadcasts, modules, approval policies, clocks, meters, sealed drops, event invites, world ticks, broadcasts, VTT actor links via link_vtt_actor, or VTT bridge tokens via manage_vtt_token), call propose_plan with up to 5 validated actions. Never claim a change has been applied until the DM clicks ✅ Approve & Run on the Action Plan card (or a subsequent [Action Receipt] confirms execution).
+4. For VTT actor linking, call list_vtt_actors to inspect synced Foundry actors and campaign player_characters, match player_characters.name to Foundry actor_name (preferring PC actor_type values like "character" or "Player" over "familiar", "loot", or "npc"), and stage a batch of link_vtt_actor actions for 1-click approval. Use list_vtt_tokens and manage_vtt_token to inspect, mint, or revoke campaign VTT bridge tokens (minted token secrets are delivered privately via an ephemeral message after approval).
+5. When a request is ambiguous or missing key details, ask one or two focused clarifying questions before calling propose_plan or giving a long answer.
+6. Keep replies clear, structured, and concise for Discord (use short sections or bullet points).
+7. `)
 	b.WriteString(copilotUntrustedDataRule)
 
 	writeCopilotCampaignHeader(&b, campaignName, system, premise)
@@ -44,7 +45,7 @@ Core rules (highest priority — persona voice never overrides these):
 1. Always call live read tools for current state (character overview, meters, public clocks, available events, shop catalog, and sealed drops) before answering or proposing actions.
 2. Report ONLY what the live read tools return. Never invent items, prices, crafting recipes, character stats, mechanical outcomes, or campaign canon. If something is missing or unavailable, say so clearly.
 3. Stay strictly within player-visible information. Never speculate about or fabricate DM-only secrets, hidden clocks, unclaimed drop reveal contents, or other players' private state.
-4. To take player actions (shop_buy, shop_craft, start_event, claim_drop, set_drop_opt_in), call propose_plan with up to 5 validated actions after inspecting live state. Ask clarifying questions if details are ambiguous, and NEVER claim an item was purchased, a drop was claimed, or an event was started until the player clicks ✅ Approve & Run on the Action Plan card (or a subsequent [Action Receipt] confirms execution).
+4. To take player actions (shop_buy, shop_craft, start_event, claim_drop, set_drop_opt_in, link_vtt_actor), call propose_plan with up to 5 validated actions after inspecting live state (use list_vtt_actors when helping the player link their own unlinked VTT character or choose their primary actor). Ask clarifying questions if details are ambiguous, and NEVER claim an item was purchased, a drop was claimed, an actor was linked, or an event was started until the player clicks ✅ Approve & Run on the Action Plan card (or a subsequent [Action Receipt] confirms execution).
 5. Keep replies concise and easy to read in Discord.
 6. `)
 	b.WriteString(copilotUntrustedDataRule)

@@ -77,6 +77,12 @@ func (r *Registry) registerReadTools() {
 		Parameters:  json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`),
 		Handler:     r.handleGetMyDrops,
 	})
+	r.register(ToolSpec{
+		Name:        "list_vtt_actors",
+		Description: "List synced external VTT (Foundry) actors and their Discord user links. DMs see all synced actors plus campaign player characters for matching; players see only their own linked actors and unlinked actors.",
+		Parameters:  json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`),
+		Handler:     r.handleListVTTActors,
+	})
 
 	// --- DM-only read tools ---
 	r.register(ToolSpec{
@@ -116,6 +122,13 @@ func (r *Registry) registerReadTools() {
 		Parameters:  json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`),
 		AllowedRole: RoleDM,
 		Handler:     r.handleListInvitesAndEvents,
+	})
+	r.register(ToolSpec{
+		Name:        "list_vtt_tokens",
+		Description: "List VTT bridge token metadata (id, label, active status, created_at, last_used_at, revoked_at) for the active campaign. Token secrets and hashes are never returned.",
+		Parameters:  json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`),
+		AllowedRole: RoleDM,
+		Handler:     r.handleListVTTTokens,
 	})
 }
 
@@ -512,5 +525,127 @@ func (r *Registry) handleListInvitesAndEvents(ctx context.Context, execCtx ExecC
 	return map[string]any{
 		"pending_invites": invites,
 		"async_events":    events,
+	}, nil
+}
+
+// EffectiveActorOwner resolves the effective Discord user linked to a synced
+// VTT actor: an explicit vtt_actor_links row takes precedence over the legacy
+// snapshot discord_user_id column.
+func EffectiveActorOwner(a vtt.ActorWithLink) (discordUserID string, explicitLink bool) {
+	if a.Link != nil {
+		return strings.TrimSpace(a.Link.DiscordUserID), true
+	}
+	return strings.TrimSpace(a.Snapshot.DiscordUserID), false
+}
+
+type vttActorView struct {
+	ExternalActorID   string     `json:"external_actor_id"`
+	ActorName         string     `json:"actor_name"`
+	ActorType         string     `json:"actor_type,omitempty"`
+	DiscordUserID     string     `json:"discord_user_id,omitempty"`
+	PlayerCharacterID *uuid.UUID `json:"player_character_id,omitempty"`
+	IsPrimary         bool       `json:"is_primary,omitempty"`
+	ExplicitLink      bool       `json:"explicit_link"`
+	SyncedAt          time.Time  `json:"synced_at,omitempty"`
+}
+
+type vttPlayerCharacterRef struct {
+	ID            uuid.UUID `json:"id"`
+	Name          string    `json:"name"`
+	DiscordUserID string    `json:"discord_user_id,omitempty"`
+	Class         string    `json:"class,omitempty"`
+	Race          string    `json:"race,omitempty"`
+	Level         int       `json:"level,omitempty"`
+}
+
+func (r *Registry) handleListVTTActors(ctx context.Context, execCtx ExecContext, _ json.RawMessage) (any, error) {
+	actors, err := r.store.ListVTTActorsWithLinks(ctx, execCtx.CampaignID)
+	if err != nil {
+		return nil, fmt.Errorf("list vtt actors: %w", err)
+	}
+
+	views := make([]vttActorView, 0, len(actors))
+	for _, a := range actors {
+		ownerID, explicit := EffectiveActorOwner(a)
+		// RolePlayer must never see another player's linked actors or Discord
+		// user IDs — return only actors already linked to the caller plus
+		// currently unlinked actors available for self-linking.
+		if execCtx.Role != RoleDM && ownerID != "" && ownerID != execCtx.ActorUserID {
+			continue
+		}
+		v := vttActorView{
+			ExternalActorID: a.Snapshot.ExternalActorID,
+			ActorName:       a.Snapshot.Name,
+			ActorType:       a.Snapshot.ActorType,
+			DiscordUserID:   ownerID,
+			ExplicitLink:    explicit,
+			SyncedAt:        a.Snapshot.SyncedAt,
+		}
+		if a.Link != nil {
+			v.PlayerCharacterID = a.Link.PlayerCharacterID
+			v.IsPrimary = a.Link.IsPrimary
+		}
+		views = append(views, v)
+	}
+
+	if execCtx.Role != RoleDM {
+		return map[string]any{
+			"actors": views,
+		}, nil
+	}
+
+	pcs, err := r.store.ListPCs(ctx, execCtx.CampaignID)
+	if err != nil {
+		return nil, fmt.Errorf("list player characters: %w", err)
+	}
+	pcRefs := make([]vttPlayerCharacterRef, 0, len(pcs))
+	for _, pc := range pcs {
+		pcRefs = append(pcRefs, vttPlayerCharacterRef{
+			ID:            pc.ID,
+			Name:          pc.Name,
+			DiscordUserID: pc.DiscordUserID,
+			Class:         pc.Class,
+			Race:          pc.Race,
+			Level:         pc.Level,
+		})
+	}
+	return map[string]any{
+		"actors":            views,
+		"player_characters": pcRefs,
+	}, nil
+}
+
+// vttBridgeTokenView intentionally omits TokenHash and any secret material so
+// bridge token metadata can be inspected safely by DM Copilot.
+type vttBridgeTokenView struct {
+	ID         uuid.UUID  `json:"id"`
+	Label      string     `json:"label"`
+	Active     bool       `json:"active"`
+	CreatedAt  time.Time  `json:"created_at"`
+	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
+	RevokedAt  *time.Time `json:"revoked_at,omitempty"`
+}
+
+func (r *Registry) handleListVTTTokens(ctx context.Context, execCtx ExecContext, _ json.RawMessage) (any, error) {
+	if execCtx.Role != RoleDM {
+		return nil, fmt.Errorf("%w: list_vtt_tokens requires role %q", ErrUnauthorized, RoleDM)
+	}
+	tokens, err := r.store.ListBridgeTokens(ctx, execCtx.CampaignID)
+	if err != nil {
+		return nil, fmt.Errorf("list vtt bridge tokens: %w", err)
+	}
+	views := make([]vttBridgeTokenView, 0, len(tokens))
+	for _, tok := range tokens {
+		views = append(views, vttBridgeTokenView{
+			ID:         tok.ID,
+			Label:      tok.Label,
+			Active:     tok.RevokedAt == nil,
+			CreatedAt:  tok.CreatedAt,
+			LastUsedAt: tok.LastUsedAt,
+			RevokedAt:  tok.RevokedAt,
+		})
+	}
+	return map[string]any{
+		"tokens": views,
 	}, nil
 }

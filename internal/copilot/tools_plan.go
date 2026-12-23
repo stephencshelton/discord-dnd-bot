@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -20,6 +21,9 @@ import (
 // Plan action kind constants. Each kind belongs strictly to either RolePlayer
 // or RoleDM and is enforced on every propose_plan call.
 const (
+	// Shared (role-scoped) action kinds.
+	ActionLinkVTTActor = "link_vtt_actor"
+
 	// Player-allowed action kinds.
 	ActionShopBuy      = "shop_buy"
 	ActionShopCraft    = "shop_craft"
@@ -42,11 +46,16 @@ const (
 	ActionInviteEvent      = "invite_event"
 	ActionTriggerWorldTick = "trigger_world_tick"
 	ActionTriggerBroadcast = "trigger_broadcast"
+	ActionManageVTTToken   = "manage_vtt_token"
 
 	// MaxShopBuyQuantity caps a single shop_buy action's quantity so one
 	// approved plan step cannot trigger an unbounded loop of sequential
 	// catalog_orders transactions against Discord's interaction budget.
 	MaxShopBuyQuantity = 10
+
+	// maxBridgeTokenLabelRunes bounds bridge token labels so Action Plan Cards,
+	// receipts, and ephemeral copy notices stay concise and legible.
+	maxBridgeTokenLabelRunes = 100
 
 	// maxStepPreviewRunes bounds optional free-text snippets (hook notes,
 	// reasons) inside FormatActionStep so Action Plan Card lines stay compact.
@@ -97,6 +106,7 @@ var playerActionKinds = map[string]bool{
 	ActionStartEvent:   true,
 	ActionClaimDrop:    true,
 	ActionSetDropOptIn: true,
+	ActionLinkVTTActor: true,
 }
 
 var dmActionKinds = map[string]bool{
@@ -114,6 +124,8 @@ var dmActionKinds = map[string]bool{
 	ActionInviteEvent:      true,
 	ActionTriggerWorldTick: true,
 	ActionTriggerBroadcast: true,
+	ActionLinkVTTActor:     true,
+	ActionManageVTTToken:   true,
 }
 
 // AllowedActionForRole reports whether actionKind is permitted for role.
@@ -167,14 +179,17 @@ const (
 		"send_drop:{recipient_user_id,kind,title,sealed_summary,reveal_payload:{reveal_text,...},persona_key?,opt_in_tag?}; " +
 		"invite_event:{event_key,target_user_id,hook_note?}; " +
 		"trigger_world_tick:{front_key?}; " +
-		"trigger_broadcast:{note?}."
+		"trigger_broadcast:{note?}; " +
+		"link_vtt_actor:{external_actor_id,discord_user_id?,player_character_id?,is_primary?,unlink?}; " +
+		"manage_vtt_token:{operation:\"create\"|\"revoke\",label?,token_id?}."
 
 	proposePlanPlayerParamRef = " Action params by kind: " +
 		"shop_buy:{item_key,quantity?}; " +
 		"shop_craft:{recipe_key}; " +
 		"start_event:{event_key,note?}; " +
 		"claim_drop:{drop_id,decision:\"open\"|\"accept\"|\"decline\"}; " +
-		"set_drop_opt_in:{opt_in_tag,enabled}."
+		"set_drop_opt_in:{opt_in_tag,enabled}; " +
+		"link_vtt_actor:{external_actor_id,is_primary?}."
 )
 
 func proposePlanDefinitionForRole(role Role) (string, json.RawMessage) {
@@ -282,8 +297,11 @@ func (r *Registry) handleProposePlan(ctx context.Context, execCtx ExecContext, a
 		if len(bytes.TrimSpace(act.Params)) == 0 {
 			return nil, fmt.Errorf("%w: action[%d] (%s): params object is required", ErrInvalidArguments, idx, act.Kind)
 		}
-		mutated, err := validateAndDryRunAction(pack, act)
+		mutated, err := r.validateAndDryRunAction(ctx, execCtx, pack, act)
 		if err != nil {
+			if errors.Is(err, ErrUnauthorized) {
+				return nil, fmt.Errorf("action[%d] (%s): %w", idx, act.Kind, err)
+			}
 			return nil, fmt.Errorf("%w: action[%d] (%s): %w", ErrInvalidArguments, idx, act.Kind, err)
 		}
 		if mutated {
@@ -336,7 +354,7 @@ func (r *Registry) handleProposePlan(ctx context.Context, execCtx ExecContext, a
 // campaignpack mutations, applies the change onto the scratch pack so the
 // combined pack can be validated via pack.Marshal(). Returns true when pack was
 // modified.
-func validateAndDryRunAction(pack *campaignpack.Pack, act PlanAction) (bool, error) {
+func (r *Registry) validateAndDryRunAction(ctx context.Context, execCtx ExecContext, pack *campaignpack.Pack, act PlanAction) (bool, error) {
 	switch act.Kind {
 	// --- Player actions ---
 	case ActionShopBuy:
@@ -616,6 +634,142 @@ func validateAndDryRunAction(pack *campaignpack.Pack, act PlanAction) (bool, err
 		}
 		if err := decodeStrictJSON(act.Params, &p); err != nil {
 			return false, err
+		}
+		return false, nil
+
+	case ActionLinkVTTActor:
+		var p struct {
+			ExternalActorID   string `json:"external_actor_id"`
+			DiscordUserID     string `json:"discord_user_id,omitempty"`
+			PlayerCharacterID string `json:"player_character_id,omitempty"`
+			IsPrimary         *bool  `json:"is_primary,omitempty"`
+			Unlink            bool   `json:"unlink,omitempty"`
+		}
+		if err := decodeStrictJSON(act.Params, &p); err != nil {
+			return false, err
+		}
+		actorID := strings.TrimSpace(p.ExternalActorID)
+		if actorID == "" {
+			return false, fmt.Errorf("external_actor_id is required")
+		}
+		targetUserID := strings.TrimSpace(p.DiscordUserID)
+		pcIDStr := strings.TrimSpace(p.PlayerCharacterID)
+		var parsedPCID uuid.UUID
+		if pcIDStr != "" {
+			id, err := uuid.Parse(pcIDStr)
+			if err != nil {
+				return false, fmt.Errorf("player_character_id must be a valid UUID")
+			}
+			parsedPCID = id
+		}
+
+		if execCtx.Role == RolePlayer {
+			if p.Unlink {
+				return false, fmt.Errorf("%w: players cannot unlink VTT actors", ErrUnauthorized)
+			}
+			if targetUserID != "" && targetUserID != execCtx.ActorUserID {
+				return false, fmt.Errorf("%w: players can only link VTT actors to themselves", ErrUnauthorized)
+			}
+			actors, err := r.store.ListVTTActorsWithLinks(ctx, execCtx.CampaignID)
+			if err != nil {
+				return false, fmt.Errorf("list vtt actors: %w", err)
+			}
+			found := false
+			for _, a := range actors {
+				if a.Snapshot.ExternalActorID != actorID {
+					continue
+				}
+				found = true
+				ownerID, _ := EffectiveActorOwner(a)
+				// Anti-hijack guard: players may only claim unlinked actors or
+				// update their own already-linked actors (e.g. toggling is_primary).
+				if ownerID != "" && ownerID != execCtx.ActorUserID {
+					return false, fmt.Errorf("%w: VTT actor %q is already linked to another player", ErrUnauthorized, actorID)
+				}
+				break
+			}
+			if !found {
+				return false, fmt.Errorf("VTT actor %q was not found in this campaign", actorID)
+			}
+			if parsedPCID != uuid.Nil {
+				pcs, err := r.store.ListPCs(ctx, execCtx.CampaignID)
+				if err != nil {
+					return false, fmt.Errorf("list player characters: %w", err)
+				}
+				ownsPC := false
+				for _, pc := range pcs {
+					if pc.ID == parsedPCID && pc.DiscordUserID == execCtx.ActorUserID {
+						ownsPC = true
+						break
+					}
+				}
+				if !ownsPC {
+					return false, fmt.Errorf("%w: player_character_id %q does not belong to caller", ErrUnauthorized, pcIDStr)
+				}
+			}
+			return false, nil
+		}
+
+		// RoleDM validation.
+		if p.Unlink {
+			if targetUserID != "" {
+				return false, fmt.Errorf("discord_user_id must be omitted when unlink is true")
+			}
+			if pcIDStr != "" {
+				return false, fmt.Errorf("player_character_id must be omitted when unlink is true")
+			}
+			return false, nil
+		}
+		if targetUserID == "" {
+			return false, fmt.Errorf("discord_user_id is required when linking a VTT actor as DM")
+		}
+		actors, err := r.store.ListVTTActorsWithLinks(ctx, execCtx.CampaignID)
+		if err != nil {
+			return false, fmt.Errorf("list vtt actors: %w", err)
+		}
+		found := false
+		for _, a := range actors {
+			if a.Snapshot.ExternalActorID == actorID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false, fmt.Errorf("VTT actor %q was not found in this campaign", actorID)
+		}
+		return false, nil
+
+	case ActionManageVTTToken:
+		if execCtx.Role != RoleDM {
+			return false, fmt.Errorf("%w: manage_vtt_token is restricted to DM Copilot", ErrUnauthorized)
+		}
+		var p struct {
+			Operation string `json:"operation"`
+			Label     string `json:"label,omitempty"`
+			TokenID   string `json:"token_id,omitempty"`
+		}
+		if err := decodeStrictJSON(act.Params, &p); err != nil {
+			return false, err
+		}
+		op := strings.ToLower(strings.TrimSpace(p.Operation))
+		switch op {
+		case "create":
+			label := strings.TrimSpace(p.Label)
+			if label == "" {
+				return false, fmt.Errorf("label is required when operation is create")
+			}
+			if n := utf8.RuneCountInString(label); n > maxBridgeTokenLabelRunes {
+				return false, fmt.Errorf("label exceeds max length (%d > %d)", n, maxBridgeTokenLabelRunes)
+			}
+			if strings.TrimSpace(p.TokenID) != "" {
+				return false, fmt.Errorf("token_id must be omitted when operation is create")
+			}
+		case "revoke":
+			if _, err := uuid.Parse(strings.TrimSpace(p.TokenID)); err != nil {
+				return false, fmt.Errorf("token_id must be a valid UUID when operation is revoke")
+			}
+		default:
+			return false, fmt.Errorf("operation must be \"create\" or \"revoke\"")
 		}
 		return false, nil
 
@@ -1014,6 +1168,47 @@ func FormatActionStep(act PlanAction) string {
 		return "Trigger world tick for all active fronts"
 	case ActionTriggerBroadcast:
 		return "Trigger in-world broadcast"
+	case ActionLinkVTTActor:
+		var p struct {
+			ExternalActorID string `json:"external_actor_id"`
+			DiscordUserID   string `json:"discord_user_id"`
+			IsPrimary       *bool  `json:"is_primary"`
+			Unlink          bool   `json:"unlink"`
+		}
+		if json.Unmarshal(act.Params, &p) == nil && strings.TrimSpace(p.ExternalActorID) != "" {
+			actorID := strings.TrimSpace(p.ExternalActorID)
+			if p.Unlink {
+				return fmt.Sprintf("Unlink VTT actor `%s`", actorID)
+			}
+			primarySuffix := ""
+			if p.IsPrimary == nil || *p.IsPrimary {
+				primarySuffix = " (primary)"
+			}
+			if uid := strings.TrimSpace(p.DiscordUserID); uid != "" {
+				return fmt.Sprintf("Link VTT actor `%s` to <@%s>%s", actorID, uid, primarySuffix)
+			}
+			return fmt.Sprintf("Link VTT actor `%s` to your account%s", actorID, primarySuffix)
+		}
+	case ActionManageVTTToken:
+		var p struct {
+			Operation string `json:"operation"`
+			Label     string `json:"label"`
+			TokenID   string `json:"token_id"`
+		}
+		if json.Unmarshal(act.Params, &p) == nil {
+			switch strings.ToLower(strings.TrimSpace(p.Operation)) {
+			case "create":
+				if label := strings.TrimSpace(p.Label); label != "" {
+					return fmt.Sprintf("Mint VTT bridge token **%s** (delivered privately)", label)
+				}
+				return "Mint VTT bridge token (delivered privately)"
+			case "revoke":
+				if tid := strings.TrimSpace(p.TokenID); tid != "" {
+					return fmt.Sprintf("Revoke VTT bridge token `%s`", tid)
+				}
+				return "Revoke VTT bridge token"
+			}
+		}
 	}
 	return fmt.Sprintf("Run `%s`", act.Kind)
 }

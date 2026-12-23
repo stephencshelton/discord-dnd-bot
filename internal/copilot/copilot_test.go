@@ -36,6 +36,8 @@ type fakeStore struct {
 	worldEntities  []db.WorldEntity
 	worldFronts    []db.WorldFront
 	proposals      []db.StateProposal
+	vttActors      []vtt.ActorWithLink
+	bridgeTokens   []vtt.BridgeToken
 
 	// Recorded calls for invariant assertions.
 	lastListClocksIncludeDMOnly *bool
@@ -68,6 +70,14 @@ func (f *fakeStore) ListCharacterSnapshots(_ context.Context, _ uuid.UUID) ([]vt
 		out = append(out, *s)
 	}
 	return out, nil
+}
+
+func (f *fakeStore) ListVTTActorsWithLinks(_ context.Context, _ uuid.UUID) ([]vtt.ActorWithLink, error) {
+	return f.vttActors, nil
+}
+
+func (f *fakeStore) ListBridgeTokens(_ context.Context, _ uuid.UUID) ([]vtt.BridgeToken, error) {
+	return f.bridgeTokens, nil
 }
 
 func (f *fakeStore) ListPendingOutboxByActor(_ context.Context, _ uuid.UUID, externalActorID string) ([]vtt.Mutation, error) {
@@ -256,7 +266,7 @@ func TestToolsForEnforcesRoleVisibility(t *testing.T) {
 		dmNames[tl.Function.Name] = true
 	}
 
-	dmOnly := []string{"get_campaign_config", "list_clocks_and_meters", "list_world_state", "list_invites_and_events"}
+	dmOnly := []string{"get_campaign_config", "list_clocks_and_meters", "list_world_state", "list_invites_and_events", "list_vtt_tokens"}
 	for _, name := range dmOnly {
 		if playerNames[name] {
 			t.Errorf("RolePlayer received DM-only tool %q", name)
@@ -266,7 +276,7 @@ func TestToolsForEnforcesRoleVisibility(t *testing.T) {
 		}
 	}
 
-	shared := []string{"get_my_overview", "list_available_events", "list_shop_catalog", "get_my_drops", "propose_plan"}
+	shared := []string{"get_my_overview", "list_available_events", "list_shop_catalog", "get_my_drops", "list_vtt_actors", "propose_plan"}
 	for _, name := range shared {
 		if !playerNames[name] {
 			t.Errorf("RolePlayer missing shared tool %q", name)
@@ -294,7 +304,7 @@ func TestExecuteRejectsHallucinatedDMToolsForPlayer(t *testing.T) {
 		SessionID:   uuid.New(),
 	}
 
-	for _, name := range []string{"get_campaign_config", "list_clocks_and_meters", "list_world_state", "list_invites_and_events"} {
+	for _, name := range []string{"get_campaign_config", "list_clocks_and_meters", "list_world_state", "list_invites_and_events", "list_vtt_tokens"} {
 		_, err := reg.Execute(context.Background(), playerCtx, litellm.ToolCall{
 			ID:       "call_1",
 			Type:     "function",
@@ -735,13 +745,18 @@ func TestProposePlanRoleScopedSchemaAndEnum(t *testing.T) {
 
 	dmDesc, dmEnum := extractProposePlan(RoleDM)
 	wantDM := AllowedActionsForRole(RoleDM)
-	if len(wantDM) != 14 {
-		t.Fatalf("AllowedActionsForRole(RoleDM) count = %d, want 14", len(wantDM))
+	if len(wantDM) != 16 {
+		t.Fatalf("AllowedActionsForRole(RoleDM) count = %d, want 16", len(wantDM))
 	}
 	if !slices.Equal(dmEnum, wantDM) {
 		t.Errorf("DM propose_plan enum = %v, want %v", dmEnum, wantDM)
 	}
-	for _, snippet := range []string{"upsert_persona:{key,persona:{name,instructions,style?,appearance?,color?}}", "adjust_meter:{character_name? or character_id?,key,delta,label?,reason?}"} {
+	for _, snippet := range []string{
+		"upsert_persona:{key,persona:{name,instructions,style?,appearance?,color?}}",
+		"adjust_meter:{character_name? or character_id?,key,delta,label?,reason?}",
+		"link_vtt_actor:{external_actor_id,discord_user_id?,player_character_id?,is_primary?,unlink?}",
+		"manage_vtt_token:{operation:",
+	} {
 		if !strings.Contains(dmDesc, snippet) {
 			t.Errorf("DM propose_plan description missing %q:\n%s", snippet, dmDesc)
 		}
@@ -752,18 +767,22 @@ func TestProposePlanRoleScopedSchemaAndEnum(t *testing.T) {
 
 	playerDesc, playerEnum := extractProposePlan(RolePlayer)
 	wantPlayer := AllowedActionsForRole(RolePlayer)
-	if len(wantPlayer) != 5 {
-		t.Fatalf("AllowedActionsForRole(RolePlayer) count = %d, want 5", len(wantPlayer))
+	if len(wantPlayer) != 6 {
+		t.Fatalf("AllowedActionsForRole(RolePlayer) count = %d, want 6", len(wantPlayer))
 	}
 	if !slices.Equal(playerEnum, wantPlayer) {
 		t.Errorf("Player propose_plan enum = %v, want %v", playerEnum, wantPlayer)
 	}
-	for _, snippet := range []string{"shop_buy:{item_key,quantity?}", "claim_drop:{drop_id,decision:"} {
+	for _, snippet := range []string{
+		"shop_buy:{item_key,quantity?}",
+		"claim_drop:{drop_id,decision:",
+		"link_vtt_actor:{external_actor_id,is_primary?}",
+	} {
 		if !strings.Contains(playerDesc, snippet) {
 			t.Errorf("Player propose_plan description missing %q:\n%s", snippet, playerDesc)
 		}
 	}
-	if strings.Contains(playerDesc, "upsert_persona:") {
+	if strings.Contains(playerDesc, "upsert_persona:") || strings.Contains(playerDesc, "manage_vtt_token:") {
 		t.Errorf("Player propose_plan description leaked DM action docs:\n%s", playerDesc)
 	}
 }
@@ -933,5 +952,269 @@ func TestGetMyOverviewProjectsPendingVTTMutations(t *testing.T) {
 	// Original stored snapshot must remain unmutated.
 	if st.snapshots["player-1"].Currencies["credits"] != 100 {
 		t.Errorf("stored snapshot was mutated: credits = %d, want 100", st.snapshots["player-1"].Currencies["credits"])
+	}
+}
+
+// TestListVTTActorsRoleScoping verifies that list_vtt_actors returns all synced
+// actors plus player_characters for RoleDM, while strictly filtering to only
+// the caller's own linked actors and unlinked actors for RolePlayer with zero
+// leakage of other players' Discord IDs or actors.
+func TestListVTTActorsRoleScoping(t *testing.T) {
+	st, campID, _ := newFixtureStore()
+	pc1ID := uuid.New()
+	pc2ID := uuid.New()
+	st.pcs = []db.PlayerCharacter{
+		{ID: pc1ID, CampaignID: campID, Name: "Throk Bloodrend", DiscordUserID: "player-1", Class: "Barbarian"},
+		{ID: pc2ID, CampaignID: campID, Name: "Lyra Dawn", DiscordUserID: "player-2", Class: "Wizard"},
+	}
+	st.vttActors = []vtt.ActorWithLink{
+		{
+			Snapshot: vtt.SheetSnapshot{CampaignID: campID, ExternalActorID: "actor-throk", Name: "Throk Bloodrend", ActorType: "character"},
+			Link:     &vtt.ActorLink{CampaignID: campID, ExternalActorID: "actor-throk", DiscordUserID: "player-1", PlayerCharacterID: &pc1ID, IsPrimary: true},
+		},
+		{
+			Snapshot: vtt.SheetSnapshot{CampaignID: campID, ExternalActorID: "actor-lyra", Name: "Lyra Dawn", ActorType: "character"},
+			Link:     &vtt.ActorLink{CampaignID: campID, ExternalActorID: "actor-lyra", DiscordUserID: "player-2", PlayerCharacterID: &pc2ID, IsPrimary: true},
+		},
+		{
+			Snapshot: vtt.SheetSnapshot{CampaignID: campID, ExternalActorID: "actor-legacy-bob", Name: "Bob's Familiar", ActorType: "familiar", DiscordUserID: "player-2"},
+		},
+		{
+			Snapshot: vtt.SheetSnapshot{CampaignID: campID, ExternalActorID: "actor-unlinked", Name: "Unclaimed Hero", ActorType: "character"},
+		},
+	}
+
+	reg := NewRegistry(st, nil)
+
+	// DM sees all 4 actors and both player_characters.
+	dmRaw, err := reg.Execute(context.Background(), ExecContext{
+		CampaignID:  campID,
+		GuildID:     "guild-1",
+		ActorUserID: "dm-1",
+		Role:        RoleDM,
+	}, litellm.ToolCall{
+		ID:       "call-dm",
+		Type:     "function",
+		Function: litellm.ToolCallFunction{Name: "list_vtt_actors", Arguments: `{}`},
+	})
+	if err != nil {
+		t.Fatalf("DM list_vtt_actors failed: %v", err)
+	}
+	var dmResp struct {
+		Actors           []vttActorView          `json:"actors"`
+		PlayerCharacters []vttPlayerCharacterRef `json:"player_characters"`
+	}
+	if err := json.Unmarshal([]byte(dmRaw), &dmResp); err != nil {
+		t.Fatalf("unmarshal DM response: %v", err)
+	}
+	if len(dmResp.Actors) != 4 {
+		t.Fatalf("DM actors count = %d, want 4", len(dmResp.Actors))
+	}
+	if len(dmResp.PlayerCharacters) != 2 {
+		t.Fatalf("DM player_characters count = %d, want 2", len(dmResp.PlayerCharacters))
+	}
+
+	// Player-1 sees ONLY actor-throk (own) and actor-unlinked (unlinked).
+	playerRaw, err := reg.Execute(context.Background(), ExecContext{
+		CampaignID:  campID,
+		GuildID:     "guild-1",
+		ActorUserID: "player-1",
+		Role:        RolePlayer,
+	}, litellm.ToolCall{
+		ID:       "call-p1",
+		Type:     "function",
+		Function: litellm.ToolCallFunction{Name: "list_vtt_actors", Arguments: `{}`},
+	})
+	if err != nil {
+		t.Fatalf("Player list_vtt_actors failed: %v", err)
+	}
+	if strings.Contains(playerRaw, "player-2") || strings.Contains(playerRaw, "actor-lyra") || strings.Contains(playerRaw, "actor-legacy-bob") {
+		t.Fatalf("Player list_vtt_actors leaked another player's actor/user ID: %s", playerRaw)
+	}
+	if strings.Contains(playerRaw, "player_characters") {
+		t.Fatalf("Player list_vtt_actors should not include campaign player_characters roster: %s", playerRaw)
+	}
+	var playerResp struct {
+		Actors []vttActorView `json:"actors"`
+	}
+	if err := json.Unmarshal([]byte(playerRaw), &playerResp); err != nil {
+		t.Fatalf("unmarshal Player response: %v", err)
+	}
+	if len(playerResp.Actors) != 2 {
+		t.Fatalf("Player actors count = %d, want 2 (%+v)", len(playerResp.Actors), playerResp.Actors)
+	}
+}
+
+// TestListVTTTokensDMOnlyAndNoSecretLeak verifies that list_vtt_tokens returns
+// only safe token metadata (never token_hash or plaintext) for RoleDM and
+// rejects RolePlayer with ErrUnauthorized.
+func TestListVTTTokensDMOnlyAndNoSecretLeak(t *testing.T) {
+	st, campID, _ := newFixtureStore()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	revoked := now.Add(-time.Hour)
+	st.bridgeTokens = []vtt.BridgeToken{
+		{ID: uuid.New(), CampaignID: campID, Label: "spore-war-eks", TokenHash: "SUPER_SECRET_HASH_1", CreatedAt: now},
+		{ID: uuid.New(), CampaignID: campID, Label: "old-local", TokenHash: "SUPER_SECRET_HASH_2", CreatedAt: revoked, RevokedAt: &now},
+	}
+
+	reg := NewRegistry(st, nil)
+	raw, err := reg.Execute(context.Background(), ExecContext{
+		CampaignID:  campID,
+		GuildID:     "guild-1",
+		ActorUserID: "dm-1",
+		Role:        RoleDM,
+	}, litellm.ToolCall{
+		ID:       "call-tok",
+		Type:     "function",
+		Function: litellm.ToolCallFunction{Name: "list_vtt_tokens", Arguments: `{}`},
+	})
+	if err != nil {
+		t.Fatalf("DM list_vtt_tokens failed: %v", err)
+	}
+	if strings.Contains(raw, "SUPER_SECRET_HASH") || strings.Contains(raw, "token_hash") {
+		t.Fatalf("list_vtt_tokens leaked token_hash: %s", raw)
+	}
+	var resp struct {
+		Tokens []vttBridgeTokenView `json:"tokens"`
+	}
+	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
+		t.Fatalf("unmarshal tokens response: %v", err)
+	}
+	if len(resp.Tokens) != 2 || !resp.Tokens[0].Active || resp.Tokens[1].Active {
+		t.Fatalf("unexpected token views: %+v", resp.Tokens)
+	}
+}
+
+// TestProposePlanVTTActorLinkingAndTokenRBAC verifies strict RBAC and anti-hijack
+// guards during propose_plan dry-run validation for both RolePlayer and RoleDM.
+func TestProposePlanVTTActorLinkingAndTokenRBAC(t *testing.T) {
+	st, campID, _ := newFixtureStore()
+	st.vttActors = []vtt.ActorWithLink{
+		{
+			Snapshot: vtt.SheetSnapshot{CampaignID: campID, ExternalActorID: "actor-unlinked", Name: "Unlinked Hero", ActorType: "character"},
+		},
+		{
+			Snapshot: vtt.SheetSnapshot{CampaignID: campID, ExternalActorID: "actor-mine", Name: "My Hero", ActorType: "character"},
+			Link:     &vtt.ActorLink{CampaignID: campID, ExternalActorID: "actor-mine", DiscordUserID: "player-1", IsPrimary: false},
+		},
+		{
+			Snapshot: vtt.SheetSnapshot{CampaignID: campID, ExternalActorID: "actor-other", Name: "Other Hero", ActorType: "character"},
+			Link:     &vtt.ActorLink{CampaignID: campID, ExternalActorID: "actor-other", DiscordUserID: "player-2", IsPrimary: true},
+		},
+		{
+			Snapshot: vtt.SheetSnapshot{CampaignID: campID, ExternalActorID: "actor-other-legacy", Name: "Legacy Other", ActorType: "character", DiscordUserID: "player-2"},
+		},
+	}
+
+	reg := NewRegistry(st, nil)
+	playerCtx := ExecContext{
+		CampaignID:  campID,
+		GuildID:     "guild-1",
+		ActorUserID: "player-1",
+		Role:        RolePlayer,
+		SessionID:   uuid.New(),
+	}
+	dmCtx := ExecContext{
+		CampaignID:  campID,
+		GuildID:     "guild-1",
+		ActorUserID: "dm-1",
+		Role:        RoleDM,
+		SessionID:   uuid.New(),
+	}
+
+	// Verify RolePlayer propose_plan enum includes link_vtt_actor and excludes manage_vtt_token.
+	playerAllowed := AllowedActionsForRole(RolePlayer)
+	if !slices.Contains(playerAllowed, ActionLinkVTTActor) {
+		t.Errorf("RolePlayer allowed actions missing %q: %v", ActionLinkVTTActor, playerAllowed)
+	}
+	if slices.Contains(playerAllowed, ActionManageVTTToken) {
+		t.Errorf("RolePlayer allowed actions must NOT include %q: %v", ActionManageVTTToken, playerAllowed)
+	}
+
+	// Player self-link unlinked actor + promote own actor to primary succeeds.
+	if _, err := reg.Execute(context.Background(), playerCtx, litellm.ToolCall{
+		ID:   "call-p-ok",
+		Type: "function",
+		Function: litellm.ToolCallFunction{
+			Name: "propose_plan",
+			Arguments: `{
+				"summary":"Link my character and set primary",
+				"actions":[
+					{"kind":"link_vtt_actor","params":{"external_actor_id":"actor-unlinked"}},
+					{"kind":"link_vtt_actor","params":{"external_actor_id":"actor-mine","is_primary":true}}
+				]
+			}`,
+		},
+	}); err != nil {
+		t.Fatalf("RolePlayer valid self-link failed: %v", err)
+	}
+
+	// Player anti-hijack, unlink, cross-user target, and manage_vtt_token must all fail with ErrUnauthorized.
+	unauthorizedPlayerCases := []struct {
+		name string
+		args string
+	}{
+		{
+			name: "hijack explicit-linked actor",
+			args: `{"summary":"Steal actor","actions":[{"kind":"link_vtt_actor","params":{"external_actor_id":"actor-other"}}]}`,
+		},
+		{
+			name: "hijack legacy-linked actor",
+			args: `{"summary":"Steal legacy actor","actions":[{"kind":"link_vtt_actor","params":{"external_actor_id":"actor-other-legacy"}}]}`,
+		},
+		{
+			name: "target another discord_user_id",
+			args: `{"summary":"Link for someone else","actions":[{"kind":"link_vtt_actor","params":{"external_actor_id":"actor-unlinked","discord_user_id":"player-2"}}]}`,
+		},
+		{
+			name: "player unlink forbidden",
+			args: `{"summary":"Unlink own actor","actions":[{"kind":"link_vtt_actor","params":{"external_actor_id":"actor-mine","unlink":true}}]}`,
+		},
+		{
+			name: "player manage_vtt_token forbidden",
+			args: `{"summary":"Mint token","actions":[{"kind":"manage_vtt_token","params":{"operation":"create","label":"hack"}}]}`,
+		},
+	}
+	for _, tc := range unauthorizedPlayerCases {
+		_, err := reg.Execute(context.Background(), playerCtx, litellm.ToolCall{
+			ID:       "call-unauth",
+			Type:     "function",
+			Function: litellm.ToolCallFunction{Name: "propose_plan", Arguments: tc.args},
+		})
+		if !errors.Is(err, ErrUnauthorized) {
+			t.Errorf("%s: err = %v, want ErrUnauthorized", tc.name, err)
+		}
+	}
+
+	// DM batch link + unlink + manage_vtt_token (create & revoke) succeeds.
+	revokeID := uuid.New().String()
+	if _, err := reg.Execute(context.Background(), dmCtx, litellm.ToolCall{
+		ID:   "call-dm-ok",
+		Type: "function",
+		Function: litellm.ToolCallFunction{
+			Name: "propose_plan",
+			Arguments: `{
+				"summary":"Link party and rotate bridge token",
+				"actions":[
+					{"kind":"link_vtt_actor","params":{"external_actor_id":"actor-unlinked","discord_user_id":"player-3","is_primary":true}},
+					{"kind":"link_vtt_actor","params":{"external_actor_id":"actor-other","unlink":true}},
+					{"kind":"manage_vtt_token","params":{"operation":"create","label":"spore-war-eks"}},
+					{"kind":"manage_vtt_token","params":{"operation":"revoke","token_id":"` + revokeID + `"}}
+				]
+			}`,
+		},
+	}); err != nil {
+		t.Fatalf("RoleDM batch VTT plan failed: %v", err)
+	}
+
+	// Verify FormatActionStep renders human-readable previews.
+	if got := FormatActionStep(PlanAction{Kind: ActionLinkVTTActor, Params: json.RawMessage(`{"external_actor_id":"actor-1","discord_user_id":"u-1"}`)}); !strings.Contains(got, "Link VTT actor `actor-1` to <@u-1> (primary)") {
+		t.Errorf("FormatActionStep link = %q", got)
+	}
+	if got := FormatActionStep(PlanAction{Kind: ActionLinkVTTActor, Params: json.RawMessage(`{"external_actor_id":"actor-1","unlink":true}`)}); got != "Unlink VTT actor `actor-1`" {
+		t.Errorf("FormatActionStep unlink = %q", got)
+	}
+	if got := FormatActionStep(PlanAction{Kind: ActionManageVTTToken, Params: json.RawMessage(`{"operation":"create","label":"foundry-live"}`)}); !strings.Contains(got, "Mint VTT bridge token **foundry-live**") {
+		t.Errorf("FormatActionStep create token = %q", got)
 	}
 }

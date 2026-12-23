@@ -155,6 +155,35 @@ func (s *Store) LookupActiveBridgeToken(ctx context.Context, tokenHash string) (
 	return tok, nil
 }
 
+// ListBridgeTokens returns metadata for all bridge tokens belonging to a
+// campaign (active tokens first, newest first). Callers must never expose
+// TokenHash to end users.
+func (s *Store) ListBridgeTokens(ctx context.Context, campaignID uuid.UUID) ([]vtt.BridgeToken, error) {
+	rows, err := s.db.Pool.Query(ctx,
+		`SELECT `+vttBridgeAuthCols+`
+		 FROM vtt_bridge_tokens
+		 WHERE campaign_id = $1
+		 ORDER BY (revoked_at IS NOT NULL) ASC, created_at DESC, id ASC`,
+		campaignID)
+	if err != nil {
+		return nil, fmt.Errorf("list vtt bridge tokens: %w", err)
+	}
+	defer rows.Close()
+
+	var out []vtt.BridgeToken
+	for rows.Next() {
+		tok, err := scanBridgeToken(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan vtt bridge token: %w", err)
+		}
+		out = append(out, *tok)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate vtt bridge tokens: %w", err)
+	}
+	return out, nil
+}
+
 // UpsertCharacterSnapshot inserts or updates a character sheet snapshot keyed by
 // (campaign_id, external_actor_id), incrementing version and refreshing synced_at.
 // An empty incoming discord_user_id (or actor_type) never overwrites an existing
