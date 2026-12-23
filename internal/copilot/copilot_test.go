@@ -25,6 +25,7 @@ type fakeStore struct {
 	campaign       *db.Campaign
 	pcs            []db.PlayerCharacter
 	snapshots      map[string]*vtt.SheetSnapshot
+	pendingOutbox  map[string][]vtt.Mutation
 	clocks         []trackers.Clock
 	trackers       []trackers.CharacterTracker
 	drops          []db.SealedDrop
@@ -67,6 +68,13 @@ func (f *fakeStore) ListCharacterSnapshots(_ context.Context, _ uuid.UUID) ([]vt
 		out = append(out, *s)
 	}
 	return out, nil
+}
+
+func (f *fakeStore) ListPendingOutboxByActor(_ context.Context, _ uuid.UUID, externalActorID string) ([]vtt.Mutation, error) {
+	if f.pendingOutbox == nil {
+		return nil, nil
+	}
+	return f.pendingOutbox[externalActorID], nil
 }
 
 func (f *fakeStore) ListClocks(_ context.Context, _ uuid.UUID, includeDMOnly bool) ([]trackers.Clock, error) {
@@ -847,5 +855,83 @@ func TestApplyConfigActionUpsertPersonaAppearance(t *testing.T) {
 	}
 	if got := pack.Personas["zev"].Appearance; got != "" {
 		t.Errorf("Appearance after explicit clear = %q, want empty", got)
+	}
+}
+
+// TestGetMyOverviewProjectsPendingVTTMutations verifies that Player Concierge's
+// get_my_overview tool overlays pending/dispatched outbox mutations onto the
+// returned vtt_snapshot and surfaces vtt_pending_sync_count immediately.
+func TestGetMyOverviewProjectsPendingVTTMutations(t *testing.T) {
+	st, campID, _ := newFixtureStore()
+	st.snapshots["player-1"] = &vtt.SheetSnapshot{
+		CampaignID:      campID,
+		ExternalActorID: "actor-aria",
+		DiscordUserID:   "player-1",
+		Name:            "Aria",
+		Currencies:      map[string]int64{"credits": 100},
+		Inventory:       []vtt.InventoryItem{{Name: "Ration", Quantity: 2}},
+	}
+	st.pendingOutbox = map[string][]vtt.Mutation{
+		"actor-aria": {
+			{
+				CampaignID:      campID,
+				ExternalActorID: "actor-aria",
+				Kind:            vtt.MutationAdjustCurrency,
+				CurrencyKey:     "credits",
+				CurrencyDelta:   -40,
+				Status:          vtt.StatusPending,
+			},
+			{
+				CampaignID:      campID,
+				ExternalActorID: "actor-aria",
+				Kind:            vtt.MutationGrantItem,
+				Payload:         map[string]any{"name": "Medkit", "quantity": 1},
+				Status:          vtt.StatusDispatched,
+			},
+		},
+	}
+
+	reg := NewRegistry(st, nil)
+	raw, err := reg.Execute(context.Background(), ExecContext{
+		CampaignID:  campID,
+		GuildID:     "guild-1",
+		ActorUserID: "player-1",
+		Role:        RolePlayer,
+	}, litellm.ToolCall{
+		ID:   "call-1",
+		Type: "function",
+		Function: litellm.ToolCallFunction{
+			Name:      "get_my_overview",
+			Arguments: `{}`,
+		},
+	})
+	if err != nil {
+		t.Fatalf("get_my_overview failed: %v", err)
+	}
+
+	var resp struct {
+		VTTSnapshot          *vtt.SheetSnapshot      `json:"vtt_snapshot"`
+		VTTPendingSyncCount  int                     `json:"vtt_pending_sync_count"`
+		VTTAvailableCurrency map[string]int64        `json:"vtt_available_currencies"`
+		VTTPendingItemAdds   []vtt.PendingItemChange `json:"vtt_pending_item_additions"`
+	}
+	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
+		t.Fatalf("unmarshal get_my_overview: %v", err)
+	}
+	if resp.VTTPendingSyncCount != 2 {
+		t.Errorf("vtt_pending_sync_count = %d, want 2", resp.VTTPendingSyncCount)
+	}
+	if resp.VTTSnapshot == nil || resp.VTTSnapshot.Currencies["credits"] != 60 {
+		t.Fatalf("projected credits = %v, want 60", resp.VTTSnapshot)
+	}
+	if resp.VTTAvailableCurrency["credits"] != 60 {
+		t.Errorf("vtt_available_currencies[credits] = %d, want 60", resp.VTTAvailableCurrency["credits"])
+	}
+	if len(resp.VTTPendingItemAdds) != 1 || resp.VTTPendingItemAdds[0].Name != "Medkit" {
+		t.Errorf("vtt_pending_item_additions = %+v, want Medkit", resp.VTTPendingItemAdds)
+	}
+	// Original stored snapshot must remain unmutated.
+	if st.snapshots["player-1"].Currencies["credits"] != 100 {
+		t.Errorf("stored snapshot was mutated: credits = %d, want 100", st.snapshots["player-1"].Currencies["credits"])
 	}
 }

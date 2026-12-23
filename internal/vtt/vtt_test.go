@@ -24,6 +24,7 @@ type memStore struct {
 	mu        sync.Mutex
 	tokens    map[string]*BridgeToken // keyed by token_hash
 	snapshots map[string]*SheetSnapshot
+	links     map[string]*ActorLink // keyed by snapshotKey(campaignID, externalActorID)
 	mutations map[uuid.UUID]*Mutation
 	order     []uuid.UUID
 }
@@ -32,6 +33,7 @@ func newMemStore() *memStore {
 	return &memStore{
 		tokens:    make(map[string]*BridgeToken),
 		snapshots: make(map[string]*SheetSnapshot),
+		links:     make(map[string]*ActorLink),
 		mutations: make(map[uuid.UUID]*Mutation),
 	}
 }
@@ -92,6 +94,12 @@ func (m *memStore) UpsertCharacterSnapshot(_ context.Context, snap SheetSnapshot
 	if existing, ok := m.snapshots[k]; ok {
 		snap.ID = existing.ID
 		snap.Version = existing.Version + 1
+		if snap.DiscordUserID == "" {
+			snap.DiscordUserID = existing.DiscordUserID
+		}
+		if snap.ActorType == "" {
+			snap.ActorType = existing.ActorType
+		}
 	} else {
 		snap.ID = uuid.New()
 		snap.Version = 1
@@ -117,6 +125,29 @@ func (m *memStore) GetCharacterSnapshotByActor(_ context.Context, campaignID uui
 func (m *memStore) GetCharacterSnapshotByUser(_ context.Context, campaignID uuid.UUID, discordUserID string) (*SheetSnapshot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	var bestLink *ActorLink
+	var bestLinkedSnap *SheetSnapshot
+	for _, link := range m.links {
+		if link.CampaignID != campaignID || link.DiscordUserID != discordUserID {
+			continue
+		}
+		snap, ok := m.snapshots[snapshotKey(campaignID, link.ExternalActorID)]
+		if !ok {
+			continue
+		}
+		if bestLink == nil ||
+			(link.IsPrimary && !bestLink.IsPrimary) ||
+			(link.IsPrimary == bestLink.IsPrimary && link.UpdatedAt.After(bestLink.UpdatedAt)) {
+			bestLink = link
+			bestLinkedSnap = snap
+		}
+	}
+	if bestLinkedSnap != nil {
+		cp := *bestLinkedSnap
+		cp.DiscordUserID = bestLink.DiscordUserID
+		return &cp, nil
+	}
+
 	var best *SheetSnapshot
 	for _, snap := range m.snapshots {
 		if snap.CampaignID == campaignID && snap.DiscordUserID == discordUserID {
@@ -139,6 +170,89 @@ func (m *memStore) ListCharacterSnapshots(_ context.Context, campaignID uuid.UUI
 	for _, snap := range m.snapshots {
 		if snap.CampaignID == campaignID {
 			out = append(out, *snap)
+		}
+	}
+	return out, nil
+}
+
+func (m *memStore) UpsertVTTActorLink(_ context.Context, link ActorLink) (*ActorLink, error) {
+	link.ExternalActorID = strings.TrimSpace(link.ExternalActorID)
+	link.DiscordUserID = strings.TrimSpace(link.DiscordUserID)
+	if err := ValidateActorLink(link); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now().UTC()
+	if link.IsPrimary {
+		for _, existing := range m.links {
+			if existing.CampaignID == link.CampaignID &&
+				existing.DiscordUserID == link.DiscordUserID &&
+				existing.ExternalActorID != link.ExternalActorID &&
+				existing.IsPrimary {
+				existing.IsPrimary = false
+				existing.UpdatedAt = now
+			}
+		}
+	}
+	link.UpdatedAt = now
+	cp := link
+	m.links[snapshotKey(link.CampaignID, link.ExternalActorID)] = &cp
+	out := cp
+	return &out, nil
+}
+
+func (m *memStore) DeleteVTTActorLink(_ context.Context, campaignID uuid.UUID, externalActorID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := snapshotKey(campaignID, strings.TrimSpace(externalActorID))
+	if _, ok := m.links[k]; !ok {
+		return ErrNotFound
+	}
+	delete(m.links, k)
+	return nil
+}
+
+func (m *memStore) ListVTTActorLinks(_ context.Context, campaignID uuid.UUID) ([]ActorLink, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []ActorLink
+	for _, l := range m.links {
+		if l.CampaignID == campaignID {
+			out = append(out, *l)
+		}
+	}
+	return out, nil
+}
+
+func (m *memStore) ListVTTActorsWithLinks(_ context.Context, campaignID uuid.UUID) ([]ActorWithLink, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []ActorWithLink
+	for k, snap := range m.snapshots {
+		if snap.CampaignID != campaignID {
+			continue
+		}
+		entry := ActorWithLink{Snapshot: *snap}
+		if l, ok := m.links[k]; ok {
+			cp := *l
+			entry.Link = &cp
+		}
+		out = append(out, entry)
+	}
+	return out, nil
+}
+
+func (m *memStore) ListPendingOutboxByActor(_ context.Context, campaignID uuid.UUID, externalActorID string) ([]Mutation, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []Mutation
+	for _, id := range m.order {
+		mut := m.mutations[id]
+		if mut.CampaignID == campaignID &&
+			mut.ExternalActorID == externalActorID &&
+			(mut.Status == StatusPending || mut.Status == StatusDispatched) {
+			out = append(out, *mut)
 		}
 	}
 	return out, nil

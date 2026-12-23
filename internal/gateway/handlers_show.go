@@ -239,15 +239,16 @@ func (g *Gateway) handleCharacterShow(ctx context.Context, ic *ictx, camp *db.Ca
 	return ic.replyEmbedLongComponents(embed, overflow, comps, true)
 }
 
-// characterSheetStatus performs a best-effort lookup of a character's synced
-// Foundry VTT snapshot (and optional downtime budget meter) for display on
-// /character show. Returns "" when no synced snapshot exists.
+// characterSheetStatus performs a best-effort lookup of a character's projected
+// Foundry VTT snapshot (including any pending outbox mutations and optional
+// downtime budget meter) for display on /character show. Returns "" when no
+// synced snapshot exists.
 func (g *Gateway) characterSheetStatus(ctx context.Context, camp *db.Campaign, pc db.PlayerCharacter) string {
 	if g.store == nil || camp == nil || strings.TrimSpace(pc.DiscordUserID) == "" {
 		return ""
 	}
-	snap, err := g.store.GetCharacterSnapshotByUser(ctx, camp.ID, pc.DiscordUserID)
-	if err != nil || snap == nil {
+	proj, err := g.store.GetProjectedCharacterSnapshotByUser(ctx, camp.ID, pc.DiscordUserID)
+	if err != nil || proj == nil {
 		return ""
 	}
 	var budget *campaignpack.DowntimeBudgetSpec
@@ -258,7 +259,7 @@ func (g *Gateway) characterSheetStatus(ctx context.Context, camp *db.Campaign, p
 			downtimeMeter = m
 		}
 	}
-	return formatCompactSheetStatus(snap, downtimeMeter, budget)
+	return formatProjectedSheetStatus(proj, downtimeMeter, budget)
 }
 
 // characterEmbed renders a player character as a detail card without synced

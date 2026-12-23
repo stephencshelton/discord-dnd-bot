@@ -26,8 +26,10 @@ const vttDispatchLease = 5 * time.Minute
 
 const vttBridgeAuthCols = `id, campaign_id, label, token_hash, revoked_at, last_used_at, created_at`
 
-const vttSnapshotCols = `id, campaign_id, external_actor_id, discord_user_id, name,
+const vttSnapshotCols = `id, campaign_id, external_actor_id, discord_user_id, name, actor_type,
 	COALESCE(system_data, '{}'::jsonb), version, synced_at`
+
+const vttActorLinkCols = `campaign_id, external_actor_id, discord_user_id, player_character_id, is_primary, updated_at`
 
 const vttMutationCols = `id, campaign_id, external_actor_id, discord_user_id, kind,
 	COALESCE(payload, '{}'::jsonb), currency_key, currency_delta, idempotency_key,
@@ -51,7 +53,7 @@ func scanCharacterSnapshot(row pgx.Row) (*vtt.SheetSnapshot, error) {
 	)
 	if err := row.Scan(
 		&snap.ID, &snap.CampaignID, &snap.ExternalActorID,
-		&snap.DiscordUserID, &snap.Name, &systemJSON,
+		&snap.DiscordUserID, &snap.Name, &snap.ActorType, &systemJSON,
 		&snap.Version, &snap.SyncedAt,
 	); err != nil {
 		return nil, err
@@ -68,6 +70,17 @@ func scanCharacterSnapshot(row pgx.Row) (*vtt.SheetSnapshot, error) {
 		snap.Statuses = data.Statuses
 	}
 	return &snap, nil
+}
+
+func scanActorLink(row pgx.Row) (*vtt.ActorLink, error) {
+	var l vtt.ActorLink
+	if err := row.Scan(
+		&l.CampaignID, &l.ExternalActorID, &l.DiscordUserID,
+		&l.PlayerCharacterID, &l.IsPrimary, &l.UpdatedAt,
+	); err != nil {
+		return nil, err
+	}
+	return &l, nil
 }
 
 func scanMutation(row pgx.Row) (*vtt.Mutation, error) {
@@ -144,6 +157,8 @@ func (s *Store) LookupActiveBridgeToken(ctx context.Context, tokenHash string) (
 
 // UpsertCharacterSnapshot inserts or updates a character sheet snapshot keyed by
 // (campaign_id, external_actor_id), incrementing version and refreshing synced_at.
+// An empty incoming discord_user_id (or actor_type) never overwrites an existing
+// non-empty value so routine Foundry syncs cannot wipe bot-side user bindings.
 func (s *Store) UpsertCharacterSnapshot(ctx context.Context, snap vtt.SheetSnapshot) (*vtt.SheetSnapshot, error) {
 	if err := vtt.ValidateSnapshot(snap); err != nil {
 		return nil, err
@@ -154,16 +169,17 @@ func (s *Store) UpsertCharacterSnapshot(ctx context.Context, snap vtt.SheetSnaps
 	}
 	saved, err := scanCharacterSnapshot(s.db.Pool.QueryRow(ctx,
 		`INSERT INTO vtt_character_snapshots
-		   (campaign_id, external_actor_id, discord_user_id, name, system_data)
-		 VALUES ($1, $2, $3, $4, $5)
+		   (campaign_id, external_actor_id, discord_user_id, name, actor_type, system_data)
+		 VALUES ($1, $2, $3, $4, $5, $6)
 		 ON CONFLICT (campaign_id, external_actor_id) DO UPDATE SET
-		   discord_user_id = EXCLUDED.discord_user_id,
+		   discord_user_id = COALESCE(NULLIF(EXCLUDED.discord_user_id, ''), vtt_character_snapshots.discord_user_id),
 		   name = EXCLUDED.name,
+		   actor_type = COALESCE(NULLIF(EXCLUDED.actor_type, ''), vtt_character_snapshots.actor_type),
 		   system_data = EXCLUDED.system_data,
 		   version = vtt_character_snapshots.version + 1,
 		   synced_at = now()
 		 RETURNING `+vttSnapshotCols,
-		snap.CampaignID, snap.ExternalActorID, snap.DiscordUserID, snap.Name, systemJSON))
+		snap.CampaignID, snap.ExternalActorID, snap.DiscordUserID, snap.Name, snap.ActorType, systemJSON))
 	if err != nil {
 		return nil, fmt.Errorf("upsert vtt character snapshot: %w", err)
 	}
@@ -186,10 +202,30 @@ func (s *Store) GetCharacterSnapshotByActor(ctx context.Context, campaignID uuid
 	return snap, nil
 }
 
-// GetCharacterSnapshotByUser returns the most recently synced snapshot linked to
-// a Discord user within the campaign.
+// GetCharacterSnapshotByUser resolves a Discord user's synced character sheet
+// deterministically: explicit vtt_actor_links rows take precedence (ordered by
+// is_primary DESC, updated_at DESC), falling back to legacy
+// vtt_character_snapshots.discord_user_id when no explicit link exists.
 func (s *Store) GetCharacterSnapshotByUser(ctx context.Context, campaignID uuid.UUID, discordUserID string) (*vtt.SheetSnapshot, error) {
 	snap, err := scanCharacterSnapshot(s.db.Pool.QueryRow(ctx,
+		`SELECT s.id, s.campaign_id, s.external_actor_id, l.discord_user_id, s.name, s.actor_type,
+		        COALESCE(s.system_data, '{}'::jsonb), s.version, s.synced_at
+		 FROM vtt_actor_links l
+		 JOIN vtt_character_snapshots s
+		   ON s.campaign_id = l.campaign_id
+		  AND s.external_actor_id = l.external_actor_id
+		 WHERE l.campaign_id = $1 AND l.discord_user_id = $2
+		 ORDER BY l.is_primary DESC, l.updated_at DESC, s.synced_at DESC
+		 LIMIT 1`,
+		campaignID, discordUserID))
+	if err == nil {
+		return snap, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("get linked vtt character snapshot by user: %w", err)
+	}
+
+	snap, err = scanCharacterSnapshot(s.db.Pool.QueryRow(ctx,
 		`SELECT `+vttSnapshotCols+`
 		 FROM vtt_character_snapshots
 		 WHERE campaign_id = $1 AND discord_user_id = $2
@@ -203,6 +239,218 @@ func (s *Store) GetCharacterSnapshotByUser(ctx context.Context, campaignID uuid.
 		return nil, fmt.Errorf("get vtt character snapshot by user: %w", err)
 	}
 	return snap, nil
+}
+
+// UpsertVTTActorLink creates or updates a bot-owned link between an external
+// VTT actor and a Discord user. When link.IsPrimary is true, all other links
+// for the same (campaign_id, discord_user_id) are demoted inside the same
+// transaction so each user has at most one primary actor per campaign.
+func (s *Store) UpsertVTTActorLink(ctx context.Context, link vtt.ActorLink) (*vtt.ActorLink, error) {
+	link.ExternalActorID = strings.TrimSpace(link.ExternalActorID)
+	link.DiscordUserID = strings.TrimSpace(link.DiscordUserID)
+	if err := vtt.ValidateActorLink(link); err != nil {
+		return nil, err
+	}
+
+	tx, err := s.db.Pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin upsert vtt actor link tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if link.IsPrimary {
+		if _, err := tx.Exec(ctx,
+			`UPDATE vtt_actor_links
+			 SET is_primary = FALSE, updated_at = NOW()
+			 WHERE campaign_id = $1
+			   AND discord_user_id = $2
+			   AND external_actor_id <> $3
+			   AND is_primary = TRUE`,
+			link.CampaignID, link.DiscordUserID, link.ExternalActorID); err != nil {
+			return nil, fmt.Errorf("demote prior primary vtt actor links: %w", err)
+		}
+	}
+
+	saved, err := scanActorLink(tx.QueryRow(ctx,
+		`INSERT INTO vtt_actor_links
+		   (campaign_id, external_actor_id, discord_user_id, player_character_id, is_primary, updated_at)
+		 VALUES ($1, $2, $3, $4, $5, NOW())
+		 ON CONFLICT (campaign_id, external_actor_id) DO UPDATE SET
+		   discord_user_id = EXCLUDED.discord_user_id,
+		   player_character_id = EXCLUDED.player_character_id,
+		   is_primary = EXCLUDED.is_primary,
+		   updated_at = NOW()
+		 RETURNING `+vttActorLinkCols,
+		link.CampaignID, link.ExternalActorID, link.DiscordUserID, link.PlayerCharacterID, link.IsPrimary))
+	if err != nil {
+		return nil, fmt.Errorf("upsert vtt actor link: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit upsert vtt actor link tx: %w", err)
+	}
+	return saved, nil
+}
+
+// DeleteVTTActorLink removes an explicit VTT actor link. Returns vtt.ErrNotFound
+// when no link exists for (campaignID, externalActorID).
+func (s *Store) DeleteVTTActorLink(ctx context.Context, campaignID uuid.UUID, externalActorID string) error {
+	tag, err := s.db.Pool.Exec(ctx,
+		`DELETE FROM vtt_actor_links
+		 WHERE campaign_id = $1 AND external_actor_id = $2`,
+		campaignID, strings.TrimSpace(externalActorID))
+	if err != nil {
+		return fmt.Errorf("delete vtt actor link: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return vtt.ErrNotFound
+	}
+	return nil
+}
+
+// ListVTTActorLinks returns all explicit actor links configured for a campaign.
+func (s *Store) ListVTTActorLinks(ctx context.Context, campaignID uuid.UUID) ([]vtt.ActorLink, error) {
+	rows, err := s.db.Pool.Query(ctx,
+		`SELECT `+vttActorLinkCols+`
+		 FROM vtt_actor_links
+		 WHERE campaign_id = $1
+		 ORDER BY discord_user_id ASC, is_primary DESC, updated_at DESC, external_actor_id ASC`,
+		campaignID)
+	if err != nil {
+		return nil, fmt.Errorf("list vtt actor links: %w", err)
+	}
+	defer rows.Close()
+
+	var out []vtt.ActorLink
+	for rows.Next() {
+		link, err := scanActorLink(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan vtt actor link: %w", err)
+		}
+		out = append(out, *link)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate vtt actor links: %w", err)
+	}
+	return out, nil
+}
+
+// ListVTTActorsWithLinks returns every synced character snapshot in a campaign
+// paired with its optional explicit vtt_actor_links row.
+func (s *Store) ListVTTActorsWithLinks(ctx context.Context, campaignID uuid.UUID) ([]vtt.ActorWithLink, error) {
+	rows, err := s.db.Pool.Query(ctx,
+		`SELECT s.id, s.campaign_id, s.external_actor_id, s.discord_user_id, s.name, s.actor_type,
+		        COALESCE(s.system_data, '{}'::jsonb), s.version, s.synced_at,
+		        l.discord_user_id, l.player_character_id, l.is_primary, l.updated_at
+		 FROM vtt_character_snapshots s
+		 LEFT JOIN vtt_actor_links l
+		   ON l.campaign_id = s.campaign_id
+		  AND l.external_actor_id = s.external_actor_id
+		 WHERE s.campaign_id = $1
+		 ORDER BY s.name ASC, s.external_actor_id ASC`,
+		campaignID)
+	if err != nil {
+		return nil, fmt.Errorf("list vtt actors with links: %w", err)
+	}
+	defer rows.Close()
+
+	var out []vtt.ActorWithLink
+	for rows.Next() {
+		var (
+			snap        vtt.SheetSnapshot
+			systemJSON  []byte
+			linkUserID  *string
+			linkPCID    *uuid.UUID
+			linkPrimary *bool
+			linkUpdated *time.Time
+		)
+		if err := rows.Scan(
+			&snap.ID, &snap.CampaignID, &snap.ExternalActorID,
+			&snap.DiscordUserID, &snap.Name, &snap.ActorType,
+			&systemJSON, &snap.Version, &snap.SyncedAt,
+			&linkUserID, &linkPCID, &linkPrimary, &linkUpdated,
+		); err != nil {
+			return nil, fmt.Errorf("scan vtt actor with link: %w", err)
+		}
+		if len(systemJSON) > 0 {
+			var data vtt.SystemData
+			if err := json.Unmarshal(systemJSON, &data); err != nil {
+				return nil, fmt.Errorf("unmarshal snapshot system_data: %w", err)
+			}
+			snap.Stats = data.Stats
+			snap.Currencies = data.Currencies
+			snap.Inventory = data.Inventory
+			snap.Meters = data.Meters
+			snap.Statuses = data.Statuses
+		}
+		entry := vtt.ActorWithLink{Snapshot: snap}
+		if linkUserID != nil {
+			l := &vtt.ActorLink{
+				CampaignID:        snap.CampaignID,
+				ExternalActorID:   snap.ExternalActorID,
+				DiscordUserID:     *linkUserID,
+				PlayerCharacterID: linkPCID,
+			}
+			if linkPrimary != nil {
+				l.IsPrimary = *linkPrimary
+			}
+			if linkUpdated != nil {
+				l.UpdatedAt = *linkUpdated
+			}
+			entry.Link = l
+		}
+		out = append(out, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate vtt actors with links: %w", err)
+	}
+	return out, nil
+}
+
+// ListPendingOutboxByActor returns all unacknowledged (pending or dispatched)
+// outbox mutations for a specific actor in FIFO order so read surfaces can
+// project immediate read-your-writes state while Foundry sync is pending.
+func (s *Store) ListPendingOutboxByActor(ctx context.Context, campaignID uuid.UUID, externalActorID string) ([]vtt.Mutation, error) {
+	rows, err := s.db.Pool.Query(ctx,
+		`SELECT `+vttMutationCols+`
+		 FROM vtt_mutation_outbox
+		 WHERE campaign_id = $1
+		   AND external_actor_id = $2
+		   AND status IN ('pending', 'dispatched')
+		 ORDER BY created_at ASC, id ASC`,
+		campaignID, strings.TrimSpace(externalActorID))
+	if err != nil {
+		return nil, fmt.Errorf("list pending outbox by actor: %w", err)
+	}
+	defer rows.Close()
+
+	var out []vtt.Mutation
+	for rows.Next() {
+		m, err := scanMutation(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan pending outbox mutation: %w", err)
+		}
+		out = append(out, *m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate pending outbox mutations: %w", err)
+	}
+	return out, nil
+}
+
+// GetProjectedCharacterSnapshotByUser loads a user's resolved character
+// snapshot together with its unacknowledged outbox mutations and returns the
+// unified projected view. Returns vtt.ErrNotFound when no snapshot exists.
+func (s *Store) GetProjectedCharacterSnapshotByUser(ctx context.Context, campaignID uuid.UUID, discordUserID string) (*vtt.ProjectedSnapshot, error) {
+	snap, err := s.GetCharacterSnapshotByUser(ctx, campaignID, discordUserID)
+	if err != nil {
+		return nil, err
+	}
+	pending, err := s.ListPendingOutboxByActor(ctx, campaignID, snap.ExternalActorID)
+	if err != nil {
+		return nil, err
+	}
+	return vtt.ProjectSnapshot(snap, pending), nil
 }
 
 // ListCharacterSnapshots returns all synced character snapshots for a campaign.

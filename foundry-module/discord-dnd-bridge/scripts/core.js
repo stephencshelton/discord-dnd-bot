@@ -4,6 +4,24 @@
 
 export const MODULE_ID = "discord-dnd-bridge";
 
+/**
+ * Returns true iff the Foundry user is a GM and either syncUserName is blank
+ * (allowing any connected GM client to sync) or user.name matches the trimmed
+ * syncUserName exactly. Gating sync on a dedicated GM username (e.g.
+ * "discord-bridge") prevents human GM browsers on public HTTPS from polling a
+ * cluster-internal bridgeUrl.
+ *
+ * @param {object|null|undefined} user
+ * @param {string} [syncUserName]
+ * @returns {boolean}
+ */
+export function shouldSyncForUser(user, syncUserName = "") {
+  if (user?.isGM !== true) return false;
+  const target = typeof syncUserName === "string" ? syncUserName.trim() : "";
+  if (!target) return true;
+  return user.name === target;
+}
+
 // Cap the per-actor idempotency key ring buffer so flag storage stays bounded
 // across long campaigns while still deduplicating any replayed outbox delivery.
 export const MAX_APPLIED_IDEMPOTENCY_KEYS = 200;
@@ -259,6 +277,7 @@ export function resolveDefaultItemType(availableTypes = [], configuredType = "")
 export function buildSnapshot(actorLike, opts = {}) {
   const externalActorID = String(actorLike?.id ?? actorLike?._id ?? "").trim();
   const name = String(actorLike?.name ?? "").trim();
+  const actorType = String(actorLike?.type ?? "").trim();
   const system = isPlainObject(actorLike?.system) ? actorLike.system : {};
   const moduleFlags = getModuleFlags(actorLike);
   const userMap = isPlainObject(opts.discordUserMap) ? opts.discordUserMap : {};
@@ -361,6 +380,7 @@ export function buildSnapshot(actorLike, opts = {}) {
   const snapshot = {
     external_actor_id: externalActorID,
     name,
+    actor_type: actorType,
     stats,
     currencies,
     inventory,

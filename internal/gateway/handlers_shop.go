@@ -333,12 +333,11 @@ func (g *Gateway) executeCraft(ctx context.Context, camp *db.Campaign, pack *cam
 }
 
 func (g *Gateway) userAvailableBalanceSummary(ctx context.Context, campaignID uuid.UUID, userID string) string {
-	snap, err := g.store.GetCharacterSnapshotByUser(ctx, campaignID, userID)
-	if err != nil || snap == nil {
+	proj, err := g.store.GetProjectedCharacterSnapshotByUser(ctx, campaignID, userID)
+	if err != nil || proj == nil {
 		return ""
 	}
-	debits, _ := g.store.PendingCurrencyDebitsByActor(ctx, campaignID, snap.ExternalActorID)
-	return strings.TrimSpace(formatAvailableBalances(snap, debits))
+	return strings.TrimSpace(formatProjectedAvailableBalances(proj))
 }
 
 func (g *Gateway) buildShopPageView(
@@ -361,9 +360,8 @@ func (g *Gateway) buildShopPageView(
 	}
 
 	var b strings.Builder
-	if snap, err := g.store.GetCharacterSnapshotByUser(ctx, camp.ID, userID); err == nil && snap != nil {
-		debits, _ := g.store.PendingCurrencyDebitsByActor(ctx, camp.ID, snap.ExternalActorID)
-		b.WriteString(formatAvailableBalances(snap, debits))
+	if proj, err := g.store.GetProjectedCharacterSnapshotByUser(ctx, camp.ID, userID); err == nil && proj != nil {
+		b.WriteString(formatProjectedAvailableBalances(proj))
 	} else {
 		b.WriteString("*No synced VTT character sheet linked to your Discord account yet.*\n")
 	}
@@ -533,6 +531,35 @@ func formatAvailableBalances(snap *vtt.SheetSnapshot, debits map[string]int64) s
 		parts = append(parts, fmt.Sprintf("%d %s", avail, k))
 	}
 	return fmt.Sprintf("**%s's Available Balance:** %s\n", snap.Name, strings.Join(parts, " · "))
+}
+
+// formatProjectedAvailableBalances renders the storefront balance header from a
+// unified ProjectedSnapshot, using AvailableCurrencies (matching atomic
+// anti-double-spend checks) and appending a subtle pending-sync indicator when
+// unacknowledged outbox mutations exist.
+func formatProjectedAvailableBalances(proj *vtt.ProjectedSnapshot) string {
+	if proj == nil || proj.Snapshot == nil {
+		return "*No synced VTT character sheet linked to your Discord account yet.*\n"
+	}
+	snap := proj.Snapshot
+	indicator := vtt.FormatPendingSyncIndicator(proj.PendingSyncCount)
+	suffix := ""
+	if indicator != "" {
+		suffix = " · " + indicator
+	}
+	if len(proj.AvailableCurrencies) == 0 {
+		return fmt.Sprintf("**Character:** %s (no currencies on synced sheet)%s\n", snap.Name, suffix)
+	}
+	keys := make([]string, 0, len(proj.AvailableCurrencies))
+	for k := range proj.AvailableCurrencies {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%d %s", proj.AvailableCurrencies[k], k))
+	}
+	return fmt.Sprintf("**%s's Available Balance:** %s%s\n", snap.Name, strings.Join(parts, " · "), suffix)
 }
 
 func formatEntryCosts(entry catalog.CatalogEntry) string {

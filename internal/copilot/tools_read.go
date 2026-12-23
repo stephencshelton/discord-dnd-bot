@@ -152,6 +152,20 @@ func (r *Registry) handleGetMyOverview(ctx context.Context, execCtx ExecContext,
 	if err != nil && !errors.Is(err, vtt.ErrNotFound) && !errors.Is(err, db.ErrNotFound) {
 		return nil, fmt.Errorf("get character snapshot: %w", err)
 	}
+	var (
+		effectiveSnap    *vtt.SheetSnapshot
+		pendingSyncCount int
+		proj             *vtt.ProjectedSnapshot
+	)
+	if snap != nil {
+		pending, perr := r.store.ListPendingOutboxByActor(ctx, execCtx.CampaignID, snap.ExternalActorID)
+		if perr != nil {
+			return nil, fmt.Errorf("list pending vtt outbox: %w", perr)
+		}
+		proj = vtt.ProjectSnapshot(snap, pending)
+		effectiveSnap = proj.EffectiveSnapshot()
+		pendingSyncCount = proj.PendingSyncCount
+	}
 
 	// Hardcode includeDMOnly=false so get_my_overview never leaks DM-only clocks.
 	clocks, err := r.store.ListClocks(ctx, execCtx.CampaignID, false)
@@ -178,21 +192,34 @@ func (r *Registry) handleGetMyOverview(ctx context.Context, execCtx ExecContext,
 		return nil, fmt.Errorf("list async events: %w", err)
 	}
 
-	return map[string]any{
+	out := map[string]any{
 		"campaign": map[string]any{
 			"id":      camp.ID,
 			"name":    camp.Name,
 			"system":  camp.System,
 			"premise": camp.Premise,
 		},
-		"character":       myPC,
-		"vtt_snapshot":    snap,
-		"meters":          myMeters,
-		"public_clocks":   clocks,
-		"claimable_drops": dropsSummary,
-		"offered_invites": offeredInvites,
-		"recent_events":   events,
-	}, nil
+		"character":              myPC,
+		"vtt_snapshot":           effectiveSnap,
+		"vtt_pending_sync_count": pendingSyncCount,
+		"meters":                 myMeters,
+		"public_clocks":          clocks,
+		"claimable_drops":        dropsSummary,
+		"offered_invites":        offeredInvites,
+		"recent_events":          events,
+	}
+	if proj != nil {
+		if len(proj.AvailableCurrencies) > 0 {
+			out["vtt_available_currencies"] = proj.AvailableCurrencies
+		}
+		if len(proj.PendingItemAdditions) > 0 {
+			out["vtt_pending_item_additions"] = proj.PendingItemAdditions
+		}
+		if len(proj.PendingItemRemovals) > 0 {
+			out["vtt_pending_item_removals"] = proj.PendingItemRemovals
+		}
+	}
+	return out, nil
 }
 
 func (r *Registry) handleListAvailableEvents(ctx context.Context, execCtx ExecContext, _ json.RawMessage) (any, error) {

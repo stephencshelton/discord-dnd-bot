@@ -544,9 +544,9 @@ func (g *Gateway) loadEventListView(ctx context.Context, guildID, userID string,
 	if err != nil {
 		return discord.Embed{}, nil, "", fmt.Errorf("list async events: %w", err)
 	}
-	var snap *vtt.SheetSnapshot
-	if s, serr := g.store.GetCharacterSnapshotByUser(ctx, camp.ID, userID); serr == nil {
-		snap = s
+	var proj *vtt.ProjectedSnapshot
+	if p, serr := g.store.GetProjectedCharacterSnapshotByUser(ctx, camp.ID, userID); serr == nil {
+		proj = p
 	}
 	var downtimeMeter *trackers.CharacterTracker
 	if pack.DowntimeBudget != nil && strings.TrimSpace(pack.DowntimeBudget.MeterKey) != "" {
@@ -560,7 +560,7 @@ func (g *Gateway) loadEventListView(ctx context.Context, guildID, userID string,
 	if invites, ierr := g.store.ListOfferedEventInvitesForUser(ctx, camp.ID, userID, eventListOfferedInvitesLimit); ierr == nil {
 		offeredInvites = invites
 	}
-	sheetStatus := formatCompactSheetStatus(snap, downtimeMeter, pack.DowntimeBudget)
+	sheetStatus := formatProjectedSheetStatus(proj, downtimeMeter, pack.DowntimeBudget)
 	embed, components := buildEventListView(camp.Name, pack, recent, offeredInvites, sheetStatus, isDM)
 	return embed, components, "", nil
 }

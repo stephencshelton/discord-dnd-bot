@@ -76,6 +76,10 @@ func (f *fakeCopilotStore) ListCharacterSnapshots(_ context.Context, _ uuid.UUID
 	return nil, nil
 }
 
+func (f *fakeCopilotStore) ListPendingOutboxByActor(_ context.Context, _ uuid.UUID, _ string) ([]vtt.Mutation, error) {
+	return nil, nil
+}
+
 func (f *fakeCopilotStore) ListClocks(_ context.Context, _ uuid.UUID, includeDMOnly bool) ([]trackers.Clock, error) {
 	var out []trackers.Clock
 	for _, c := range f.clocks {

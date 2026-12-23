@@ -119,6 +119,25 @@ func formatCompactSheetStatus(
 	downtimeMeter *trackers.CharacterTracker,
 	budget *campaignpack.DowntimeBudgetSpec,
 ) string {
+	return formatProjectedSheetStatus(vtt.ProjectSnapshot(snap, nil), downtimeMeter, budget)
+}
+
+// formatProjectedSheetStatus renders the compact Character Status summary using
+// a projected VTT snapshot so pending outbox mutations (currency spends/credits,
+// meters, statuses) appear immediately alongside a subtle pending-sync indicator
+// when PendingSyncCount > 0.
+func formatProjectedSheetStatus(
+	proj *vtt.ProjectedSnapshot,
+	downtimeMeter *trackers.CharacterTracker,
+	budget *campaignpack.DowntimeBudgetSpec,
+) string {
+	var snap *vtt.SheetSnapshot
+	var pendingCount int
+	if proj != nil {
+		snap = proj.EffectiveSnapshot()
+		pendingCount = proj.PendingSyncCount
+	}
+
 	var lines []string
 
 	// Line 1 (+ optional secondary stats line): Primary Vitals & high-signal stats
@@ -149,6 +168,10 @@ func formatCompactSheetStatus(
 		}
 	} else if len(lines) > 0 {
 		lines = append(lines, "_(No VTT sheet synced yet)_")
+	}
+
+	if indicator := vtt.FormatPendingSyncIndicator(pendingCount); indicator != "" {
+		lines = append(lines, indicator)
 	}
 
 	if len(lines) == 0 {
