@@ -160,7 +160,7 @@ func (p *interactivePool) trySubmit(
 			if !queue.IsPermanent(err) {
 				if enq := g.interactiveFallbackQueue(); enq != nil {
 					fctx, fcancel := context.WithTimeout(
-						logging.WithCorrelationID(context.Background(), baseLog, corrID),
+						logging.WithCorrelationID(context.WithoutCancel(p.baseCtx), baseLog, corrID),
 						interactiveFallbackEnqueueTimeout,
 					)
 					if ferr := enq.Enqueue(fctx, jobType, fallbackPayload); ferr != nil {
