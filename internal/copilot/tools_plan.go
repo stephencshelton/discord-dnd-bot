@@ -13,9 +13,11 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
+	"github.com/stephencshelton/discord-dnd-bot/internal/catalog"
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
 	"github.com/stephencshelton/discord-dnd-bot/internal/drops"
 	"github.com/stephencshelton/discord-dnd-bot/internal/trackers"
+	"github.com/stephencshelton/discord-dnd-bot/internal/vtt"
 )
 
 // Plan action kind constants. Each kind belongs strictly to either RolePlayer
@@ -26,6 +28,7 @@ const (
 
 	// Player-allowed action kinds.
 	ActionShopBuy      = "shop_buy"
+	ActionShopSell     = "shop_sell"
 	ActionShopCraft    = "shop_craft"
 	ActionStartEvent   = "start_event"
 	ActionClaimDrop    = "claim_drop"
@@ -103,6 +106,7 @@ func PlanNeedsBroadcastSync(actions []PlanAction) bool {
 
 var playerActionKinds = map[string]bool{
 	ActionShopBuy:      true,
+	ActionShopSell:     true,
 	ActionShopCraft:    true,
 	ActionStartEvent:   true,
 	ActionClaimDrop:    true,
@@ -186,6 +190,7 @@ const (
 
 	proposePlanPlayerParamRef = " Action params by kind: " +
 		"shop_buy:{item_key,quantity?}; " +
+		"shop_sell:{item_key,quantity?}; " +
 		"shop_craft:{recipe_key}; " +
 		"start_event:{event_key,note?}; " +
 		"claim_drop:{drop_id,decision:\"open\"|\"accept\"|\"decline\"}; " +
@@ -290,6 +295,8 @@ func (r *Registry) handleProposePlan(ctx context.Context, execCtx ExecContext, a
 	}
 
 	packMutated := false
+	plannedRemovals := make(map[string]int64)
+	stepPreviews := make([]string, 0, len(in.Actions))
 	for idx, act := range in.Actions {
 		if !AllowedActionForRole(execCtx.Role, act.Kind) {
 			return nil, fmt.Errorf("%w: action[%d] kind %q is not permitted for role %q (allowed kinds: %s)",
@@ -298,7 +305,7 @@ func (r *Registry) handleProposePlan(ctx context.Context, execCtx ExecContext, a
 		if len(bytes.TrimSpace(act.Params)) == 0 {
 			return nil, fmt.Errorf("%w: action[%d] (%s): params object is required", ErrInvalidArguments, idx, act.Kind)
 		}
-		mutated, err := r.validateAndDryRunAction(ctx, execCtx, pack, act)
+		mutated, err := r.validateAndDryRunAction(ctx, execCtx, pack, act, plannedRemovals)
 		if err != nil {
 			if errors.Is(err, ErrUnauthorized) {
 				return nil, fmt.Errorf("action[%d] (%s): %w", idx, act.Kind, err)
@@ -308,6 +315,7 @@ func (r *Registry) handleProposePlan(ctx context.Context, execCtx ExecContext, a
 		if mutated {
 			packMutated = true
 		}
+		stepPreviews = append(stepPreviews, FormatActionStepWithPack(act, pack))
 	}
 
 	// Dry-run the full resulting campaign pack through Pack.Marshal() (which
@@ -342,12 +350,13 @@ func (r *Registry) handleProposePlan(ctx context.Context, execCtx ExecContext, a
 	}
 
 	return map[string]any{
-		"plan_id":      plan.ID,
-		"summary":      plan.Summary,
-		"action_count": len(in.Actions),
-		"config_hash":  plan.ConfigHash,
-		"status":       plan.Status,
-		"expires_at":   plan.ExpiresAt,
+		"plan_id":       plan.ID,
+		"summary":       plan.Summary,
+		"action_count":  len(in.Actions),
+		"step_previews": stepPreviews,
+		"config_hash":   plan.ConfigHash,
+		"status":        plan.Status,
+		"expires_at":    plan.ExpiresAt,
 	}, nil
 }
 
@@ -355,7 +364,7 @@ func (r *Registry) handleProposePlan(ctx context.Context, execCtx ExecContext, a
 // campaignpack mutations, applies the change onto the scratch pack so the
 // combined pack can be validated via pack.Marshal(). Returns true when pack was
 // modified.
-func (r *Registry) validateAndDryRunAction(ctx context.Context, execCtx ExecContext, pack *campaignpack.Pack, act PlanAction) (bool, error) {
+func (r *Registry) validateAndDryRunAction(ctx context.Context, execCtx ExecContext, pack *campaignpack.Pack, act PlanAction, plannedRemovals map[string]int64) (bool, error) {
 	switch act.Kind {
 	// --- Player actions ---
 	case ActionShopBuy:
@@ -381,6 +390,62 @@ func (r *Registry) validateAndDryRunAction(ctx context.Context, execCtx ExecCont
 		}
 		if p.Quantity > MaxShopBuyQuantity {
 			return false, fmt.Errorf("quantity must be <= %d", MaxShopBuyQuantity)
+		}
+		return false, nil
+
+	case ActionShopSell:
+		var p struct {
+			ItemKey  string `json:"item_key"`
+			Quantity int    `json:"quantity,omitempty"`
+		}
+		if err := decodeStrictJSON(act.Params, &p); err != nil {
+			return false, err
+		}
+		key := strings.TrimSpace(p.ItemKey)
+		if key == "" {
+			return false, fmt.Errorf("item_key is required")
+		}
+		if pack.Catalog == nil || len(pack.Catalog.Items) == 0 {
+			return false, fmt.Errorf("campaign catalog has no items")
+		}
+		spec, ok := pack.Catalog.Items[key]
+		if !ok {
+			return false, fmt.Errorf("item_key %q does not exist in campaign catalog", key)
+		}
+		if p.Quantity < 0 {
+			return false, fmt.Errorf("quantity must be >= 1 when specified")
+		}
+		if p.Quantity > MaxShopBuyQuantity {
+			return false, fmt.Errorf("quantity must be <= %d", MaxShopBuyQuantity)
+		}
+		qty := p.Quantity
+		if qty == 0 {
+			qty = 1
+		}
+		unitSell := spec.EffectiveSellPrice(pack.Catalog.EffectiveSellRatio())
+		if unitSell <= 0 || strings.TrimSpace(spec.CurrencyKey) == "" {
+			return false, fmt.Errorf("item %q cannot be sold", spec.Name)
+		}
+		snap, err := r.store.GetCharacterSnapshotByUser(ctx, execCtx.CampaignID, execCtx.ActorUserID)
+		if errors.Is(err, vtt.ErrNotFound) || (err == nil && snap == nil) {
+			return false, catalog.ErrNoSyncedSheet
+		}
+		if err != nil {
+			return false, fmt.Errorf("load character snapshot: %w", err)
+		}
+		pendingMuts, err := r.store.ListPendingOutboxByActor(ctx, execCtx.CampaignID, snap.ExternalActorID)
+		if err != nil {
+			return false, fmt.Errorf("list pending outbox mutations: %w", err)
+		}
+		pendingRemoved := pendingRemovedFromMutations(pendingMuts)
+		for k, rem := range plannedRemovals {
+			pendingRemoved[k] += rem
+		}
+		if err := catalog.ValidateSellInventory(snap, spec.Name, qty, pendingRemoved); err != nil {
+			return false, err
+		}
+		if plannedRemovals != nil {
+			plannedRemovals[strings.ToLower(strings.TrimSpace(spec.Name))] += int64(qty)
 		}
 		return false, nil
 
@@ -986,6 +1051,72 @@ func ApplyConfigAction(pack *campaignpack.Pack, act PlanAction) (string, error) 
 	}
 }
 
+// FormatActionStepWithPack renders a concise, human-readable one-line
+// description of a PlanAction using campaign pack metadata when available
+// (avoiding raw item slugs on Action Plan Cards).
+func FormatActionStepWithPack(act PlanAction, pack *campaignpack.Pack) string {
+	if act.Kind == ActionShopSell && pack != nil && pack.Catalog != nil {
+		var p struct {
+			ItemKey  string `json:"item_key"`
+			Quantity int    `json:"quantity"`
+		}
+		if json.Unmarshal(act.Params, &p) == nil {
+			key := strings.TrimSpace(p.ItemKey)
+			if spec, ok := pack.Catalog.Items[key]; ok {
+				qty := p.Quantity
+				if qty <= 0 {
+					qty = 1
+				}
+				total := int64(spec.EffectiveSellPrice(pack.Catalog.EffectiveSellRatio())) * int64(qty)
+				if total > 0 && strings.TrimSpace(spec.CurrencyKey) != "" {
+					if qty > 1 {
+						return fmt.Sprintf("Sell %d× %s for %d %s", qty, spec.Name, total, spec.CurrencyKey)
+					}
+					return fmt.Sprintf("Sell %s for %d %s", spec.Name, total, spec.CurrencyKey)
+				}
+				if qty > 1 {
+					return fmt.Sprintf("Sell %d× %s", qty, spec.Name)
+				}
+				return fmt.Sprintf("Sell %s", spec.Name)
+			}
+		}
+	}
+	return FormatActionStep(act)
+}
+
+// pendingRemovedFromMutations aggregates pending or dispatched remove_item
+// quantities by normalized lowercase item name so dry-run inventory checks
+// match the transactional store guard.
+func pendingRemovedFromMutations(muts []vtt.Mutation) map[string]int64 {
+	out := make(map[string]int64)
+	for _, m := range muts {
+		if m.Kind != vtt.MutationRemoveItem {
+			continue
+		}
+		if m.Status != vtt.StatusPending && m.Status != vtt.StatusDispatched {
+			continue
+		}
+		name, _ := m.Payload["name"].(string)
+		key := strings.ToLower(strings.TrimSpace(name))
+		if key == "" {
+			continue
+		}
+		var qty int64
+		switch v := m.Payload["quantity"].(type) {
+		case int:
+			qty = int64(v)
+		case int64:
+			qty = v
+		case float64:
+			qty = int64(v)
+		}
+		if qty > 0 {
+			out[key] += qty
+		}
+	}
+	return out
+}
+
 // FormatActionStep renders a concise, human-readable one-line description of a
 // PlanAction for Action Plan Cards in Discord.
 func FormatActionStep(act PlanAction) string {
@@ -1000,6 +1131,17 @@ func FormatActionStep(act PlanAction) string {
 				return fmt.Sprintf("Buy %dx `%s`", p.Quantity, strings.TrimSpace(p.ItemKey))
 			}
 			return fmt.Sprintf("Buy `%s`", strings.TrimSpace(p.ItemKey))
+		}
+	case ActionShopSell:
+		var p struct {
+			ItemKey  string `json:"item_key"`
+			Quantity int    `json:"quantity"`
+		}
+		if json.Unmarshal(act.Params, &p) == nil && strings.TrimSpace(p.ItemKey) != "" {
+			if p.Quantity > 1 {
+				return fmt.Sprintf("Sell %d× `%s`", p.Quantity, strings.TrimSpace(p.ItemKey))
+			}
+			return fmt.Sprintf("Sell `%s`", strings.TrimSpace(p.ItemKey))
 		}
 	case ActionShopCraft:
 		var p struct {

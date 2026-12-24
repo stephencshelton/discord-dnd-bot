@@ -7,6 +7,8 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
+
+	"github.com/stephencshelton/discord-dnd-bot/internal/copilot"
 )
 
 // commandSpec pairs a command definition with whether it can be used in DMs.
@@ -601,6 +603,19 @@ func allCommandSpecs() []commandSpec {
 					Description: "Purchase an item from the campaign catalog",
 					Options: []discord.ApplicationCommandOption{
 						discord.ApplicationCommandOptionString{Name: "item", Description: "Catalog item key", Required: true, Autocomplete: true},
+					},
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "sell",
+					Description: "Sell an item from your inventory back to the campaign shop",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{Name: "item", Description: "Catalog item to sell", Required: true, Autocomplete: true},
+						discord.ApplicationCommandOptionInt{
+							Name:        "quantity",
+							Description: fmt.Sprintf("Number of items to sell (1-%d, default 1)", copilot.MaxShopBuyQuantity),
+							MinValue:    intPtr(1),
+							MaxValue:    intPtr(copilot.MaxShopBuyQuantity),
+						},
 					},
 				},
 				discord.ApplicationCommandOptionSubCommand{
