@@ -449,3 +449,89 @@ func TestFormatProjectedSheetStatusShowsProjectedBalanceAndPendingIndicator(t *t
 		t.Errorf("projected status missing pending sync badge: %q", pendingOut)
 	}
 }
+
+// TestFormatCompactSheetStatusPF2eVitals verifies that PF2e snapshots render
+// scannable vitals (HP with optional temp HP, Hero Points, Level, AC), hide
+// zeroed affliction counters (dying/wounded/doomed) while healthy, and surface
+// non-zero affliction counters when active.
+func TestFormatCompactSheetStatusPF2eVitals(t *testing.T) {
+	healthy := &vtt.SheetSnapshot{
+		Name:      "Valeros",
+		ActorType: "character",
+		Meters: map[string]int64{
+			"hp":             180,
+			"hp_max":         180,
+			"temp_hp":        15,
+			"ac":             35,
+			"level":          15,
+			"heroPoints":     2,
+			"heroPoints_max": 3,
+			"dying":          0,
+			"dying_max":      4,
+			"wounded":        0,
+			"wounded_max":    3,
+			"doomed":         0,
+			"doomed_max":     3,
+			"speed":          25,
+		},
+		Currencies: map[string]int64{
+			"gp": 250,
+			"sp": 12,
+			"cp": 0,
+		},
+		Statuses: []string{"frightened", "off-guard"},
+	}
+
+	got := formatCompactSheetStatus(healthy, nil, nil)
+	lines := strings.Split(got, "\n")
+	if len(lines) != 4 {
+		t.Fatalf("PF2e status expected 4 lines, got %d:\n%s", len(lines), got)
+	}
+	wantLine1 := "❤️ Health **180/180** (+15 temp) · 🎯 Hero Points **2/3**"
+	if lines[0] != wantLine1 {
+		t.Errorf("line 1 = %q, want %q", lines[0], wantLine1)
+	}
+	wantLine2 := "Level **15** · AC **35**"
+	if lines[1] != wantLine2 {
+		t.Errorf("line 2 = %q, want %q", lines[1], wantLine2)
+	}
+	wantLine3 := "💰 250 gp, 12 sp"
+	if lines[2] != wantLine3 {
+		t.Errorf("line 3 = %q, want %q", lines[2], wantLine3)
+	}
+	wantLine4 := "⚠️ Statuses: frightened, off-guard"
+	if lines[3] != wantLine4 {
+		t.Errorf("line 4 = %q, want %q", lines[3], wantLine4)
+	}
+	for _, hidden := range []string{"Dying", "Wounded", "Doomed", "Temp HP", "0 cp"} {
+		if strings.Contains(got, hidden) {
+			t.Errorf("healthy PF2e status should not contain %q:\n%s", hidden, got)
+		}
+	}
+
+	// Active dying/wounded counters must surface when non-zero, and snake_case
+	// hero_points renders identically.
+	injured := &vtt.SheetSnapshot{
+		Name: "Valeros",
+		Meters: map[string]int64{
+			"hp":              0,
+			"hp_max":          180,
+			"hero_points":     1,
+			"hero_points_max": 3,
+			"dying":           2,
+			"dying_max":       4,
+			"ac":              35,
+			"level":           15,
+		},
+	}
+	gotInjured := formatCompactSheetStatus(injured, nil, nil)
+	if !strings.Contains(gotInjured, "❤️ Health **0/180**") {
+		t.Errorf("injured PF2e status missing 0/180 health:\n%s", gotInjured)
+	}
+	if !strings.Contains(gotInjured, "🎯 Hero Points **1/3**") {
+		t.Errorf("injured PF2e status missing snake_case Hero Points:\n%s", gotInjured)
+	}
+	if !strings.Contains(gotInjured, "Dying **2/4**") {
+		t.Errorf("injured PF2e status must surface non-zero Dying counter:\n%s", gotInjured)
+	}
+}
