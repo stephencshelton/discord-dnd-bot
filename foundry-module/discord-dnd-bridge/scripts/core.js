@@ -56,6 +56,36 @@ const RESERVED_METER_KEYS = new Set([
 
 const COMPENDIUM_UUID_PREFIX = "Compendium.";
 
+// Standard tabletop coin aliases mapped to canonical short denominations used
+// by PF2e's actor.inventory.addCoins / removeCoins API.
+const COIN_KEY_ALIASES = {
+  pp: "pp",
+  platinum: "pp",
+  plat: "pp",
+  gp: "gp",
+  gold: "gp",
+  sp: "sp",
+  silver: "sp",
+  cp: "cp",
+  copper: "cp",
+};
+
+const STANDARD_COIN_KEYS = ["pp", "gp", "sp", "cp"];
+
+function normalizeCoinKey(rawKey) {
+  const lower = String(rawKey ?? "").trim().toLowerCase();
+  return COIN_KEY_ALIASES[lower] || "";
+}
+
+function addUniqueStatus(list, seenLower, raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (trimmed === "") return;
+  const lower = trimmed.toLowerCase();
+  if (seenLower.has(lower)) return;
+  seenLower.add(lower);
+  list.push(trimmed);
+}
+
 function isPlainObject(v) {
   return v !== null && typeof v === "object" && !Array.isArray(v);
 }
@@ -304,8 +334,31 @@ export function buildSnapshot(actorLike, opts = {}) {
 
   // 2. Currencies + Inventory.
   const currencies = {};
-  if (isPlainObject(system.currency)) {
-    for (const [k, raw] of Object.entries(system.currency)) {
+  const inventoryCoins = actorLike?.inventory?.coins;
+  if (isPlainObject(inventoryCoins)) {
+    // PF2e exposes a Coins object on actor.inventory.coins with numeric
+    // pp/gp/sp/cp fields (which may live on the prototype as getters).
+    for (const coinKey of STANDARD_COIN_KEYS) {
+      if (isFiniteNumber(inventoryCoins[coinKey])) {
+        currencies[coinKey] = toInt(inventoryCoins[coinKey]);
+      }
+    }
+    for (const [k, raw] of Object.entries(inventoryCoins)) {
+      const norm = normalizeCoinKey(k);
+      if (norm === "" || Object.prototype.hasOwnProperty.call(currencies, norm)) {
+        continue;
+      }
+      if (isFiniteNumber(raw)) {
+        currencies[norm] = toInt(raw);
+      } else if (isPlainObject(raw) && isFiniteNumber(raw.value)) {
+        currencies[norm] = toInt(raw.value);
+      }
+    }
+  }
+  for (const curSource of [system.currency, system.currencies]) {
+    if (!isPlainObject(curSource)) continue;
+    for (const [k, raw] of Object.entries(curSource)) {
+      if (Object.prototype.hasOwnProperty.call(currencies, k)) continue;
       if (isFiniteNumber(raw)) {
         currencies[k] = toInt(raw);
       } else if (isPlainObject(raw) && isFiniteNumber(raw.value)) {
@@ -315,8 +368,13 @@ export function buildSnapshot(actorLike, opts = {}) {
   }
 
   const taggedItemCurrencies = {};
+  const conditionItems = [];
   const inventory = [];
   for (const item of toArray(actorLike?.items)) {
+    if (String(item?.type ?? "").trim().toLowerCase() === "condition") {
+      conditionItems.push(item);
+      continue;
+    }
     const currencyKey = getItemCurrencyKey(item);
     if (currencyKey !== "") {
       taggedItemCurrencies[currencyKey] =
@@ -358,6 +416,22 @@ export function buildSnapshot(actorLike, opts = {}) {
   extractMetersFromObject(system, meters);
   extractMetersFromObject(system.attributes, meters);
   extractMetersFromObject(system.resources, meters);
+  if (
+    isPlainObject(system.attributes?.hp) &&
+    isFiniteNumber(system.attributes.hp.temp) &&
+    toInt(system.attributes.hp.temp) > 0 &&
+    !Object.prototype.hasOwnProperty.call(meters, "temp_hp")
+  ) {
+    meters.temp_hp = toInt(system.attributes.hp.temp);
+  }
+  if (!Object.prototype.hasOwnProperty.call(meters, "level")) {
+    const rawLevel = system.details?.level;
+    if (isFiniteNumber(rawLevel)) {
+      meters.level = toInt(rawLevel);
+    } else if (isPlainObject(rawLevel) && isFiniteNumber(rawLevel.value)) {
+      meters.level = toInt(rawLevel.value);
+    }
+  }
   if (isPlainObject(moduleFlags.meters)) {
     for (const [k, raw] of Object.entries(moduleFlags.meters)) {
       if (isFiniteNumber(raw)) {
@@ -366,15 +440,34 @@ export function buildSnapshot(actorLike, opts = {}) {
     }
   }
 
-  // 4. Statuses (actor.statuses + flag statuses, deduplicated).
-  const statusSet = new Set();
+  // 4. Statuses (actor.statuses, PF2e actor.conditions.active + condition items,
+  // active effects, and flag statuses, deduplicated case-insensitively).
+  const statuses = [];
+  const seenStatuses = new Set();
   for (const s of toArray(actorLike?.statuses)) {
-    const trimmed = String(s ?? "").trim();
-    if (trimmed !== "") statusSet.add(trimmed);
+    addUniqueStatus(statuses, seenStatuses, s);
+  }
+  for (const cond of toArray(actorLike?.conditions?.active)) {
+    if (cond?.active === false || cond?.system?.active === false) continue;
+    addUniqueStatus(statuses, seenStatuses, cond?.slug ?? cond?.system?.slug ?? cond?.name);
+  }
+  for (const cond of conditionItems) {
+    if (cond?.active === false || cond?.system?.active === false) continue;
+    addUniqueStatus(statuses, seenStatuses, cond?.slug ?? cond?.system?.slug ?? cond?.name);
+  }
+  for (const ef of toArray(actorLike?.effects)) {
+    if (ef?.disabled === true) continue;
+    const efStatuses = toArray(ef?.statuses);
+    if (efStatuses.length > 0) {
+      for (const s of efStatuses) {
+        addUniqueStatus(statuses, seenStatuses, s);
+      }
+    } else {
+      addUniqueStatus(statuses, seenStatuses, ef?.name ?? ef?.label);
+    }
   }
   for (const s of toArray(moduleFlags.statuses)) {
-    const trimmed = String(s ?? "").trim();
-    if (trimmed !== "") statusSet.add(trimmed);
+    addUniqueStatus(statuses, seenStatuses, s);
   }
 
   const snapshot = {
@@ -385,7 +478,7 @@ export function buildSnapshot(actorLike, opts = {}) {
     currencies,
     inventory,
     meters,
-    statuses: Array.from(statusSet),
+    statuses,
   };
   if (discordUserID !== "") {
     snapshot.discord_user_id = discordUserID;
@@ -467,6 +560,8 @@ export function planMutation(actorLike, mutation, opts = {}) {
   const effectCreates = [];
   const effectDeletes = [];
   let statusToggle = null;
+  let coinAdjustment = null;
+  let conditionAction = null;
 
   switch (mutation.kind) {
     case "adjust_currency": {
@@ -479,15 +574,47 @@ export function planMutation(actorLike, mutation, opts = {}) {
         throw new Error("currency_delta must be a non-zero integer");
       }
 
-      if (isPlainObject(system.currency)) {
-        const rawCur = system.currency[currencyKey];
+      // Prefer PF2e's inventory coin helpers when present for standard coin
+      // denominations so coin-breaking and treasure-item accounting stay native.
+      const inventory = actorLike?.inventory;
+      const coinKey = normalizeCoinKey(currencyKey);
+      if (coinKey !== "" && inventory) {
+        if (delta > 0 && typeof inventory.addCoins === "function") {
+          coinAdjustment = {
+            op: "add",
+            coinKey,
+            amount: delta,
+            currencyKey,
+          };
+          break;
+        }
+        if (delta < 0 && typeof inventory.removeCoins === "function") {
+          coinAdjustment = {
+            op: "remove",
+            coinKey,
+            amount: -delta,
+            currencyKey,
+          };
+          break;
+        }
+      }
+
+      const currencyContainers = [
+        { prefix: "system.currency", obj: system.currency },
+        { prefix: "system.currencies", obj: system.currencies },
+      ];
+      let matchedCurrency = false;
+      for (const { prefix, obj } of currencyContainers) {
+        if (!isPlainObject(obj)) continue;
+        const rawCur = obj[currencyKey];
         if (isFiniteNumber(rawCur)) {
           const current = toInt(rawCur);
           const next = current + delta;
           if (next < 0) {
             throw new Error(`insufficient ${currencyKey} balance (have ${current}, delta ${delta})`);
           }
-          actorUpdate[`system.currency.${currencyKey}`] = next;
+          actorUpdate[`${prefix}.${currencyKey}`] = next;
+          matchedCurrency = true;
           break;
         }
         if (isPlainObject(rawCur) && isFiniteNumber(rawCur.value)) {
@@ -496,9 +623,13 @@ export function planMutation(actorLike, mutation, opts = {}) {
           if (next < 0) {
             throw new Error(`insufficient ${currencyKey} balance (have ${current}, delta ${delta})`);
           }
-          actorUpdate[`system.currency.${currencyKey}.value`] = next;
+          actorUpdate[`${prefix}.${currencyKey}.value`] = next;
+          matchedCurrency = true;
           break;
         }
+      }
+      if (matchedCurrency) {
+        break;
       }
 
       const lowerKey = currencyKey.toLowerCase();
@@ -685,15 +816,19 @@ export function planMutation(actorLike, mutation, opts = {}) {
       break;
     }
 
-    case "apply_status": {
+    case "apply_status":
+    case "remove_status": {
       const compendiumUuid = getCompendiumUuid(payload.status, payload);
       const rawStatus = String(payload.status ?? "").trim();
       const status = rawStatus || compendiumUuid;
       if (status === "") {
-        throw new Error("payload.status is required for apply_status");
+        throw new Error(`payload.status is required for ${mutation.kind}`);
       }
-      // Support both protocol payload.remove (boolean) and explicit active: false.
-      const remove = Boolean(payload.remove) || payload.active === false;
+      // Support remove_status kind, protocol payload.remove (boolean), and explicit active: false.
+      const remove =
+        mutation.kind === "remove_status" ||
+        Boolean(payload.remove) ||
+        payload.active === false;
 
       if (compendiumUuid !== "" && remove) {
         let resolvedName = "";
@@ -744,13 +879,16 @@ export function planMutation(actorLike, mutation, opts = {}) {
         }
 
         // If no embedded compendium ActiveEffect matched, symmetrically clear a
-        // toggleStatusEffect fallback when the status ID is known to the system.
-        if (
-          effectDeletes.length === 0 &&
-          typeof actorLike.toggleStatusEffect === "function" &&
-          knownStatusIds.has(status)
-        ) {
-          statusToggle = { status, active: false };
+        // PF2e condition or toggleStatusEffect fallback.
+        if (effectDeletes.length === 0) {
+          if (typeof actorLike.toggleCondition === "function") {
+            conditionAction = { op: "toggle", slug: status.toLowerCase(), active: false };
+          } else if (
+            typeof actorLike.toggleStatusEffect === "function" &&
+            knownStatusIds.has(status)
+          ) {
+            statusToggle = { status, active: false };
+          }
         }
         break;
       }
@@ -784,7 +922,18 @@ export function planMutation(actorLike, mutation, opts = {}) {
         break;
       }
 
-      if (typeof actorLike.toggleStatusEffect === "function" && knownStatusIds.has(status)) {
+      const rawStacks = payload.value ?? payload.stacks;
+      const stacks =
+        isFiniteNumber(rawStacks) && toInt(rawStacks) > 1 ? toInt(rawStacks) : null;
+
+      if (typeof actorLike.toggleCondition === "function") {
+        const slug = status.toLowerCase();
+        if (!remove && stacks !== null && typeof actorLike.increaseCondition === "function") {
+          conditionAction = { op: "increase", slug, value: stacks };
+        } else {
+          conditionAction = { op: "toggle", slug, active: !remove };
+        }
+      } else if (typeof actorLike.toggleStatusEffect === "function" && knownStatusIds.has(status)) {
         statusToggle = { status, active: !remove };
       } else {
         const current = toArray(moduleFlags.statuses)
@@ -814,6 +963,8 @@ export function planMutation(actorLike, mutation, opts = {}) {
     effectCreates,
     effectDeletes,
     statusToggle,
+    coinAdjustment,
+    conditionAction,
   };
 }
 
@@ -882,10 +1033,13 @@ export async function applyMutation(actor, mutation, opts = {}) {
           );
         }
       }
-    } else if (mutation.kind === "apply_status") {
+    } else if (mutation.kind === "apply_status" || mutation.kind === "remove_status") {
       const compendiumUuid = getCompendiumUuid(payload.status, payload);
       if (compendiumUuid !== "") {
-        const remove = Boolean(payload.remove) || payload.active === false;
+        const remove =
+          mutation.kind === "remove_status" ||
+          Boolean(payload.remove) ||
+          payload.active === false;
         try {
           const doc = await opts.resolveUuid(compendiumUuid);
           if (!doc) {
@@ -936,6 +1090,30 @@ export async function applyMutation(actor, mutation, opts = {}) {
   }
   if (plan.effectDeletes.length > 0) {
     await actor.deleteEmbeddedDocuments("ActiveEffect", plan.effectDeletes);
+  }
+  if (plan.coinAdjustment) {
+    const { op, coinKey, amount, currencyKey } = plan.coinAdjustment;
+    if (op === "add") {
+      await actor.inventory.addCoins({ [coinKey]: amount });
+    } else {
+      const removed = await actor.inventory.removeCoins({ [coinKey]: amount });
+      if (removed === false) {
+        throw new Error(
+          `insufficient ${currencyKey} balance (failed to remove ${amount} ${coinKey})`
+        );
+      }
+    }
+  }
+  if (plan.conditionAction) {
+    if (plan.conditionAction.op === "increase") {
+      await actor.increaseCondition(plan.conditionAction.slug, {
+        value: plan.conditionAction.value,
+      });
+    } else {
+      await actor.toggleCondition(plan.conditionAction.slug, {
+        active: plan.conditionAction.active,
+      });
+    }
   }
   if (plan.statusToggle) {
     await actor.toggleStatusEffect(plan.statusToggle.status, {

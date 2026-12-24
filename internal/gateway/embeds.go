@@ -189,9 +189,10 @@ type sheetVitalEntry struct {
 }
 
 const (
-	vitalPriorityHealth = 0
-	vitalPriorityMana   = 1
-	vitalPriorityOther  = 10
+	vitalPriorityHealth     = 0
+	vitalPriorityMana       = 1
+	vitalPriorityHeroPoints = 2
+	vitalPriorityOther      = 10
 )
 
 // noisyFoundryMeterSuffixes and noisyFoundryMeterPrefixes match internal VTT
@@ -222,6 +223,8 @@ var highSignalSecondaryStats = map[string]highSignalSecondaryStat{
 	"armour":      {label: "Armor", priority: 2},
 	"armorclass":  {label: "AC", priority: 2},
 	"armor_class": {label: "AC", priority: 2},
+	"temp_hp":     {label: "Temp HP", priority: 3},
+	"temphp":      {label: "Temp HP", priority: 3},
 	"evade":       {label: "Evade", priority: 3},
 	"evasion":     {label: "Evade", priority: 3},
 	"dodge":       {label: "Evade", priority: 3},
@@ -257,6 +260,16 @@ func formatSnapshotMetersLines(meters map[string]int64) []string {
 	slices.Sort(keys)
 
 	consumed := make(map[string]bool, len(meters))
+	var tempHPKey string
+	var tempHPVal int64
+	for _, k := range keys {
+		lk := strings.ToLower(k)
+		if (lk == "temp_hp" || lk == "temphp") && meters[k] > 0 {
+			tempHPKey = k
+			tempHPVal = meters[k]
+			break
+		}
+	}
 	var paired []sheetVitalEntry
 	for _, k := range keys {
 		if consumed[k] || strings.HasSuffix(k, "_max") {
@@ -270,14 +283,19 @@ func formatSnapshotMetersLines(meters map[string]int64) []string {
 		consumed[k] = true
 		consumed[maxKey] = true
 		val := meters[k]
-		if val == 0 && maxVal == 0 {
+		if val == 0 && (maxVal == 0 || isZeroHiddenAfflictionMeter(k)) {
 			continue
 		}
 		label, prio := formatPairedVitalLabel(k)
+		text := fmt.Sprintf("%s **%d/%d**", label, val, maxVal)
+		if prio == vitalPriorityHealth && tempHPKey != "" && !consumed[tempHPKey] {
+			text = fmt.Sprintf("%s (+%d temp)", text, tempHPVal)
+			consumed[tempHPKey] = true
+		}
 		paired = append(paired, sheetVitalEntry{
 			priority: prio,
 			key:      k,
-			text:     fmt.Sprintf("%s **%d/%d**", label, val, maxVal),
+			text:     text,
 		})
 	}
 
@@ -381,8 +399,23 @@ func formatPairedVitalLabel(key string) (string, int) {
 		return "❤️ Health", vitalPriorityHealth
 	case "mp", "mana", "manapoints", "mana_points", "spellpoints", "spell_points":
 		return "⚡ Mana", vitalPriorityMana
+	case "heropoints", "hero_points":
+		return "🎯 Hero Points", vitalPriorityHeroPoints
 	default:
 		return prettifyMeterLabel(key), vitalPriorityOther
+	}
+}
+
+// isZeroHiddenAfflictionMeter identifies paired penalty/affliction tracks
+// (such as PF2e's dying 0/4, wounded 0/3, doomed 0/3) that should stay hidden
+// while a character is healthy (value == 0) so Character Status does not lead
+// with zeroed-out danger meters.
+func isZeroHiddenAfflictionMeter(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "dying", "wounded", "doomed":
+		return true
+	default:
+		return false
 	}
 }
 
