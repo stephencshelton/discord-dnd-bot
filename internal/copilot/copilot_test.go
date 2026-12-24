@@ -767,14 +767,15 @@ func TestProposePlanRoleScopedSchemaAndEnum(t *testing.T) {
 
 	playerDesc, playerEnum := extractProposePlan(RolePlayer)
 	wantPlayer := AllowedActionsForRole(RolePlayer)
-	if len(wantPlayer) != 6 {
-		t.Fatalf("AllowedActionsForRole(RolePlayer) count = %d, want 6", len(wantPlayer))
+	if len(wantPlayer) != 7 {
+		t.Fatalf("AllowedActionsForRole(RolePlayer) count = %d, want 7", len(wantPlayer))
 	}
 	if !slices.Equal(playerEnum, wantPlayer) {
 		t.Errorf("Player propose_plan enum = %v, want %v", playerEnum, wantPlayer)
 	}
 	for _, snippet := range []string{
 		"shop_buy:{item_key,quantity?}",
+		"shop_sell:{item_key,quantity?}",
 		"claim_drop:{drop_id,decision:",
 		"link_vtt_actor:{external_actor_id,is_primary?}",
 	} {
@@ -1216,5 +1217,140 @@ func TestProposePlanVTTActorLinkingAndTokenRBAC(t *testing.T) {
 	}
 	if got := FormatActionStep(PlanAction{Kind: ActionManageVTTToken, Params: json.RawMessage(`{"operation":"create","label":"foundry-live"}`)}); !strings.Contains(got, "Mint VTT bridge token **foundry-live**") {
 		t.Errorf("FormatActionStep create token = %q", got)
+	}
+}
+
+// TestCopilotShopSellReadDryRunAndPreview verifies list_shop_catalog exposes
+// sell_price, propose_plan validates shop_sell (exists, sellable, owned minus
+// pending remove_item), and renders clean human step previews without raw slugs.
+func TestCopilotShopSellReadDryRunAndPreview(t *testing.T) {
+	st, campID, _ := newFixtureStore()
+	zero := 0
+	pack := &campaignpack.Pack{
+		Version: campaignpack.SupportedVersion,
+		Modules: map[string]bool{"catalog": true},
+		Catalog: &campaignpack.CatalogSpec{
+			Items: map[string]campaignpack.CatalogItemSpec{
+				"healing_potion": {
+					Name:        "Healing Potion",
+					Category:    "consumables",
+					Price:       50,
+					CurrencyKey: "gold",
+					VTTItemRef:  "item.healing_potion",
+				},
+				"cursed_idol": {
+					Name:        "Cursed Idol",
+					Category:    "relics",
+					Price:       100,
+					SellPrice:   &zero,
+					CurrencyKey: "gold",
+					VTTItemRef:  "item.cursed_idol",
+				},
+			},
+		},
+	}
+	raw, err := pack.Marshal()
+	if err != nil {
+		t.Fatalf("pack.Marshal: %v", err)
+	}
+	st.campaign.Config = raw
+	st.snapshots["player-1"] = &vtt.SheetSnapshot{
+		ExternalActorID: "actor-1",
+		DiscordUserID:   "player-1",
+		Name:            "Lyra",
+		Currencies:      map[string]int64{"gold": 100},
+		Inventory: []vtt.InventoryItem{
+			{Name: "Healing Potion", Quantity: 3},
+			{Name: "Cursed Idol", Quantity: 1},
+		},
+	}
+	// 1 Healing Potion is already queued for removal -> only 2 left available.
+	st.pendingOutbox = map[string][]vtt.Mutation{
+		"actor-1": {
+			{
+				Kind:   vtt.MutationRemoveItem,
+				Status: vtt.StatusPending,
+				Payload: map[string]any{
+					"name":     "Healing Potion",
+					"quantity": 1,
+				},
+			},
+		},
+	}
+
+	reg := NewRegistry(st, nil)
+	playerCtx := ExecContext{
+		CampaignID:  campID,
+		GuildID:     "guild-1",
+		ActorUserID: "player-1",
+		Role:        RolePlayer,
+		SessionID:   uuid.New(),
+	}
+
+	// 1) list_shop_catalog exposes sell_price (25 for potion, 0 for cursed_idol).
+	catOut, err := reg.Execute(context.Background(), playerCtx, litellm.ToolCall{
+		Function: litellm.ToolCallFunction{Name: "list_shop_catalog", Arguments: `{}`},
+	})
+	if err != nil {
+		t.Fatalf("list_shop_catalog error: %v", err)
+	}
+	if !strings.Contains(catOut, `"sell_price":25`) || !strings.Contains(catOut, `"sell_price":0`) {
+		t.Errorf("list_shop_catalog missing sell_price values: %s", catOut)
+	}
+
+	// 2) Happy path: sell 2 Healing Potions for 50 gold.
+	planOut, err := reg.Execute(context.Background(), playerCtx, litellm.ToolCall{
+		Function: litellm.ToolCallFunction{
+			Name:      "propose_plan",
+			Arguments: `{"summary":"Sell spare potions","actions":[{"kind":"shop_sell","params":{"item_key":"healing_potion","quantity":2}}]}`,
+		},
+	})
+	if err != nil {
+		t.Fatalf("propose_plan shop_sell happy path failed: %v", err)
+	}
+	if !strings.Contains(planOut, "Sell 2× Healing Potion for 50 gold") {
+		t.Errorf("propose_plan step_previews missing clean human preview: %s", planOut)
+	}
+
+	// 3) Anti-double-sell: trying to sell 3 when 1 is already pending remove_item fails.
+	if _, err := reg.Execute(context.Background(), playerCtx, litellm.ToolCall{
+		Function: litellm.ToolCallFunction{
+			Name:      "propose_plan",
+			Arguments: `{"summary":"Over-sell potions","actions":[{"kind":"shop_sell","params":{"item_key":"healing_potion","quantity":3}}]}`,
+		},
+	}); !errors.Is(err, ErrInvalidArguments) {
+		t.Fatalf("over-sell err = %v, want ErrInvalidArguments", err)
+	}
+
+	// 4) Cumulative multi-step over-sell in one plan fails.
+	if _, err := reg.Execute(context.Background(), playerCtx, litellm.ToolCall{
+		Function: litellm.ToolCallFunction{
+			Name: "propose_plan",
+			Arguments: `{"summary":"Split over-sell","actions":[
+				{"kind":"shop_sell","params":{"item_key":"healing_potion","quantity":2}},
+				{"kind":"shop_sell","params":{"item_key":"healing_potion","quantity":1}}
+			]}`,
+		},
+	}); !errors.Is(err, ErrInvalidArguments) {
+		t.Fatalf("cumulative over-sell err = %v, want ErrInvalidArguments", err)
+	}
+
+	// 5) Unsellable item (sell_price: 0) rejected.
+	if _, err := reg.Execute(context.Background(), playerCtx, litellm.ToolCall{
+		Function: litellm.ToolCallFunction{
+			Name:      "propose_plan",
+			Arguments: `{"summary":"Sell relic","actions":[{"kind":"shop_sell","params":{"item_key":"cursed_idol","quantity":1}}]}`,
+		},
+	}); !errors.Is(err, ErrInvalidArguments) {
+		t.Fatalf("unsellable err = %v, want ErrInvalidArguments", err)
+	}
+
+	// 6) FormatActionStepWithPack renders clean human preview without raw slug.
+	preview := FormatActionStepWithPack(PlanAction{
+		Kind:   ActionShopSell,
+		Params: json.RawMessage(`{"item_key":"healing_potion","quantity":1}`),
+	}, pack)
+	if preview != "Sell Healing Potion for 25 gold" {
+		t.Errorf("FormatActionStepWithPack = %q, want %q", preview, "Sell Healing Potion for 25 gold")
 	}
 }

@@ -33,18 +33,22 @@ const (
 
 // Sentinel errors returned by catalog validation and transactional order checks.
 var (
-	ErrOutOfStock         = errors.New("catalog: item is out of stock")
-	ErrPerPlayerLimit     = errors.New("catalog: per-player purchase limit reached")
-	ErrMissingIngredients = errors.New("catalog: missing required crafting ingredients")
-	ErrNoSyncedSheet      = errors.New("catalog: no synced VTT character sheet found")
+	ErrOutOfStock            = errors.New("catalog: item is out of stock")
+	ErrPerPlayerLimit        = errors.New("catalog: per-player purchase limit reached")
+	ErrMissingIngredients    = errors.New("catalog: missing required crafting ingredients")
+	ErrNoSyncedSheet         = errors.New("catalog: no synced VTT character sheet found")
+	ErrUnsellableItem        = errors.New("catalog: item cannot be sold")
+	ErrInsufficientInventory = errors.New("catalog: insufficient item quantity in inventory")
 )
 
-// OrderKind distinguishes direct storefront purchases from crafting exchanges.
+// OrderKind distinguishes direct storefront purchases, crafting exchanges, and
+// item sales back to the shop.
 type OrderKind string
 
 const (
 	OrderKindPurchase OrderKind = "purchase"
 	OrderKindCraft    OrderKind = "craft"
+	OrderKindSell     OrderKind = "sell"
 )
 
 // CatalogEntry is one sorted item or recipe entry returned by pagination helpers.
@@ -235,6 +239,121 @@ func ValidateRecipeInputs(snap *vtt.SheetSnapshot, inputs []campaignpack.RecipeI
 		return fmt.Errorf("%w: %s", ErrMissingIngredients, strings.Join(missing, ", "))
 	}
 	return nil
+}
+
+// AvailableItemQuantity computes how many units of itemName are available to
+// sell or consume from snap.Inventory after subtracting any pending/dispatched
+// remove_item outbox reservations (clamped to >= 0). Item names are matched
+// case-insensitively and split stacks are summed.
+func AvailableItemQuantity(snap *vtt.SheetSnapshot, itemName string, pendingRemoved map[string]int64) int64 {
+	if snap == nil {
+		return 0
+	}
+	want := strings.ToLower(strings.TrimSpace(itemName))
+	if want == "" {
+		return 0
+	}
+	var owned int64
+	for _, it := range snap.Inventory {
+		if strings.ToLower(strings.TrimSpace(it.Name)) == want && it.Quantity > 0 {
+			owned += it.Quantity
+		}
+	}
+	for k, rem := range pendingRemoved {
+		if strings.ToLower(strings.TrimSpace(k)) == want && rem > 0 {
+			owned -= rem
+		}
+	}
+	if owned < 0 {
+		return 0
+	}
+	return owned
+}
+
+// ValidateSellInventory verifies that snap.Inventory (minus pending/dispatched
+// remove_item reservations) contains at least quantity units of itemName so a
+// player can never double-sell the same item before the VTT re-syncs.
+func ValidateSellInventory(snap *vtt.SheetSnapshot, itemName string, quantity int, pendingRemoved map[string]int64) error {
+	if snap == nil {
+		return ErrNoSyncedSheet
+	}
+	if quantity < 1 {
+		return fmt.Errorf("%w: quantity must be >= 1", ErrInsufficientInventory)
+	}
+	avail := AvailableItemQuantity(snap, itemName, pendingRemoved)
+	if avail < int64(quantity) {
+		return fmt.Errorf("%w: %s (need %d, have %d)", ErrInsufficientInventory, itemName, quantity, avail)
+	}
+	return nil
+}
+
+// SellMutationSpec carries the validated fields needed to build VTT outbox
+// mutations for an auto-approved catalog item sale.
+type SellMutationSpec struct {
+	OrderID         uuid.UUID
+	CampaignID      uuid.UUID
+	ExternalActorID string
+	UserID          string
+	ItemKey         string
+	ItemName        string
+	ItemRef         string
+	Quantity        int
+	CurrencyKey     string
+	TotalProceeds   int64
+	CorrelationID   string
+}
+
+// BuildSellMutations constructs and validates (via vtt.ValidateMutation) both
+// idempotent VTT outbox mutations for an item sale: a remove_item mutation and
+// a positive adjust_currency mutation.
+func BuildSellMutations(spec SellMutationSpec) ([]vtt.Mutation, error) {
+	if spec.Quantity < 1 {
+		return nil, fmt.Errorf("%w: sell quantity must be >= 1", ErrInsufficientInventory)
+	}
+	if spec.TotalProceeds <= 0 || strings.TrimSpace(spec.CurrencyKey) == "" {
+		return nil, ErrUnsellableItem
+	}
+	reason := fmt.Sprintf("catalog sell %s", spec.ItemKey)
+	removePayload := map[string]any{
+		"name":     spec.ItemName,
+		"quantity": spec.Quantity,
+		"reason":   reason,
+	}
+	if ref := strings.TrimSpace(spec.ItemRef); ref != "" {
+		removePayload["item_ref"] = ref
+	}
+	muts := []vtt.Mutation{
+		{
+			CampaignID:      spec.CampaignID,
+			ExternalActorID: spec.ExternalActorID,
+			DiscordUserID:   spec.UserID,
+			Kind:            vtt.MutationRemoveItem,
+			Payload:         removePayload,
+			IdempotencyKey:  fmt.Sprintf("order:%s:remove", spec.OrderID),
+			CorrelationID:   spec.CorrelationID,
+		},
+		{
+			CampaignID:      spec.CampaignID,
+			ExternalActorID: spec.ExternalActorID,
+			DiscordUserID:   spec.UserID,
+			Kind:            vtt.MutationAdjustCurrency,
+			CurrencyKey:     spec.CurrencyKey,
+			CurrencyDelta:   spec.TotalProceeds,
+			Payload: map[string]any{
+				"currency": spec.CurrencyKey,
+				"delta":    spec.TotalProceeds,
+				"reason":   reason,
+			},
+			IdempotencyKey: fmt.Sprintf("order:%s:currency", spec.OrderID),
+			CorrelationID:  spec.CorrelationID,
+		},
+	}
+	for i, m := range muts {
+		if err := vtt.ValidateMutation(m); err != nil {
+			return nil, fmt.Errorf("validate catalog sell mutation[%d] (%s): %w", i, m.Kind, err)
+		}
+	}
+	return muts, nil
 }
 
 // OrderMutationSpec carries the validated fields needed to build VTT outbox

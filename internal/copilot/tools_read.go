@@ -322,8 +322,9 @@ func (r *Registry) handleListShopCatalog(ctx context.Context, execCtx ExecContex
 	}
 
 	type itemEntry struct {
-		Key  string                       `json:"key"`
-		Spec campaignpack.CatalogItemSpec `json:"spec"`
+		Key       string                       `json:"key"`
+		Spec      campaignpack.CatalogItemSpec `json:"spec"`
+		SellPrice int                          `json:"sell_price"`
 	}
 	type recipeEntry struct {
 		Key  string                         `json:"key"`
@@ -332,7 +333,9 @@ func (r *Registry) handleListShopCatalog(ctx context.Context, execCtx ExecContex
 
 	items := make([]itemEntry, 0)
 	recipes := make([]recipeEntry, 0)
+	sellRatio := campaignpack.DefaultCatalogSellRatio
 	if pack.Catalog != nil {
+		sellRatio = pack.Catalog.EffectiveSellRatio()
 		itemKeys := make([]string, 0, len(pack.Catalog.Items))
 		for k := range pack.Catalog.Items {
 			itemKeys = append(itemKeys, k)
@@ -343,7 +346,11 @@ func (r *Registry) handleListShopCatalog(ctx context.Context, execCtx ExecContex
 			if filterCat != "" && !strings.EqualFold(strings.TrimSpace(spec.Category), filterCat) {
 				continue
 			}
-			items = append(items, itemEntry{Key: k, Spec: spec})
+			items = append(items, itemEntry{
+				Key:       k,
+				Spec:      spec,
+				SellPrice: spec.EffectiveSellPrice(sellRatio),
+			})
 		}
 
 		recipeKeys := make([]string, 0, len(pack.Catalog.Recipes))
@@ -361,8 +368,9 @@ func (r *Registry) handleListShopCatalog(ctx context.Context, execCtx ExecContex
 	}
 
 	return map[string]any{
-		"items":   items,
-		"recipes": recipes,
+		"sell_ratio": sellRatio,
+		"items":      items,
+		"recipes":    recipes,
 	}, nil
 }
 

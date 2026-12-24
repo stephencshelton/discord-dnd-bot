@@ -16,6 +16,7 @@ import (
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
 	"github.com/stephencshelton/discord-dnd-bot/internal/catalog"
+	"github.com/stephencshelton/discord-dnd-bot/internal/copilot"
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
 	"github.com/stephencshelton/discord-dnd-bot/internal/discordfmt"
 	"github.com/stephencshelton/discord-dnd-bot/internal/logging"
@@ -47,6 +48,8 @@ func (g *Gateway) handleShop(ctx context.Context, ic *ictx) error {
 		return g.handleShopBrowse(ctx, ic)
 	case "buy":
 		return g.handleShopBuy(ctx, ic)
+	case "sell":
+		return g.handleShopSell(ctx, ic)
 	case "craft":
 		return g.handleShopCraft(ctx, ic)
 	case "history":
@@ -85,6 +88,29 @@ func (g *Gateway) handleShopBuy(ctx context.Context, ic *ictx) error {
 	}
 	if auditOrder != nil {
 		g.postShopAuditNotice(pack, ic.userID(), "purchased", auditOrder)
+	}
+	return nil
+}
+
+func (g *Gateway) handleShopSell(ctx context.Context, ic *ictx) error {
+	camp, pack, errMsg, err := g.loadShopCampaign(ctx, ic.guildID())
+	if err != nil {
+		return err
+	}
+	if errMsg != "" {
+		return ic.reply(errMsg, true)
+	}
+	key := strings.TrimSpace(ic.optString("item"))
+	qty := ic.optInt("quantity")
+	if qty <= 0 {
+		qty = 1
+	}
+	embed, auditOrder := g.executeSell(ctx, camp, pack, ic.userID(), key, qty, "interaction:"+ic.interactionID())
+	if err := ic.replyEmbedEphemeral(embed); err != nil {
+		return err
+	}
+	if auditOrder != nil {
+		g.postShopAuditNotice(pack, ic.userID(), "sold", auditOrder)
 	}
 	return nil
 }
@@ -287,6 +313,76 @@ func (g *Gateway) executePurchase(ctx context.Context, camp *db.Campaign, pack *
 	}
 	balance := g.userAvailableBalanceSummary(ctx, camp.ID, userID)
 	embed := buildShopOrderEmbed(catalog.OrderKindPurchase, camp.Name, spec.Name, order, created, mode, balance, "", now)
+	if !created || mode == campaignpack.ApprovalModeDMReview {
+		return embed, nil
+	}
+	return embed, order
+}
+
+// shopSellStore is the narrow persistence interface needed by executeSellCore
+// so /shop sell behavior can be unit-tested without PostgreSQL.
+type shopSellStore interface {
+	ExecuteCatalogSell(ctx context.Context, p db.CatalogSellParams) (*db.CatalogOrder, bool, error)
+	GetProjectedCharacterSnapshotByUser(ctx context.Context, campaignID uuid.UUID, discordUserID string) (*vtt.ProjectedSnapshot, error)
+}
+
+var _ shopSellStore = (*db.Store)(nil)
+
+func (g *Gateway) executeSell(ctx context.Context, camp *db.Campaign, pack *campaignpack.Pack, userID, key string, qty int, idemKey string) (discord.Embed, *db.CatalogOrder) {
+	return executeSellCore(ctx, g.store, camp, pack, userID, key, qty, idemKey, time.Now().UTC())
+}
+
+func executeSellCore(
+	ctx context.Context,
+	store shopSellStore,
+	camp *db.Campaign,
+	pack *campaignpack.Pack,
+	userID, key string,
+	qty int,
+	idemKey string,
+	now time.Time,
+) (discord.Embed, *db.CatalogOrder) {
+	log := logging.FromContext(ctx, nil)
+	if qty <= 0 {
+		qty = 1
+	}
+	if qty > copilot.MaxShopBuyQuantity {
+		return buildShopOrderEmbed(catalog.OrderKindSell, camp.Name, "", nil, false, "", "",
+			fmt.Sprintf("Quantity %d exceeds the maximum of %d per sale.", qty, copilot.MaxShopBuyQuantity), now), nil
+	}
+	spec, ok := pack.Catalog.Items[key]
+	if !ok {
+		return buildShopOrderEmbed(catalog.OrderKindSell, camp.Name, "", nil, false, "", "",
+			"That item was not found in the campaign catalog.", now), nil
+	}
+	unitSell := spec.EffectiveSellPrice(pack.Catalog.EffectiveSellRatio())
+	if unitSell <= 0 || strings.TrimSpace(spec.CurrencyKey) == "" {
+		return buildShopOrderEmbed(catalog.OrderKindSell, camp.Name, spec.Name, nil, false, "", "",
+			fmt.Sprintf("**%s** cannot be sold to the shop.", spec.Name), now), nil
+	}
+	mode := catalog.ApprovalMode(pack)
+	order, created, err := store.ExecuteCatalogSell(ctx, db.CatalogSellParams{
+		CampaignID:     camp.ID,
+		UserID:         userID,
+		ItemKey:        key,
+		ItemName:       spec.Name,
+		ItemRef:        spec.VTTItemRef,
+		Quantity:       qty,
+		CurrencyKey:    spec.CurrencyKey,
+		UnitSellPrice:  int64(unitSell),
+		ApprovalMode:   mode,
+		IdempotencyKey: idemKey,
+		CorrelationID:  logging.CorrelationIDFromContext(ctx),
+	})
+	if err != nil {
+		log.Warn("catalog sell failed", "item_key", key, "user_id", userID, "err", err)
+		return buildShopOrderEmbed(catalog.OrderKindSell, camp.Name, spec.Name, nil, false, mode, "", formatCatalogOrderError(spec.Name, err), now), nil
+	}
+	balance := ""
+	if proj, perr := store.GetProjectedCharacterSnapshotByUser(ctx, camp.ID, userID); perr == nil && proj != nil {
+		balance = strings.TrimSpace(formatProjectedDisplayBalances(proj))
+	}
+	embed := buildShopOrderEmbed(catalog.OrderKindSell, camp.Name, spec.Name, order, created, mode, balance, "", now)
 	if !created || mode == campaignpack.ApprovalModeDMReview {
 		return embed, nil
 	}
@@ -562,6 +658,34 @@ func formatProjectedAvailableBalances(proj *vtt.ProjectedSnapshot) string {
 	return fmt.Sprintf("**%s's Available Balance:** %s%s\n", snap.Name, strings.Join(parts, " · "), suffix)
 }
 
+// formatProjectedDisplayBalances renders the character's projected display
+// balances from proj.Currencies (which includes positive pending credits such
+// as freshly queued /shop sell proceeds) along with any pending-sync badge.
+func formatProjectedDisplayBalances(proj *vtt.ProjectedSnapshot) string {
+	if proj == nil || proj.Snapshot == nil {
+		return "*No synced VTT character sheet linked to your Discord account yet.*\n"
+	}
+	snap := proj.Snapshot
+	indicator := vtt.FormatPendingSyncIndicator(proj.PendingSyncCount)
+	suffix := ""
+	if indicator != "" {
+		suffix = " · " + indicator
+	}
+	if len(proj.Currencies) == 0 {
+		return fmt.Sprintf("**Character:** %s (no currencies on synced sheet)%s\n", snap.Name, suffix)
+	}
+	keys := make([]string, 0, len(proj.Currencies))
+	for k := range proj.Currencies {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%d %s", proj.Currencies[k], k))
+	}
+	return fmt.Sprintf("**%s's Projected Balance:** %s%s\n", snap.Name, strings.Join(parts, " · "), suffix)
+}
+
 func formatEntryCosts(entry catalog.CatalogEntry) string {
 	var parts []string
 	if entry.CurrencyCost > 0 {
@@ -590,9 +714,13 @@ func buildShopOrderEmbed(
 ) discord.Embed {
 	icon := "🛒"
 	verb := "Purchase"
-	if kind == catalog.OrderKindCraft {
+	switch kind {
+	case catalog.OrderKindCraft:
 		icon = "⚒️"
 		verb = "Craft"
+	case catalog.OrderKindSell:
+		icon = "💰"
+		verb = "Sale"
 	}
 	var footer *discord.EmbedFooter
 	var footerLen int
@@ -618,6 +746,8 @@ func buildShopOrderEmbed(
 		statusBadge = "⏳ Pending DM approval (`/review-session`)"
 	} else if kind == catalog.OrderKindCraft {
 		statusBadge = "✅ Crafted — ingredients removed & queued for VTT sync"
+	} else if kind == catalog.OrderKindSell {
+		statusBadge = "✅ Sold — item removal & currency credit queued for VTT sync"
 	}
 
 	displayName := itemName
@@ -637,7 +767,11 @@ func buildShopOrderEmbed(
 			when = order.CreatedAt
 		}
 		if order.CurrencyCost > 0 {
-			costParts = append(costParts, fmt.Sprintf("%d `%s`", order.CurrencyCost, order.CurrencyKey))
+			if kind == catalog.OrderKindSell {
+				costParts = append(costParts, fmt.Sprintf("+%d %s", order.CurrencyCost, order.CurrencyKey))
+			} else {
+				costParts = append(costParts, fmt.Sprintf("%d `%s`", order.CurrencyCost, order.CurrencyKey))
+			}
 		}
 		if order.ClockCost > 0 {
 			costParts = append(costParts, fmt.Sprintf("%d `%s`", order.ClockCost, order.ClockKey))
@@ -655,7 +789,7 @@ func buildShopOrderEmbed(
 			Inline: boolPtr(true),
 		})
 	}
-	if itemKey != "" {
+	if itemKey != "" && kind != catalog.OrderKindSell {
 		fields = append(fields, discord.EmbedField{
 			Name:   "Key",
 			Value:  fmt.Sprintf("`%s`", itemKey),
@@ -663,15 +797,23 @@ func buildShopOrderEmbed(
 		})
 	}
 	if len(costParts) > 0 {
+		costFieldName := "Cost"
+		if kind == catalog.OrderKindSell {
+			costFieldName = "Credited"
+		}
 		fields = append(fields, discord.EmbedField{
-			Name:   "Cost",
+			Name:   costFieldName,
 			Value:  strings.Join(costParts, " + "),
 			Inline: boolPtr(true),
 		})
 	}
 	if strings.TrimSpace(balanceSummary) != "" {
+		balFieldName := "Remaining Balance"
+		if kind == catalog.OrderKindSell {
+			balFieldName = "Projected Balance"
+		}
 		fields = append(fields, discord.EmbedField{
-			Name:   "Remaining Balance",
+			Name:   balFieldName,
 			Value:  strings.TrimSpace(balanceSummary),
 			Inline: boolPtr(false),
 		})
@@ -707,13 +849,20 @@ func buildShopHistoryEmbed(campaignName string, orders []db.CatalogOrder) discor
 	fields := make([]discord.EmbedField, 0, len(orders))
 	for _, o := range orders {
 		icon := "🛒"
-		if o.OrderKind == catalog.OrderKindCraft {
+		switch o.OrderKind {
+		case catalog.OrderKindCraft:
 			icon = "⚒️"
+		case catalog.OrderKindSell:
+			icon = "💰"
 		}
 		name := fmt.Sprintf("%s %s (x%d)", icon, o.ItemName, o.Quantity)
 		parts := []string{shopOrderStatusBadge(o.Status), fmt.Sprintf("`%s`", o.ItemKey)}
 		if o.CurrencyCost > 0 {
-			parts = append(parts, fmt.Sprintf("%d %s", o.CurrencyCost, o.CurrencyKey))
+			if o.OrderKind == catalog.OrderKindSell {
+				parts = append(parts, fmt.Sprintf("+%d %s", o.CurrencyCost, o.CurrencyKey))
+			} else {
+				parts = append(parts, fmt.Sprintf("%d %s", o.CurrencyCost, o.CurrencyKey))
+			}
 		}
 		if o.ClockCost > 0 {
 			parts = append(parts, fmt.Sprintf("%d %s", o.ClockCost, o.ClockKey))
@@ -759,6 +908,10 @@ func formatCatalogOrderError(itemName string, err error) string {
 		return fmt.Sprintf("Could not process **%s**: you have reached the per-player limit.", itemName)
 	case errors.Is(err, catalog.ErrMissingIngredients):
 		return fmt.Sprintf("Could not craft **%s**: %s", itemName, strings.TrimPrefix(err.Error(), catalog.ErrMissingIngredients.Error()+": "))
+	case errors.Is(err, catalog.ErrUnsellableItem):
+		return fmt.Sprintf("Could not sell **%s**: this item cannot be sold to the shop.", itemName)
+	case errors.Is(err, catalog.ErrInsufficientInventory):
+		return fmt.Sprintf("Could not sell **%s**: %s", itemName, strings.TrimPrefix(err.Error(), catalog.ErrInsufficientInventory.Error()+": "))
 	case errors.Is(err, vtt.ErrInsufficientFunds):
 		return fmt.Sprintf("Could not process **%s**: insufficient available currency.", itemName)
 	case errors.Is(err, trackers.ErrInsufficientClock):

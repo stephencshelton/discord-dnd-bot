@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
+	"github.com/stephencshelton/discord-dnd-bot/internal/catalog"
 	"github.com/stephencshelton/discord-dnd-bot/internal/copilot"
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
 	"github.com/stephencshelton/discord-dnd-bot/internal/drops"
@@ -49,6 +50,7 @@ type fakeCopilotPlanStore struct {
 	}
 	createdInvites []db.EventInvite
 	catalogOrders  []db.CatalogOrderParams
+	catalogSells   []db.CatalogSellParams
 	fronts         []db.WorldFront
 	pcs            []db.PlayerCharacter
 	dropsByID      map[uuid.UUID]*db.SealedDrop
@@ -65,6 +67,7 @@ type fakeCopilotPlanStore struct {
 
 	tickErr  error
 	orderErr error
+	sellErr  error
 }
 
 func newFakeCopilotPlanStore(camp *db.Campaign, sess *db.CopilotSession, plan *db.CopilotPlan) *fakeCopilotPlanStore {
@@ -360,6 +363,23 @@ func (f *fakeCopilotPlanStore) ExecuteCatalogOrder(_ context.Context, p db.Catal
 		ItemKey:   p.ItemKey,
 		ItemName:  p.ItemName,
 		Quantity:  p.OutputQuantity,
+	}, true, nil
+}
+
+func (f *fakeCopilotPlanStore) ExecuteCatalogSell(_ context.Context, p db.CatalogSellParams) (*db.CatalogOrder, bool, error) {
+	f.catalogSells = append(f.catalogSells, p)
+	if f.sellErr != nil {
+		return nil, false, f.sellErr
+	}
+	return &db.CatalogOrder{
+		ID:           uuid.New(),
+		OrderKind:    catalog.OrderKindSell,
+		ItemKey:      p.ItemKey,
+		ItemName:     p.ItemName,
+		Quantity:     p.Quantity,
+		CurrencyKey:  p.CurrencyKey,
+		CurrencyCost: p.UnitSellPrice * int64(p.Quantity),
+		Status:       "completed",
 	}, true, nil
 }
 
@@ -1083,5 +1103,104 @@ func TestCopilotPlanManageVTTTokenEphemeralSecretDelivery(t *testing.T) {
 	}
 	if !strings.Contains(res.cardEmbed.Description, "Revoked VTT bridge token `"+revokeTokenID.String()+"`") {
 		t.Errorf("public receipt missing expected revoke line:\n%s", res.cardEmbed.Description)
+	}
+}
+
+// TestApproveCopilotPlanShopSell verifies Player Copilot approval of shop_sell
+// invokes ExecuteCatalogSell with the effective sell price, emits a clean human
+// receipt without raw item slugs, and surfaces insufficient inventory errors.
+func TestApproveCopilotPlanShopSell(t *testing.T) {
+	campID := uuid.New()
+	sessID := uuid.New()
+	planID := uuid.New()
+	pack := &campaignpack.Pack{
+		Version: campaignpack.SupportedVersion,
+		Modules: map[string]bool{"catalog": true},
+		Catalog: &campaignpack.CatalogSpec{
+			Items: map[string]campaignpack.CatalogItemSpec{
+				"healing_potion": {
+					Name:        "Healing Potion",
+					Price:       50,
+					CurrencyKey: "gold",
+					VTTItemRef:  "item.healing_potion",
+				},
+			},
+		},
+	}
+	raw, err := pack.Marshal()
+	if err != nil {
+		t.Fatalf("pack.Marshal: %v", err)
+	}
+	camp := &db.Campaign{ID: campID, Name: "Kyonin", Config: raw}
+	sess := &db.CopilotSession{ID: sessID, CampaignID: campID, GuildID: "guild-1", ChannelID: "thread-p1", UserID: "player-1", Role: db.CopilotRolePlayer}
+	plan := &db.CopilotPlan{
+		ID:          planID,
+		SessionID:   sessID,
+		CampaignID:  campID,
+		GuildID:     "guild-1",
+		ActorUserID: "player-1",
+		Role:        db.CopilotRolePlayer,
+		Summary:     "Sell spare Healing Potions",
+		Actions: mustMarshalActions(t, []copilot.PlanAction{
+			{Kind: copilot.ActionShopSell, Params: json.RawMessage(`{"item_key":"healing_potion","quantity":2}`)},
+		}),
+		Status:    db.CopilotPlanStatusPending,
+		ExpiresAt: time.Date(2026, 6, 1, 12, 15, 0, 0, time.UTC),
+	}
+	st := newFakeCopilotPlanStore(camp, sess, plan)
+	var auditVerb string
+	deps := copilotPlanDeps{
+		store: st,
+		now:   func() time.Time { return st.now },
+		postShopAudit: func(_ *campaignpack.Pack, _ string, verb string, _ *db.CatalogOrder) {
+			auditVerb = verb
+		},
+	}
+
+	res := approveCopilotPlanCore(context.Background(), deps, copilotPlanClickReq{
+		PlanID: planID, ActorUserID: "player-1", ChannelID: "thread-p1", GuildID: "guild-1",
+	})
+	if res.ephemeralErr != "" || res.cardEmbed == nil || res.cardEmbed.Color != colorGreen {
+		t.Fatalf("shop_sell approve failed: %+v", res)
+	}
+	if len(st.catalogSells) != 1 {
+		t.Fatalf("catalogSells count = %d, want 1", len(st.catalogSells))
+	}
+	got := st.catalogSells[0]
+	if got.ItemKey != "healing_potion" || got.Quantity != 2 || got.UnitSellPrice != 25 || got.CurrencyKey != "gold" {
+		t.Errorf("ExecuteCatalogSell params = %+v", got)
+	}
+	if auditVerb != "sold" {
+		t.Errorf("auditVerb = %q, want sold", auditVerb)
+	}
+	if !strings.Contains(res.cardEmbed.Description, "Sold 2× **Healing Potion** for **50 gold**") {
+		t.Errorf("receipt missing expected line:\n%s", res.cardEmbed.Description)
+	}
+	if strings.Contains(res.cardEmbed.Description, "healing_potion") {
+		t.Errorf("receipt must not expose raw item slug:\n%s", res.cardEmbed.Description)
+	}
+
+	// Failure path: insufficient inventory surfaces cleanly.
+	planID2 := uuid.New()
+	st.plans[planID2] = &db.CopilotPlan{
+		ID:          planID2,
+		SessionID:   sessID,
+		CampaignID:  campID,
+		GuildID:     "guild-1",
+		ActorUserID: "player-1",
+		Role:        db.CopilotRolePlayer,
+		Summary:     "Sell missing potion",
+		Actions: mustMarshalActions(t, []copilot.PlanAction{
+			{Kind: copilot.ActionShopSell, Params: json.RawMessage(`{"item_key":"healing_potion","quantity":2}`)},
+		}),
+		Status:    db.CopilotPlanStatusPending,
+		ExpiresAt: time.Date(2026, 6, 1, 12, 15, 0, 0, time.UTC),
+	}
+	st.sellErr = catalog.ErrInsufficientInventory
+	failRes := approveCopilotPlanCore(context.Background(), deps, copilotPlanClickReq{
+		PlanID: planID2, ActorUserID: "player-1", ChannelID: "thread-p1", GuildID: "guild-1",
+	})
+	if failRes.cardEmbed == nil || failRes.cardEmbed.Color != colorCrimson {
+		t.Fatalf("expected crimson failure embed, got: %+v", failRes)
 	}
 }

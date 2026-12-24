@@ -47,9 +47,10 @@ const (
 // successfully invokes propose_plan during a copilot turn, so the worker can
 // attach an interactive Action Plan Card to its Discord postback.
 type stagedCopilotPlan struct {
-	ID      uuid.UUID
-	Summary string
-	Actions []copilot.PlanAction
+	ID           uuid.UUID
+	Summary      string
+	Actions      []copilot.PlanAction
+	StepPreviews []string
 }
 
 // copilotStore is the narrow persistence interface needed by handleCopilotTurn.
@@ -116,7 +117,14 @@ func buildCopilotPlanCard(plan stagedCopilotPlan) (discord.Embed, []discord.Layo
 			b.WriteString("\n\n")
 		}
 		for i, act := range plan.Actions {
-			fmt.Fprintf(&b, "%d. %s\n", i+1, copilot.FormatActionStep(act))
+			step := ""
+			if i < len(plan.StepPreviews) {
+				step = strings.TrimSpace(plan.StepPreviews[i])
+			}
+			if step == "" {
+				step = copilot.FormatActionStep(act)
+			}
+			fmt.Fprintf(&b, "%d. %s\n", i+1, step)
 		}
 	}
 	desc := discordfmt.Truncate(strings.TrimSpace(b.String()), discordfmt.EmbedDescriptionLimit)
@@ -139,8 +147,9 @@ func buildCopilotPlanCard(plan stagedCopilotPlan) (discord.Embed, []discord.Layo
 
 func parseStagedPlanFromToolCall(argsJSON, resultJSON string) (stagedCopilotPlan, bool) {
 	var res struct {
-		PlanID  uuid.UUID `json:"plan_id"`
-		Summary string    `json:"summary"`
+		PlanID       uuid.UUID `json:"plan_id"`
+		Summary      string    `json:"summary"`
+		StepPreviews []string  `json:"step_previews"`
 	}
 	if err := json.Unmarshal([]byte(resultJSON), &res); err != nil || res.PlanID == uuid.Nil {
 		return stagedCopilotPlan{}, false
@@ -155,9 +164,10 @@ func parseStagedPlanFromToolCall(argsJSON, resultJSON string) (stagedCopilotPlan
 		summary = strings.TrimSpace(args.Summary)
 	}
 	return stagedCopilotPlan{
-		ID:      res.PlanID,
-		Summary: summary,
-		Actions: args.Actions,
+		ID:           res.PlanID,
+		Summary:      summary,
+		Actions:      args.Actions,
+		StepPreviews: res.StepPreviews,
 	}, true
 }
 

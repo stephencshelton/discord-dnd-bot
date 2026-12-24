@@ -1,11 +1,14 @@
 package gateway
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/google/uuid"
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
 	"github.com/stephencshelton/discord-dnd-bot/internal/catalog"
@@ -181,5 +184,139 @@ func TestBuildShopOrderAndHistoryEmbeds(t *testing.T) {
 	assertEmbedWithinDiscordLimits(t, histEmbed)
 	if len(histEmbed.Fields) == 0 || !strings.Contains(histEmbed.Fields[0].Value, wantTS) || !strings.Contains(histEmbed.Fields[0].Value, "⏳") {
 		t.Errorf("history embed first field missing timestamp or status badge: %+v", histEmbed.Fields[0])
+	}
+}
+
+type fakeShopSellStore struct {
+	calls []db.CatalogSellParams
+	err   error
+	proj  *vtt.ProjectedSnapshot
+}
+
+func (f *fakeShopSellStore) ExecuteCatalogSell(_ context.Context, p db.CatalogSellParams) (*db.CatalogOrder, bool, error) {
+	f.calls = append(f.calls, p)
+	if f.err != nil {
+		return nil, false, f.err
+	}
+	return &db.CatalogOrder{
+		ID:           uuid.New(),
+		CampaignID:   p.CampaignID,
+		UserID:       p.UserID,
+		OrderKind:    catalog.OrderKindSell,
+		ItemKey:      p.ItemKey,
+		ItemName:     p.ItemName,
+		Quantity:     p.Quantity,
+		CurrencyKey:  p.CurrencyKey,
+		CurrencyCost: p.UnitSellPrice * int64(p.Quantity),
+		Status:       "completed",
+		CreatedAt:    time.Date(2026, 4, 2, 19, 30, 0, 0, time.UTC),
+	}, true, nil
+}
+
+func (f *fakeShopSellStore) GetProjectedCharacterSnapshotByUser(_ context.Context, _ uuid.UUID, _ string) (*vtt.ProjectedSnapshot, error) {
+	return f.proj, nil
+}
+
+// TestExecuteSellCoreHappyPathAndRejections verifies /shop sell executes atomic
+// sales with a clean human-readable receipt (no raw item slugs, showing credited
+// proceeds and updated projected balance), and rejects unsellable items and
+// insufficient inventory cleanly.
+func TestExecuteSellCoreHappyPathAndRejections(t *testing.T) {
+	zero := 0
+	camp := &db.Campaign{ID: uuid.New(), Name: "Kyonin"}
+	pack := &campaignpack.Pack{
+		Version: campaignpack.SupportedVersion,
+		Modules: map[string]bool{"catalog": true},
+		Catalog: &campaignpack.CatalogSpec{
+			Items: map[string]campaignpack.CatalogItemSpec{
+				"healing_potion": {Name: "Healing Potion", Price: 50, CurrencyKey: "gold", VTTItemRef: "item.healing_potion"},
+				"cursed_relic":   {Name: "Cursed Relic", Price: 100, SellPrice: &zero, CurrencyKey: "gold", VTTItemRef: "item.cursed_relic"},
+			},
+		},
+	}
+	ts := time.Date(2026, 4, 2, 19, 30, 0, 0, time.UTC)
+
+	// Happy path: sell 2 Healing Potions -> +50 gold, projected balance 150 gold.
+	snap := &vtt.SheetSnapshot{
+		Name:       "Throck",
+		Currencies: map[string]int64{"gold": 100},
+		Inventory:  []vtt.InventoryItem{{Name: "Healing Potion", Quantity: 3}},
+	}
+	proj := vtt.ProjectSnapshot(snap, []vtt.Mutation{
+		{Kind: vtt.MutationRemoveItem, Status: vtt.StatusPending, Payload: map[string]any{"name": "Healing Potion", "quantity": 2}},
+		{Kind: vtt.MutationAdjustCurrency, Status: vtt.StatusPending, CurrencyKey: "gold", CurrencyDelta: 50},
+	})
+	st := &fakeShopSellStore{proj: proj}
+	embed, audit := executeSellCore(context.Background(), st, camp, pack, "u-1", "healing_potion", 2, "idem-1", ts)
+	if audit == nil || embed.Color != colorAmber {
+		t.Fatalf("happy path failed: audit=%v embed=%+v", audit, embed)
+	}
+	assertEmbedWithinDiscordLimits(t, embed)
+	var joined strings.Builder
+	joined.WriteString(embed.Title + "\n")
+	for _, f := range embed.Fields {
+		joined.WriteString(f.Name + ":" + f.Value + "\n")
+	}
+	for _, want := range []string{"Healing Potion (x2)", "+50 gold", "150 gold"} {
+		if !strings.Contains(joined.String(), want) {
+			t.Errorf("sell receipt missing %q:\n%s", want, joined.String())
+		}
+	}
+	if strings.Contains(joined.String(), "healing_potion") {
+		t.Errorf("sell receipt must not expose raw slug:\n%s", joined.String())
+	}
+
+	// Unsellable item (sell_price: 0) rejected before touching store.
+	st2 := &fakeShopSellStore{}
+	unsellEmbed, unsellAudit := executeSellCore(context.Background(), st2, camp, pack, "u-1", "cursed_relic", 1, "idem-2", ts)
+	if unsellAudit != nil || unsellEmbed.Color != colorCrimson || len(st2.calls) != 0 {
+		t.Fatalf("unsellable item should be rejected before store call: audit=%v calls=%d embed=%+v", unsellAudit, len(st2.calls), unsellEmbed)
+	}
+	if !strings.Contains(unsellEmbed.Description, "cannot be sold") {
+		t.Errorf("unsellable error description = %q", unsellEmbed.Description)
+	}
+
+	// Insufficient inventory rejected with clear error.
+	st3 := &fakeShopSellStore{err: fmt.Errorf("%w: Healing Potion (need 5, have 1)", catalog.ErrInsufficientInventory)}
+	shortEmbed, shortAudit := executeSellCore(context.Background(), st3, camp, pack, "u-1", "healing_potion", 5, "idem-3", ts)
+	if shortAudit != nil || shortEmbed.Color != colorCrimson {
+		t.Fatalf("insufficient inventory should return crimson error embed: %+v", shortEmbed)
+	}
+	if !strings.Contains(shortEmbed.Description, "need 5, have 1") {
+		t.Errorf("insufficient inventory error description = %q", shortEmbed.Description)
+	}
+}
+
+// TestShopSellAutocompletePrioritizesOwnedItems verifies /shop sell item
+// autocomplete lists owned sellable items first, falls back to unowned sellable
+// items, excludes unsellable items, omits raw slugs from labels, and emits
+// canonical catalog keys in Value.
+func TestShopSellAutocompletePrioritizesOwnedItems(t *testing.T) {
+	zero := 0
+	pack := &campaignpack.Pack{
+		Version: campaignpack.SupportedVersion,
+		Catalog: &campaignpack.CatalogSpec{
+			Items: map[string]campaignpack.CatalogItemSpec{
+				"rope":           {Name: "Hemp Rope", Price: 10, CurrencyKey: "gold", VTTItemRef: "item.rope"},
+				"healing_potion": {Name: "Healing Potion", Price: 50, CurrencyKey: "gold", VTTItemRef: "item.potion"},
+				"cursed_relic":   {Name: "Cursed Relic", Price: 100, SellPrice: &zero, CurrencyKey: "gold", VTTItemRef: "item.relic"},
+			},
+		},
+	}
+	proj := vtt.ProjectSnapshot(&vtt.SheetSnapshot{
+		Name:      "Throck",
+		Inventory: []vtt.InventoryItem{{Name: "Hemp Rope", Quantity: 2}},
+	}, nil)
+
+	got := shopSellAutocompleteCandidates(pack, proj)
+	if len(got) != 2 {
+		t.Fatalf("shopSellAutocompleteCandidates len = %d, want 2 (unsellable excluded): %+v", len(got), got)
+	}
+	// Owned item ("Hemp Rope") comes before unowned ("Healing Potion") despite alphabetical order.
+	if got[0].Value != "rope" || !strings.Contains(got[0].Name, "own 2") || strings.Contains(got[0].Name, "(rope)") {
+		t.Errorf("first candidate = %+v, want owned Hemp Rope without raw slug", got[0])
+	}
+	if got[1].Value != "healing_potion" || strings.Contains(got[1].Name, "healing_potion") {
+		t.Errorf("second candidate = %+v, want unowned Healing Potion without raw slug", got[1])
 	}
 }

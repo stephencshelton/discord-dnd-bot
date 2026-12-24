@@ -911,3 +911,115 @@ func TestPersonaAppearanceValidation(t *testing.T) {
 		t.Errorf("error = %q, want mention of appearance", err.Error())
 	}
 }
+
+// TestCatalogSellPriceAndRatio verifies optional catalog sell_ratio and
+// per-item sell_price validation, EffectiveSellPrice flooring and overrides
+// (including explicit 0 = unsellable), and backward compatibility.
+func TestCatalogSellPriceAndRatio(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+	floatPtr := func(v float64) *float64 { return &v }
+
+	// Default 50% ratio when sell_ratio is omitted.
+	pack, err := Parse([]byte(`{
+		"catalog": {
+			"items": {
+				"potion":  {"name": "Healing Potion", "price": 50, "currency_key": "gold", "vtt_item_ref": "item.potion"},
+				"torch":   {"name": "Torch", "price": 1, "currency_key": "gold", "vtt_item_ref": "item.torch"},
+				"relic":   {"name": "Cursed Relic", "price": 100, "sell_price": 0, "currency_key": "gold", "vtt_item_ref": "item.relic"},
+				"gem":     {"name": "Ruby", "price": 100, "sell_price": 90, "currency_key": "gold", "vtt_item_ref": "item.gem"},
+				"freebie": {"name": "Token", "price": 0, "vtt_item_ref": "item.token"}
+			}
+		}
+	}`))
+	if err != nil {
+		t.Fatalf("Parse valid catalog sell config failed: %v", err)
+	}
+	if got := pack.Catalog.EffectiveSellRatio(); got != DefaultCatalogSellRatio {
+		t.Fatalf("EffectiveSellRatio() = %v, want %v", got, DefaultCatalogSellRatio)
+	}
+	ratio := pack.Catalog.EffectiveSellRatio()
+	if got := pack.Catalog.Items["potion"].EffectiveSellPrice(ratio); got != 25 {
+		t.Errorf("potion EffectiveSellPrice = %d, want 25", got)
+	}
+	// floor(1 * 0.5) = 0 -> unsellable.
+	if got := pack.Catalog.Items["torch"].EffectiveSellPrice(ratio); got != 0 {
+		t.Errorf("torch EffectiveSellPrice = %d, want 0", got)
+	}
+	// Explicit sell_price: 0 overrides ratio -> unsellable.
+	if got := pack.Catalog.Items["relic"].EffectiveSellPrice(ratio); got != 0 {
+		t.Errorf("relic EffectiveSellPrice = %d, want 0", got)
+	}
+	// Explicit sell_price: 90 overrides ratio.
+	if got := pack.Catalog.Items["gem"].EffectiveSellPrice(ratio); got != 90 {
+		t.Errorf("gem EffectiveSellPrice = %d, want 90", got)
+	}
+	// Price 0 with no sell_price -> 0.
+	if got := pack.Catalog.Items["freebie"].EffectiveSellPrice(ratio); got != 0 {
+		t.Errorf("freebie EffectiveSellPrice = %d, want 0", got)
+	}
+	// Negative ratio passed directly falls back to DefaultCatalogSellRatio.
+	if got := pack.Catalog.Items["potion"].EffectiveSellPrice(-1); got != 25 {
+		t.Errorf("potion EffectiveSellPrice(-1) = %d, want 25", got)
+	}
+
+	// Custom sell_ratio (0.75) and explicit sell_ratio: 0.
+	custom := &CatalogSpec{
+		SellRatio: floatPtr(0.75),
+		Items: map[string]CatalogItemSpec{
+			"sword": {Name: "Longsword", Price: 15, CurrencyKey: "gold", VTTItemRef: "item.sword"},
+		},
+	}
+	// floor(15 * 0.75) = floor(11.25) = 11.
+	if got := custom.Items["sword"].EffectiveSellPrice(custom.EffectiveSellRatio()); got != 11 {
+		t.Errorf("custom ratio EffectiveSellPrice = %d, want 11", got)
+	}
+	zeroRatio := &CatalogSpec{
+		SellRatio: floatPtr(0),
+		Items: map[string]CatalogItemSpec{
+			"sword": {Name: "Longsword", Price: 15, CurrencyKey: "gold", VTTItemRef: "item.sword"},
+			"gem":   {Name: "Ruby", Price: 100, SellPrice: intPtr(80), CurrencyKey: "gold", VTTItemRef: "item.gem"},
+		},
+	}
+	if got := zeroRatio.Items["sword"].EffectiveSellPrice(zeroRatio.EffectiveSellRatio()); got != 0 {
+		t.Errorf("zero ratio sword EffectiveSellPrice = %d, want 0", got)
+	}
+	if got := zeroRatio.Items["gem"].EffectiveSellPrice(zeroRatio.EffectiveSellRatio()); got != 80 {
+		t.Errorf("zero ratio explicit gem EffectiveSellPrice = %d, want 80", got)
+	}
+
+	// Invalid configs rejected.
+	invalidCases := []struct {
+		name    string
+		jsonStr string
+		wantErr string
+	}{
+		{
+			name:    "sell_ratio negative",
+			jsonStr: `{"catalog":{"sell_ratio":-0.1}}`,
+			wantErr: "sell_ratio",
+		},
+		{
+			name:    "sell_ratio > 1",
+			jsonStr: `{"catalog":{"sell_ratio":1.25}}`,
+			wantErr: "sell_ratio",
+		},
+		{
+			name:    "negative sell_price",
+			jsonStr: `{"catalog":{"items":{"x":{"name":"X","price":10,"sell_price":-5,"currency_key":"gold","vtt_item_ref":"item.x"}}}}`,
+			wantErr: "sell_price",
+		},
+		{
+			name:    "positive sell_price without currency_key",
+			jsonStr: `{"catalog":{"items":{"x":{"name":"X","sell_price":5,"vtt_item_ref":"item.x"}}}}`,
+			wantErr: "currency_key",
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse([]byte(tc.jsonStr))
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Parse(%s) err = %v, want substring %q", tc.name, err, tc.wantErr)
+			}
+		})
+	}
+}

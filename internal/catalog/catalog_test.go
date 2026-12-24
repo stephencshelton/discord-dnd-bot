@@ -171,3 +171,86 @@ func TestApprovalModeDefaultsToAuto(t *testing.T) {
 		t.Fatalf("overridden catalog approval mode = %q, want dm_review", got)
 	}
 }
+
+// TestValidateSellInventoryAntiDoubleSell verifies that selling accounts for
+// split stacks, case-insensitive names, and subtracts pending/dispatched
+// remove_item reservations so a player can never double-sell before VTT sync.
+func TestValidateSellInventoryAntiDoubleSell(t *testing.T) {
+	if err := ValidateSellInventory(nil, "Healing Potion", 1, nil); !errors.Is(err, ErrNoSyncedSheet) {
+		t.Fatalf("nil snapshot err = %v, want ErrNoSyncedSheet", err)
+	}
+
+	snap := &vtt.SheetSnapshot{
+		Name: "Grog",
+		Inventory: []vtt.InventoryItem{
+			{Name: "healing potion", Quantity: 2},
+			{Name: "Healing Potion", Quantity: 1},
+		},
+	}
+	// Total synced = 3; selling 3 with no pending removals succeeds.
+	if err := ValidateSellInventory(snap, "Healing Potion", 3, nil); err != nil {
+		t.Fatalf("selling 3 of 3 rejected: %v", err)
+	}
+	// With 2 already pending remove_item, only 1 remains -> selling 2 MUST fail.
+	pending := map[string]int64{"healing potion": 2}
+	if err := ValidateSellInventory(snap, "Healing Potion", 2, pending); !errors.Is(err, ErrInsufficientInventory) {
+		t.Fatalf("anti-double-sell err = %v, want ErrInsufficientInventory", err)
+	}
+	// Selling the remaining 1 succeeds.
+	if err := ValidateSellInventory(snap, "Healing Potion", 1, pending); err != nil {
+		t.Fatalf("selling remaining 1 rejected: %v", err)
+	}
+}
+
+// TestBuildSellMutationsPassesVTTValidation verifies BuildSellMutations emits
+// both a remove_item mutation (with name, item_ref, quantity) and a positive
+// adjust_currency mutation with deterministic idempotency keys, and rejects
+// unsellable/non-positive specs.
+func TestBuildSellMutationsPassesVTTValidation(t *testing.T) {
+	orderID := uuid.New()
+	muts, err := BuildSellMutations(SellMutationSpec{
+		OrderID:         orderID,
+		CampaignID:      uuid.New(),
+		ExternalActorID: "actor-1",
+		UserID:          "user-1",
+		ItemKey:         "healing_potion",
+		ItemName:        "Healing Potion",
+		ItemRef:         "item.healing_potion",
+		Quantity:        2,
+		CurrencyKey:     "gold",
+		TotalProceeds:   50,
+		CorrelationID:   "corr-1",
+	})
+	if err != nil {
+		t.Fatalf("BuildSellMutations unexpected error: %v", err)
+	}
+	if len(muts) != 2 {
+		t.Fatalf("len(muts) = %d, want 2 (remove_item + adjust_currency)", len(muts))
+	}
+	if muts[0].Kind != vtt.MutationRemoveItem || muts[0].Payload["name"] != "Healing Potion" || muts[0].Payload["item_ref"] != "item.healing_potion" || muts[0].Payload["quantity"] != 2 {
+		t.Errorf("remove_item mutation mismatch: %+v", muts[0])
+	}
+	if muts[1].Kind != vtt.MutationAdjustCurrency || muts[1].CurrencyKey != "gold" || muts[1].CurrencyDelta != 50 {
+		t.Errorf("adjust_currency mutation mismatch: %+v", muts[1])
+	}
+	if muts[0].IdempotencyKey == muts[1].IdempotencyKey {
+		t.Errorf("sell mutation idempotency keys collided: %q", muts[0].IdempotencyKey)
+	}
+	for i, m := range muts {
+		if err := vtt.ValidateMutation(m); err != nil {
+			t.Errorf("muts[%d] failed vtt.ValidateMutation: %v", i, err)
+		}
+	}
+
+	// Non-positive proceeds rejected as ErrUnsellableItem.
+	if _, err := BuildSellMutations(SellMutationSpec{
+		OrderID:         orderID,
+		ExternalActorID: "actor-1",
+		ItemName:        "Cursed Relic",
+		Quantity:        1,
+		CurrencyKey:     "gold",
+		TotalProceeds:   0,
+	}); !errors.Is(err, ErrUnsellableItem) {
+		t.Fatalf("zero proceeds err = %v, want ErrUnsellableItem", err)
+	}
+}

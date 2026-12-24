@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -87,6 +88,11 @@ const (
 	// MaxCatalogCategoryLen bounds item/recipe category labels used in Discord
 	// filters and embed headings.
 	MaxCatalogCategoryLen = 64
+
+	// DefaultCatalogSellRatio is the default resale value multiplier (50% of
+	// buy price, floored) when CatalogSpec.SellRatio is omitted, matching
+	// standard tabletop RPG resale conventions (5e/PF2e/DCC).
+	DefaultCatalogSellRatio = 0.5
 
 	// MaxFronts caps the number of off-screen fronts/groups declared in one
 	// campaign pack so scheduled ticks and Discord summaries stay bounded.
@@ -359,6 +365,7 @@ type CatalogItemSpec struct {
 	Description    string `json:"description,omitempty"`
 	CurrencyKey    string `json:"currency_key,omitempty"`
 	Price          int64  `json:"price,omitempty"`
+	SellPrice      *int   `json:"sell_price,omitempty"`
 	ClockKey       string `json:"clock_key,omitempty"`
 	ClockCost      int64  `json:"clock_cost,omitempty"`
 	StockLimit     int    `json:"stock_limit,omitempty"`
@@ -373,6 +380,35 @@ func (i CatalogItemSpec) EffectiveQuantity() int {
 		return i.Quantity
 	}
 	return 1
+}
+
+// EffectiveSellPrice returns the unit resale value for this item. An explicit
+// SellPrice always wins (with 0 marking the item unsellable). Otherwise, when
+// Price > 0, it returns floor(Price * sellRatio), falling back to
+// DefaultCatalogSellRatio when sellRatio is negative (unset). Returns 0 when
+// the resulting value is non-positive (item cannot be sold).
+func (i CatalogItemSpec) EffectiveSellPrice(sellRatio float64) int {
+	if i.SellPrice != nil {
+		if *i.SellPrice <= 0 {
+			return 0
+		}
+		return *i.SellPrice
+	}
+	if i.Price <= 0 {
+		return 0
+	}
+	ratio := sellRatio
+	if math.IsNaN(ratio) || math.IsInf(ratio, 0) {
+		return 0
+	}
+	if ratio < 0 {
+		ratio = DefaultCatalogSellRatio
+	}
+	val := int(math.Floor(float64(i.Price) * ratio))
+	if val <= 0 {
+		return 0
+	}
+	return val
 }
 
 // RecipeInputSpec declares one required VTT inventory item for a crafting recipe.
@@ -411,8 +447,19 @@ func (r CatalogRecipeSpec) EffectiveOutputQuantity() int {
 // CatalogSpec groups optional storefront items and crafting recipes for a
 // campaign pack.
 type CatalogSpec struct {
-	Items   map[string]CatalogItemSpec   `json:"items,omitempty"`
-	Recipes map[string]CatalogRecipeSpec `json:"recipes,omitempty"`
+	SellRatio *float64                     `json:"sell_ratio,omitempty"`
+	Items     map[string]CatalogItemSpec   `json:"items,omitempty"`
+	Recipes   map[string]CatalogRecipeSpec `json:"recipes,omitempty"`
+}
+
+// EffectiveSellRatio returns the catalog's configured resale multiplier,
+// defaulting to DefaultCatalogSellRatio (0.5) when SellRatio is omitted.
+// An explicit 0.0 disables default resale for items without an explicit SellPrice.
+func (c *CatalogSpec) EffectiveSellRatio() float64 {
+	if c == nil || c.SellRatio == nil {
+		return DefaultCatalogSellRatio
+	}
+	return *c.SellRatio
 }
 
 // FrontTriggerKind identifies when a front's conditional trigger rule fires.
@@ -998,6 +1045,12 @@ func validateInviteRoll(ir *InviteRollSpec) error {
 }
 
 func validateCatalog(p *Pack, c *CatalogSpec) error {
+	if c.SellRatio != nil {
+		r := *c.SellRatio
+		if math.IsNaN(r) || math.IsInf(r, 0) || r < 0 || r > 1 {
+			return fmt.Errorf("catalog: sell_ratio must be between 0 and 1 (got %v)", r)
+		}
+	}
 	if len(c.Items) > MaxCatalogItems {
 		return fmt.Errorf("too many catalog items (%d > %d)", len(c.Items), MaxCatalogItems)
 	}
@@ -1021,8 +1074,11 @@ func validateCatalog(p *Pack, c *CatalogSpec) error {
 		if it.Price < 0 {
 			return fmt.Errorf("catalog item %q: price must be >= 0 (got %d)", k, it.Price)
 		}
-		if it.Price > 0 && strings.TrimSpace(it.CurrencyKey) == "" {
-			return fmt.Errorf("catalog item %q: currency_key is required when price > 0", k)
+		if it.SellPrice != nil && *it.SellPrice < 0 {
+			return fmt.Errorf("catalog item %q: sell_price must be >= 0 (got %d)", k, *it.SellPrice)
+		}
+		if (it.Price > 0 || (it.SellPrice != nil && *it.SellPrice > 0)) && strings.TrimSpace(it.CurrencyKey) == "" {
+			return fmt.Errorf("catalog item %q: currency_key is required when price or sell_price > 0", k)
 		}
 		if it.CurrencyKey != "" {
 			if err := validateKey("catalog item currency", it.CurrencyKey); err != nil {

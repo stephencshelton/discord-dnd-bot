@@ -24,6 +24,7 @@ import (
 	"github.com/stephencshelton/discord-dnd-bot/internal/metrics"
 	"github.com/stephencshelton/discord-dnd-bot/internal/proposals"
 	"github.com/stephencshelton/discord-dnd-bot/internal/trackers"
+	"github.com/stephencshelton/discord-dnd-bot/internal/vtt"
 )
 
 // handleRemind manages the per-campaign weekly reminder.
@@ -415,8 +416,19 @@ func (g *Gateway) handleAutocomplete(e *events.AutocompleteInteractionCreate) {
 		}
 
 	case "shop":
-		if pack := g.autocompleteActivePack(ctx, guildID, userID); pack != nil {
-			candidates = shopAutocompleteCandidates(pack, focused.Name, data.String("tab"))
+		if camp := g.autocompleteActiveCampaign(ctx, guildID, userID); camp != nil {
+			if pack, err := campaignpack.Parse(camp.Config); err == nil {
+				sub := ""
+				if data.SubCommandName != nil {
+					sub = *data.SubCommandName
+				}
+				if sub == "sell" && focused.Name == "item" {
+					proj, _ := g.store.GetProjectedCharacterSnapshotByUser(ctx, camp.ID, userID)
+					candidates = shopSellAutocompleteCandidates(pack, proj)
+				} else {
+					candidates = shopAutocompleteCandidates(pack, focused.Name, data.String("tab"))
+				}
+			}
 		}
 
 	case "event":
@@ -587,6 +599,73 @@ func shopAutocompleteCandidates(pack *campaignpack.Pack, focusedName, tab string
 	default:
 		return nil
 	}
+}
+
+// shopSellAutocompleteCandidates builds human-readable autocomplete options for
+// /shop sell item: sellable catalog items currently in the player's projected
+// inventory come first, followed by all other sellable catalog items. Names
+// omit raw item slugs while Value carries the canonical catalog key.
+func shopSellAutocompleteCandidates(pack *campaignpack.Pack, proj *vtt.ProjectedSnapshot) []autocompleteCandidate {
+	if pack == nil || pack.Catalog == nil || len(pack.Catalog.Items) == 0 {
+		return nil
+	}
+	sellRatio := pack.Catalog.EffectiveSellRatio()
+
+	ownedQty := make(map[string]int64)
+	if proj != nil {
+		for _, it := range proj.Inventory {
+			key := strings.ToLower(strings.TrimSpace(it.Name))
+			if key != "" && it.Quantity > 0 {
+				ownedQty[key] += it.Quantity
+			}
+		}
+	}
+
+	type sellOption struct {
+		key      string
+		itemName string
+		label    string
+		owned    bool
+	}
+	opts := make([]sellOption, 0, len(pack.Catalog.Items))
+	for k, spec := range pack.Catalog.Items {
+		unitSell := spec.EffectiveSellPrice(sellRatio)
+		if unitSell <= 0 || strings.TrimSpace(spec.CurrencyKey) == "" {
+			continue
+		}
+		displayName := strings.TrimSpace(spec.Name)
+		if displayName == "" {
+			displayName = k
+		}
+		qty := ownedQty[strings.ToLower(displayName)]
+		label := fmt.Sprintf("%s — %d %s", displayName, unitSell, spec.CurrencyKey)
+		if qty > 0 {
+			label = fmt.Sprintf("%s — %d %s (own %d)", displayName, unitSell, spec.CurrencyKey, qty)
+		}
+		opts = append(opts, sellOption{
+			key:      k,
+			itemName: displayName,
+			label:    label,
+			owned:    qty > 0,
+		})
+	}
+	slices.SortFunc(opts, func(a, b sellOption) int {
+		if a.owned != b.owned {
+			if a.owned {
+				return -1
+			}
+			return 1
+		}
+		if c := strings.Compare(strings.ToLower(a.itemName), strings.ToLower(b.itemName)); c != 0 {
+			return c
+		}
+		return strings.Compare(a.key, b.key)
+	})
+	out := make([]autocompleteCandidate, 0, len(opts))
+	for _, opt := range opts {
+		out = append(out, autocompleteCandidate{Name: opt.label, Value: opt.key})
+	}
+	return out
 }
 
 func eventTypeAutocompleteCandidates(pack *campaignpack.Pack, includeDMOnly bool) []autocompleteCandidate {
