@@ -6,6 +6,7 @@ import (
 	"context"
 	"embed"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"sort"
 	"strconv"
@@ -95,16 +96,84 @@ func (d *DB) ReportPoolStats(ctx context.Context, log *slog.Logger, every time.D
 	}
 }
 
-// Migrate applies all embedded .sql migrations in lexical order. Each file
-// must be idempotent (CREATE TABLE IF NOT EXISTS ...) since there's no
-// applied-version tracking; re-running is safe.
+// migrationRunner abstracts the SQL operations performed by Migrate so the
+// lexical-order skip/apply loop can be unit-tested without a live PostgreSQL.
+type migrationRunner interface {
+	EnsureSchemaMigrationsTable(ctx context.Context) error
+	AppliedMigrations(ctx context.Context) (map[string]bool, error)
+	ApplyMigration(ctx context.Context, filename, sql string) error
+}
+
+type pgxMigrationRunner struct {
+	conn *pgxpool.Conn
+}
+
+func (r pgxMigrationRunner) EnsureSchemaMigrationsTable(ctx context.Context) error {
+	_, err := r.conn.Exec(ctx, `
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			filename TEXT PRIMARY KEY,
+			applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`)
+	if err != nil {
+		return fmt.Errorf("ensure schema_migrations table: %w", err)
+	}
+	return nil
+}
+
+func (r pgxMigrationRunner) AppliedMigrations(ctx context.Context) (map[string]bool, error) {
+	rows, err := r.conn.Query(ctx, `SELECT filename FROM schema_migrations`)
+	if err != nil {
+		return nil, fmt.Errorf("query applied migrations: %w", err)
+	}
+	defer rows.Close()
+
+	applied := make(map[string]bool)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("scan applied migration filename: %w", err)
+		}
+		applied[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate applied migrations: %w", err)
+	}
+	return applied, nil
+}
+
+func (r pgxMigrationRunner) ApplyMigration(ctx context.Context, filename, stmt string) error {
+	tx, err := r.conn.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin migration %s tx: %w", filename, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, stmt); err != nil {
+		return fmt.Errorf("apply migration %s: %w", filename, err)
+	}
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO schema_migrations (filename) VALUES ($1) ON CONFLICT (filename) DO NOTHING`,
+		filename,
+	); err != nil {
+		return fmt.Errorf("record migration %s: %w", filename, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit migration %s: %w", filename, err)
+	}
+	return nil
+}
+
+// Migrate applies all embedded .sql migrations in lexical order under a
+// Postgres session advisory lock, recording each applied filename in
+// schema_migrations so already-applied files are skipped on subsequent boots.
+// Skipping previously applied files prevents older migrations (such as
+// 0017_catalog_sell.sql) from re-running and narrowing constraints after newer
+// migrations (such as 0018_catalog_use.sql) have already shipped and written
+// rows.
 //
 // embedDim sizes the pgvector column for /ask retrieval, substituted for the
 // __EMBED_DIM__ placeholder in the embeddings migration.
 func (d *DB) Migrate(ctx context.Context, embedDim int) error {
-	if embedDim < 1 {
-		embedDim = 1536
-	}
 	// Serialize migrations across concurrently-starting replicas with a session
 	// advisory lock, so two gateways don't race on DDL.
 	conn, err := d.Pool.Acquire(ctx)
@@ -118,25 +187,43 @@ func (d *DB) Migrate(ctx context.Context, embedDim int) error {
 	}
 	defer func() { _, _ = conn.Exec(ctx, `SELECT pg_advisory_unlock($1)`, migrationLockKey) }()
 
-	entries, err := migrationsFS.ReadDir("migrations")
+	return applyEmbeddedMigrations(ctx, migrationsFS, pgxMigrationRunner{conn: conn}, embedDim)
+}
+
+func applyEmbeddedMigrations(ctx context.Context, fsys fs.ReadFileFS, runner migrationRunner, embedDim int) error {
+	if embedDim < 1 {
+		embedDim = 1536
+	}
+	if err := runner.EnsureSchemaMigrationsTable(ctx); err != nil {
+		return err
+	}
+	applied, err := runner.AppliedMigrations(ctx)
+	if err != nil {
+		return err
+	}
+	entries, err := fs.ReadDir(fsys, "migrations")
 	if err != nil {
 		return err
 	}
 	names := make([]string, 0, len(entries))
 	for _, e := range entries {
-		if !e.IsDir() {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
 			names = append(names, e.Name())
 		}
 	}
 	sort.Strings(names)
+	dimStr := strconv.Itoa(embedDim)
 	for _, name := range names {
-		sqlBytes, err := migrationsFS.ReadFile("migrations/" + name)
+		if applied[name] {
+			continue
+		}
+		sqlBytes, err := fsys.ReadFile("migrations/" + name)
 		if err != nil {
 			return err
 		}
-		stmt := strings.ReplaceAll(string(sqlBytes), "__EMBED_DIM__", strconv.Itoa(embedDim))
-		if _, err := conn.Exec(ctx, stmt); err != nil {
-			return fmt.Errorf("apply migration %s: %w", name, err)
+		stmt := strings.ReplaceAll(string(sqlBytes), "__EMBED_DIM__", dimStr)
+		if err := runner.ApplyMigration(ctx, name, stmt); err != nil {
+			return err
 		}
 	}
 	return nil

@@ -1466,4 +1466,20 @@ func TestProposePlanShopUseDryRunAndAntiDoubleUse(t *testing.T) {
 	}); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("RoleDM shop_use err = %v, want ErrUnauthorized", err)
 	}
+
+	// 5) Disabled catalog module rejects shop_use during dry-run.
+	pack.Modules["catalog"] = false
+	disabledRaw, err := pack.Marshal()
+	if err != nil {
+		t.Fatalf("pack.Marshal disabled: %v", err)
+	}
+	st.campaign.Config = disabledRaw
+	if _, err := reg.Execute(context.Background(), playerCtx, litellm.ToolCall{
+		Function: litellm.ToolCallFunction{
+			Name:      "propose_plan",
+			Arguments: `{"summary":"Use while catalog disabled","actions":[{"kind":"shop_use","params":{"item_key":"greater_healing"}}]}`,
+		},
+	}); !errors.Is(err, ErrInvalidArguments) {
+		t.Fatalf("disabled catalog shop_use err = %v, want ErrInvalidArguments", err)
+	}
 }

@@ -461,6 +461,9 @@ func (r *Registry) validateAndDryRunAction(ctx context.Context, execCtx ExecCont
 		if err := decodeStrictJSON(act.Params, &p); err != nil {
 			return false, err
 		}
+		if !pack.ModuleEnabled("catalog") {
+			return false, fmt.Errorf("the catalog storefront module is disabled")
+		}
 		rawItem := strings.TrimSpace(p.ItemKey)
 		if rawItem == "" {
 			rawItem = strings.TrimSpace(p.Item)
