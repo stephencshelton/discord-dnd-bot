@@ -408,6 +408,13 @@ secrets:
 gateway:
   enabled: true
   replicaCount: 1
+  # Seconds Kubernetes waits for voice teardown, in-flight interactive turn
+  # drain, fallback Redis enqueues, and Discord gateway close on SIGTERM before
+  # SIGKILL. Worst-case gateway shutdown is ~40s (20s interactiveShutdownTimeout
+  # + 10s fallback Redis enqueue + 10s Discord close; voice teardown runs
+  # concurrently with turn drain), so Kubernetes' default 30s would SIGKILL
+  # mid-drain and drop active replies.
+  terminationGracePeriodSeconds: 60
   image:
     repository: ""       # defaults to .image.repository
     tag: ""              # defaults to gateway-<appVersion>; set by CI

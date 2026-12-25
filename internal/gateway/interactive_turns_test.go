@@ -522,3 +522,54 @@ func TestCopilotTurnTimeoutUsesWorkerJobTimeout(t *testing.T) {
 		t.Errorf("copilotTurnTimeout() with JobTimeout=0 = %v, want %v", got, want)
 	}
 }
+
+// TestGatewayShutdownBudgetFitsGracePeriod protects the shutdown timeout
+// derivation: 20s interactive turn drain + 10s fallback Redis enqueue + 10s
+// Discord close = 40s worst-case, staying well inside the 60s Kubernetes
+// terminationGracePeriodSeconds configured in charts/discord-dnd-bot/values.yaml.
+func TestGatewayShutdownBudgetFitsGracePeriod(t *testing.T) {
+	if interactiveShutdownTimeout != 20*time.Second {
+		t.Errorf("interactiveShutdownTimeout = %v, want 20s", interactiveShutdownTimeout)
+	}
+	worstCase := interactiveShutdownTimeout + interactiveFallbackEnqueueTimeout + discordCloseTimeout
+	if worstCase > 40*time.Second {
+		t.Errorf("worst-case gateway shutdown budget = %v, want <= 40s (must fit inside 60s terminationGracePeriodSeconds)", worstCase)
+	}
+}
+
+// TestGatewayCloseDrainsInteractiveTurns verifies Gateway.Close drains in-flight
+// interactive turns cleanly even when voice/client are nil in unit tests.
+func TestGatewayCloseDrainsInteractiveTurns(t *testing.T) {
+	started := make(chan struct{})
+	var completed atomic.Bool
+
+	runner := &fakeInteractiveRunner{
+		copilotFn: func(_ context.Context, _ queue.CopilotTurnPayload) error {
+			close(started)
+			time.Sleep(25 * time.Millisecond)
+			completed.Store(true)
+			return nil
+		},
+	}
+	pool := newInteractivePool(2, nil)
+	g := &Gateway{
+		interactive: runner,
+		turns:       pool,
+	}
+
+	if err := g.dispatchCopilotTurn(context.Background(), queue.CopilotTurnPayload{
+		SessionID: uuid.New(),
+		ChannelID: "ch-close",
+		TurnSeq:   1,
+	}); err != nil {
+		t.Fatalf("dispatchCopilotTurn: %v", err)
+	}
+	<-started
+
+	if err := g.Close(); err != nil {
+		t.Fatalf("Gateway.Close: %v", err)
+	}
+	if !completed.Load() {
+		t.Error("Gateway.Close returned before in-flight interactive turn finished")
+	}
+}

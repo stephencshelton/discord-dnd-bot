@@ -31,8 +31,12 @@ const (
 
 	// interactiveShutdownTimeout bounds how long Gateway.Close waits for
 	// in-flight interactive turns to finish posting their Discord replies before
-	// cancelling their contexts during a rolling deploy or SIGTERM.
-	interactiveShutdownTimeout = 30 * time.Second
+	// cancelling their contexts during a rolling deploy or SIGTERM. Derived so
+	// worst-case shutdown (20s turn drain + 10s fallback Redis enqueue + 10s
+	// Discord gateway close = 40s; voice teardown runs concurrently with turn
+	// drain) completes safely inside gateway.terminationGracePeriodSeconds (60s
+	// in charts/discord-dnd-bot/values.yaml) without hitting SIGKILL.
+	interactiveShutdownTimeout = 20 * time.Second
 
 	// interactiveFallbackEnqueueTimeout bounds the Redis fallback enqueue when
 	// an in-process interactive turn fails with a transient error, matching the

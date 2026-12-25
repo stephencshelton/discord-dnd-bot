@@ -236,8 +236,8 @@ func (w *Worker) handleCopilotTurnWithDeps(
 			continue
 		}
 		// Idempotency guard: if an assistant reply for this exact turn_seq was
-		// already persisted (e.g. worker crashed after RecordCopilotTurn or job
-		// was redelivered), return nil without calling the model or posting.
+		// already persisted (which only happens after posting to Discord
+		// succeeded), return nil without calling the model or posting again.
 		if t.TurnSeq == p.TurnSeq && t.Role == db.CopilotTurnRoleAssistant {
 			log.Info("copilot turn already answered; skipping duplicate job",
 				"session_id", sess.ID, "turn_seq", p.TurnSeq)
@@ -348,6 +348,18 @@ func (w *Worker) handleCopilotTurnWithDeps(
 		replyText += copilotTruncatedNotice
 	}
 
+	postText := replyText
+	if p.AutoReset {
+		postText += copilotAutoResetFooter
+	}
+	// Post to Discord before persisting the assistant turn. Because the
+	// idempotency guard above skips retries once an assistant row exists for
+	// p.TurnSeq, persisting first would permanently drop the reply and any
+	// staged Action Plan Cards when Discord returns a transient 502/429.
+	if err := postFn(channelID, postText, stagedPlans); err != nil {
+		return fmt.Errorf("post copilot reply to channel %s: %w", channelID, err)
+	}
+
 	storedContent := truncateCopilotRunes(replyText, copilot.MaxStoredReplyRunes)
 	if err := store.RecordCopilotTurn(ctx, db.CopilotTurn{
 		SessionID: sess.ID,
@@ -355,15 +367,11 @@ func (w *Worker) handleCopilotTurnWithDeps(
 		Role:      db.CopilotTurnRoleAssistant,
 		Content:   storedContent,
 	}); err != nil {
-		return fmt.Errorf("record copilot assistant turn: %w", err)
-	}
-
-	postText := replyText
-	if p.AutoReset {
-		postText += copilotAutoResetFooter
-	}
-	if err := postFn(channelID, postText, stagedPlans); err != nil {
-		return fmt.Errorf("post copilot reply to channel %s: %w", channelID, err)
+		// The reply is already visible in Discord; log and return nil instead
+		// of triggering a retry that would spam duplicate Discord messages.
+		log.Warn("copilot reply posted to Discord but failed to persist assistant turn",
+			"session_id", sess.ID, "turn_seq", p.TurnSeq, "channel_id", channelID, "err", err)
+		return nil
 	}
 	return nil
 }

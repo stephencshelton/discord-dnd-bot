@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -29,6 +30,7 @@ type fakeCopilotStore struct {
 	bridgeTokens []vtt.BridgeToken
 
 	recordedTurns []db.CopilotTurn
+	recordErr     error
 }
 
 func (f *fakeCopilotStore) GetCopilotSession(_ context.Context, id uuid.UUID) (*db.CopilotSession, error) {
@@ -53,6 +55,9 @@ func (f *fakeCopilotStore) LoadRecentCopilotTurns(_ context.Context, _ uuid.UUID
 }
 
 func (f *fakeCopilotStore) RecordCopilotTurn(_ context.Context, turn db.CopilotTurn) error {
+	if f.recordErr != nil {
+		return f.recordErr
+	}
 	f.recordedTurns = append(f.recordedTurns, turn)
 	f.turns = append(f.turns, turn)
 	return nil
@@ -846,5 +851,183 @@ func TestHandleCopilotTurnDMVTTLinkingWorkflow(t *testing.T) {
 		if !strings.Contains(embed.Description, want) {
 			t.Errorf("embed.Description missing %q:\n%s", want, embed.Description)
 		}
+	}
+}
+
+// TestHandleCopilotTurnPostFailureDoesNotPersistAndRetriesCleanly verifies that
+// a transient Discord post error (e.g. 502/429) on attempt 1 does NOT persist
+// the assistant turn in Postgres — so attempt 2 is not skipped by the
+// idempotency guard and successfully delivers both the reply and the staged
+// Action Plan Card, while a subsequent redelivery (attempt 3) is still a no-op.
+func TestHandleCopilotTurnPostFailureDoesNotPersistAndRetriesCleanly(t *testing.T) {
+	campID := uuid.New()
+	sessID := uuid.New()
+	st := &fakeCopilotStore{
+		session: &db.CopilotSession{
+			ID:         sessID,
+			CampaignID: campID,
+			GuildID:    "guild-1",
+			ChannelID:  "thread-retry",
+			UserID:     "dm-1",
+			Role:       db.CopilotRoleDM,
+			Status:     db.CopilotSessionActive,
+			TurnSeq:    1,
+		},
+		camp: &db.Campaign{
+			ID:      campID,
+			GuildID: "guild-1",
+			Name:    "Iron Frontier",
+			System:  "D&D 5e",
+			Config:  json.RawMessage(`{}`),
+		},
+		turns: []db.CopilotTurn{
+			{SessionID: sessID, TurnSeq: 1, Role: db.CopilotTurnRoleUser, Content: "Add a City Heat clock."},
+		},
+	}
+
+	planArgs := `{"summary":"Create City Heat clock","actions":[{"kind":"set_clock","params":{"key":"heat","label":"City Heat","max_value":6}}]}`
+	toolStep := litellm.ChatResult{
+		FinishReason: "tool_calls",
+		ToolCalls: []litellm.ToolCall{
+			{
+				ID:       "call_plan",
+				Type:     "function",
+				Function: litellm.ToolCallFunction{Name: "propose_plan", Arguments: planArgs},
+			},
+		},
+	}
+	finalStep := litellm.ChatResult{
+		FinishReason: "stop",
+		Content:      "Staged the City Heat clock — click Approve & Run below.",
+	}
+	ai := &fakeCopilotAI{
+		responses: []litellm.ChatResult{
+			// Attempt 1
+			toolStep,
+			finalStep,
+			// Attempt 2
+			toolStep,
+			finalStep,
+		},
+	}
+
+	raw, _ := json.Marshal(queue.CopilotTurnPayload{
+		SessionID: sessID,
+		GuildID:   "guild-1",
+		ChannelID: "thread-retry",
+		UserID:    "dm-1",
+		TurnSeq:   1,
+	})
+
+	var (
+		postAttempts  int
+		postedContent string
+		postedPlans   []stagedCopilotPlan
+	)
+	postFn := func(_ string, content string, plans []stagedCopilotPlan) error {
+		postAttempts++
+		if postAttempts == 1 {
+			return errors.New("discord 502 bad gateway")
+		}
+		postedContent = content
+		postedPlans = plans
+		return nil
+	}
+
+	w := newCopilotTestWorker()
+
+	// Attempt 1: transient Discord failure must return a retryable error and
+	// MUST NOT persist the assistant turn in Postgres.
+	err := w.handleCopilotTurnWithDeps(context.Background(), st, ai, postFn, raw)
+	if err == nil {
+		t.Fatal("attempt 1: expected transient post error, got nil")
+	}
+	if queue.IsPermanent(err) {
+		t.Fatalf("attempt 1: expected retryable error, got permanent: %v", err)
+	}
+	if len(st.recordedTurns) != 0 {
+		t.Fatalf("attempt 1: assistant turn must not be persisted when postFn fails, got %d recorded turns", len(st.recordedTurns))
+	}
+
+	// Attempt 2: retry must re-run, post both the reply and the Action Plan Card,
+	// and persist the assistant turn once delivery succeeds.
+	if err := w.handleCopilotTurnWithDeps(context.Background(), st, ai, postFn, raw); err != nil {
+		t.Fatalf("attempt 2: unexpected error: %v", err)
+	}
+	if postAttempts != 2 {
+		t.Fatalf("postAttempts = %d, want 2", postAttempts)
+	}
+	if !strings.Contains(postedContent, "City Heat clock") {
+		t.Errorf("attempt 2 posted content = %q, want reply text", postedContent)
+	}
+	if len(postedPlans) != 1 || postedPlans[0].ID == uuid.Nil {
+		t.Fatalf("attempt 2 postedPlans = %+v, want 1 staged Action Plan Card with non-nil ID", postedPlans)
+	}
+	if len(st.recordedTurns) != 1 || st.recordedTurns[0].Role != db.CopilotTurnRoleAssistant || st.recordedTurns[0].TurnSeq != 1 {
+		t.Fatalf("recordedTurns = %+v, want 1 assistant turn for seq=1", st.recordedTurns)
+	}
+
+	// Attempt 3: redelivery after successful post+persist must be an idempotent no-op.
+	if err := w.handleCopilotTurnWithDeps(context.Background(), st, ai, postFn, raw); err != nil {
+		t.Fatalf("attempt 3: unexpected error: %v", err)
+	}
+	if postAttempts != 2 {
+		t.Errorf("attempt 3 should not re-post after persist; postAttempts = %d, want 2", postAttempts)
+	}
+}
+
+// TestHandleCopilotTurnPersistFailureAfterPostDoesNotRetry verifies that if
+// RecordCopilotTurn fails AFTER the reply was already posted to Discord, the
+// handler logs and returns nil rather than returning an error that would spam
+// duplicate Discord messages on retry.
+func TestHandleCopilotTurnPersistFailureAfterPostDoesNotRetry(t *testing.T) {
+	campID := uuid.New()
+	sessID := uuid.New()
+	st := &fakeCopilotStore{
+		session: &db.CopilotSession{
+			ID:         sessID,
+			CampaignID: campID,
+			GuildID:    "guild-1",
+			ChannelID:  "thread-db-err",
+			UserID:     "player-1",
+			Role:       db.CopilotRolePlayer,
+			Status:     db.CopilotSessionActive,
+			TurnSeq:    1,
+		},
+		camp: &db.Campaign{
+			ID:      campID,
+			GuildID: "guild-1",
+			Name:    "Iron Frontier",
+			System:  "D&D 5e",
+			Config:  json.RawMessage(`{}`),
+		},
+		turns: []db.CopilotTurn{
+			{SessionID: sessID, TurnSeq: 1, Role: db.CopilotTurnRoleUser, Content: "Hi"},
+		},
+		recordErr: errors.New("postgres connection reset"),
+	}
+	ai := &fakeCopilotAI{
+		responses: []litellm.ChatResult{
+			{FinishReason: "stop", Content: "Hello adventurer!"},
+		},
+	}
+	raw, _ := json.Marshal(queue.CopilotTurnPayload{
+		SessionID: sessID,
+		GuildID:   "guild-1",
+		ChannelID: "thread-db-err",
+		UserID:    "player-1",
+		TurnSeq:   1,
+	})
+
+	postCount := 0
+	w := newCopilotTestWorker()
+	if err := w.handleCopilotTurnWithDeps(context.Background(), st, ai, func(string, string, []stagedCopilotPlan) error {
+		postCount++
+		return nil
+	}, raw); err != nil {
+		t.Fatalf("expected nil after successful Discord post even when DB persist fails, got: %v", err)
+	}
+	if postCount != 1 {
+		t.Errorf("postCount = %d, want 1", postCount)
 	}
 }
