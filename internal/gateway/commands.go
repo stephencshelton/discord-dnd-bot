@@ -792,7 +792,7 @@ func allCommandSpecs() []commandSpec {
 		}},
 		{dm: false, def: discord.SlashCommandCreate{
 			Name:        "broadcast",
-			Description: "Generate an in-world campaign broadcast (DM / Manage Server)",
+			Description: "Generate an in-world campaign broadcast or pre-session digest (DM / Manage Server)",
 			Options: []discord.ApplicationCommandOption{
 				discord.ApplicationCommandOptionSubCommand{
 					Name:        "run",
@@ -801,6 +801,16 @@ func allCommandSpecs() []commandSpec {
 						discord.ApplicationCommandOptionBool{
 							Name:        "force",
 							Description: "Generate even if no new highlights, ledger entries, or front updates exist",
+						},
+					},
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "previously-on",
+					Description: "Generate a 'Previously On…' pre-session cold-open digest from the last session and gap activity",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionBool{
+							Name:        "include_art",
+							Description: "Also generate an episode title card using campaign art & portraits (default: true)",
 						},
 					},
 				},

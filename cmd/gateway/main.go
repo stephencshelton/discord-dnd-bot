@@ -97,7 +97,7 @@ func main() {
 	log.Info("gateway running", "http", cfg.HTTPAddr)
 
 	// --- reminder scheduler (runs in the gateway since it has the Discord session) ---
-	go gateway.RunReminderLoop(ctx, log, store, gw.Client(), 60*time.Second)
+	go gateway.RunReminderLoop(ctx, log, store, q, gw.Client(), 60*time.Second)
 
 	// --- world front simulator scheduler (claim-safe conditional UPDATE -> Redis queue) ---
 	go gateway.RunWorldTickLoop(ctx, log, store, q, 60*time.Second)
