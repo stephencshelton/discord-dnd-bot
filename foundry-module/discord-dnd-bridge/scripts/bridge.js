@@ -3,9 +3,12 @@
 // pushes generic character snapshots to /api/vtt/v1/*.
 
 import {
+  MAX_PORTRAIT_BYTES,
   MODULE_ID,
   applyMutation,
+  buildPortraitSyncPayload,
   buildSnapshot,
+  isSyncablePortraitUrl,
   resolveDefaultItemType,
   shouldSyncForUser,
 } from "./core.js";
@@ -19,6 +22,11 @@ const MAX_SNAPSHOTS_PER_BATCH = 100;
 
 let pollTimerId = null;
 let syncInFlight = false;
+
+// In-memory portrait sync caches keyed by Foundry actor.id so each actor's
+// avatar is only fetched and uploaded on first sync or when actor.img changes.
+const lastPortraitUrlByActor = new Map();
+const lastPortraitHashByActor = new Map();
 
 // Health state exposed on globalThis so headless companions (foundry-sync)
 // can verify that background sync is actually succeeding rather than merely
@@ -100,6 +108,68 @@ async function ackMutation(id, status, errorMessage = "") {
     method: "POST",
     body: JSON.stringify(payload),
   });
+}
+
+async function computeSha256Hex(buffer) {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle || typeof subtle.digest !== "function") {
+    return "";
+  }
+  const digest = await subtle.digest("SHA-256", buffer);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * Best-effort avatar sync for synced player actors. Errors are logged as
+ * warnings per actor and never fail the surrounding syncOnce() cycle.
+ *
+ * @param {Array<object>} actors
+ */
+async function syncActorPortraits(actors) {
+  for (const actor of actors) {
+    const imgUrl = actor?.img;
+    if (!isSyncablePortraitUrl(imgUrl)) continue;
+    if (lastPortraitUrlByActor.get(actor.id) === imgUrl) continue;
+
+    try {
+      const res = await fetch(imgUrl);
+      if (!res.ok) {
+        console.warn(
+          `[${MODULE_ID}] Failed to fetch actor portrait for ${actor.name} (${actor.id}): HTTP ${res.status}`
+        );
+        continue;
+      }
+      const buf = await res.arrayBuffer();
+      if (buf.byteLength === 0 || buf.byteLength > MAX_PORTRAIT_BYTES) {
+        console.warn(
+          `[${MODULE_ID}] Skipping portrait for ${actor.name} (${actor.id}): invalid size (${buf.byteLength} bytes)`
+        );
+        lastPortraitUrlByActor.set(actor.id, imgUrl);
+        continue;
+      }
+
+      const sha256Hex = await computeSha256Hex(buf);
+      if (sha256Hex && lastPortraitHashByActor.get(actor.id) === sha256Hex) {
+        lastPortraitUrlByActor.set(actor.id, imgUrl);
+        continue;
+      }
+
+      const payload = buildPortraitSyncPayload(actor, new Uint8Array(buf), sha256Hex);
+      await bridgeFetch("/portraits", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      lastPortraitUrlByActor.set(actor.id, imgUrl);
+      if (sha256Hex) {
+        lastPortraitHashByActor.set(actor.id, sha256Hex);
+      }
+    } catch (err) {
+      console.warn(
+        `[${MODULE_ID}] Portrait sync failed for ${actor.name} (${actor.id}):`,
+        err
+      );
+    }
+  }
 }
 
 /**
@@ -194,6 +264,7 @@ export async function syncOnce() {
 
     // 2. Push fresh snapshots for player-owned actors or explicitly linked actors.
     const snapshots = [];
+    const syncedActors = [];
     for (const actor of game.actors) {
       const isLinked =
         Object.prototype.hasOwnProperty.call(discordUserMap, actor.id) ||
@@ -208,6 +279,7 @@ export async function syncOnce() {
         continue;
       }
       snapshots.push(snap);
+      syncedActors.push(actor);
     }
 
     for (let i = 0; i < snapshots.length; i += MAX_SNAPSHOTS_PER_BATCH) {
@@ -217,6 +289,9 @@ export async function syncOnce() {
         body: JSON.stringify({ snapshots: batch }),
       });
     }
+
+    // 3. Best-effort sync of custom raster avatars for synced PCs.
+    await syncActorPortraits(syncedActors);
 
     bridgeHealth.lastSuccessAt = Date.now();
     bridgeHealth.lastError = null;

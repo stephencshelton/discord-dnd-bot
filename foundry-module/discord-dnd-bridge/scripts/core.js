@@ -26,6 +26,93 @@ export function shouldSyncForUser(user, syncUserName = "") {
 // across long campaigns while still deduplicating any replayed outbox delivery.
 export const MAX_APPLIED_IDEMPOTENCY_KEYS = 200;
 
+// Matches vtt.MaxPortraitImageBytes (5 MiB) on POST /api/vtt/v1/portraits so
+// oversized Foundry actor avatars are skipped client-side before base64 encoding.
+export const MAX_PORTRAIT_BYTES = 5 * 1024 * 1024;
+
+const SYNCABLE_PORTRAIT_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
+
+/**
+ * Returns true when imgUrl points to a raster avatar (.png, .jpg, .jpeg, .webp)
+ * suitable for syncing as a multimodal /art reference portrait. Rejects empty
+ * strings, Foundry default silhouettes (mystery-man), and SVG files.
+ *
+ * @param {string|null|undefined} imgUrl
+ * @returns {boolean}
+ */
+export function isSyncablePortraitUrl(imgUrl) {
+  if (typeof imgUrl !== "string") return false;
+  const trimmed = imgUrl.trim();
+  if (trimmed === "") return false;
+
+  const withoutQuery = trimmed.split(/[?#]/, 1)[0].toLowerCase();
+  if (withoutQuery === "" || withoutQuery.includes("mystery-man") || withoutQuery.endsWith(".svg")) {
+    return false;
+  }
+  const dotIdx = withoutQuery.lastIndexOf(".");
+  if (dotIdx < 0) return false;
+  return SYNCABLE_PORTRAIT_EXTENSIONS.has(withoutQuery.slice(dotIdx));
+}
+
+/**
+ * Encodes a Uint8Array or ArrayBuffer as a standard base64 string without
+ * relying on Node-only APIs in Foundry's browser runtime.
+ *
+ * @param {Uint8Array|ArrayBuffer} input
+ * @returns {string}
+ */
+export function bytesToBase64(input) {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  if (typeof globalThis.Buffer === "function") {
+    return globalThis.Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+  }
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  return globalThis.btoa(binary);
+}
+
+/**
+ * Builds the JSON request payload for POST /api/vtt/v1/portraits from a
+ * Foundry actor and its fetched avatar bytes. Throws on missing actor identity,
+ * empty image bytes, or payloads exceeding MAX_PORTRAIT_BYTES.
+ *
+ * @param {object} actor
+ * @param {Uint8Array|ArrayBuffer} imageBytes
+ * @param {string} [sha256Hex]
+ * @returns {{ external_actor_id: string, actor_name: string, image_b64: string, content_sha256?: string }}
+ */
+export function buildPortraitSyncPayload(actor, imageBytes, sha256Hex = "") {
+  const actorId = String(actor?.id ?? actor?._id ?? "").trim();
+  const actorName = String(actor?.name ?? "").trim();
+  if (!actorId) {
+    throw new Error("actor.id is required for portrait sync");
+  }
+  if (!actorName) {
+    throw new Error("actor.name is required for portrait sync");
+  }
+  const bytes = imageBytes instanceof Uint8Array ? imageBytes : new Uint8Array(imageBytes || 0);
+  if (bytes.byteLength === 0) {
+    throw new Error("portrait image bytes are empty");
+  }
+  if (bytes.byteLength > MAX_PORTRAIT_BYTES) {
+    throw new Error(`portrait image exceeds ${MAX_PORTRAIT_BYTES} bytes (${bytes.byteLength})`);
+  }
+  const payload = {
+    external_actor_id: actorId,
+    actor_name: actorName,
+    image_b64: bytesToBase64(bytes),
+  };
+  const cleanHash = typeof sha256Hex === "string" ? sha256Hex.trim().toLowerCase() : "";
+  if (cleanHash !== "") {
+    payload.content_sha256 = cleanHash;
+  }
+  return payload;
+}
+
 // Ordered fallback list used to auto-detect a suitable embedded Item type when
 // the GM has not configured a specific defaultItemType for their RPG system.
 export const DEFAULT_ITEM_TYPE_CANDIDATES = [

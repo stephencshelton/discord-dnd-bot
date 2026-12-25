@@ -15,8 +15,11 @@ import (
 	"github.com/stephencshelton/discord-dnd-bot/internal/vtt"
 )
 
-// Compile-time guarantee that *Store satisfies vtt.Store.
-var _ vtt.Store = (*Store)(nil)
+// Compile-time guarantees that *Store satisfies vtt.Store and vtt.PortraitStore.
+var (
+	_ vtt.Store         = (*Store)(nil)
+	_ vtt.PortraitStore = (*Store)(nil)
+)
 
 // vttDispatchLease is the maximum time a dispatched mutation may remain
 // unacknowledged before ClaimPendingMutations reclaims it for redelivery.
@@ -777,4 +780,62 @@ func (s *Store) AckMutation(ctx context.Context, campaignID, mutationID uuid.UUI
 		return nil, fmt.Errorf("ack vtt mutation: %w", err)
 	}
 	return updated, nil
+}
+
+// GetVTTPortrait adapts GetReferencePortrait for vtt.PortraitStore, translating
+// db.ErrNotFound to vtt.ErrNotFound so internal/vtt stays independent of internal/db.
+func (s *Store) GetVTTPortrait(ctx context.Context, campaignID uuid.UUID, subjectKind, subjectKey string) (*vtt.PortraitRecord, error) {
+	p, err := s.GetReferencePortrait(ctx, campaignID, subjectKind, subjectKey)
+	if errors.Is(err, ErrNotFound) {
+		return nil, vtt.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &vtt.PortraitRecord{
+		CampaignID:    p.CampaignID,
+		SubjectKind:   p.SubjectKind,
+		SubjectKey:    p.SubjectKey,
+		SubjectName:   p.SubjectName,
+		StorageKey:    p.StorageKey,
+		ContentType:   p.ContentType,
+		SizeBytes:     p.SizeBytes,
+		UploadedBy:    p.UploadedBy,
+		Source:        p.Source,
+		ContentSHA256: p.ContentSHA256,
+	}, nil
+}
+
+// UpsertSyncedVTTPortrait adapts UpsertSyncedReferencePortrait for vtt.PortraitStore.
+func (s *Store) UpsertSyncedVTTPortrait(ctx context.Context, p vtt.PortraitRecord) (bool, error) {
+	return s.UpsertSyncedReferencePortrait(ctx, ReferencePortrait{
+		CampaignID:    p.CampaignID,
+		SubjectKind:   p.SubjectKind,
+		SubjectKey:    p.SubjectKey,
+		SubjectName:   p.SubjectName,
+		StorageKey:    p.StorageKey,
+		ContentType:   p.ContentType,
+		SizeBytes:     p.SizeBytes,
+		UploadedBy:    p.UploadedBy,
+		Source:        PortraitSourceVTTSync,
+		ContentSHA256: p.ContentSHA256,
+	})
+}
+
+// GetVTTCharacterName looks up the canonical player_characters.name for a linked
+// PC so synced portraits match /art subject matching even when a Foundry actor's
+// display name differs slightly. Returns vtt.ErrNotFound if the PC does not exist.
+func (s *Store) GetVTTCharacterName(ctx context.Context, campaignID, playerCharacterID uuid.UUID) (string, error) {
+	var name string
+	err := s.db.Pool.QueryRow(ctx,
+		`SELECT name FROM player_characters WHERE id = $1 AND campaign_id = $2`,
+		playerCharacterID, campaignID,
+	).Scan(&name)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", vtt.ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("get vtt character name: %w", err)
+	}
+	return name, nil
 }

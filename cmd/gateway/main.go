@@ -77,7 +77,13 @@ func main() {
 		}
 		return gw.Ready(hctx)
 	})
-	health.Handle("/api/vtt/v1/", vtt.NewHandler(store, log, vtt.WithAllowedOrigins(cfg.VTT.ParsedAllowedOrigins())))
+	vttOpts := []vtt.HandlerOption{
+		vtt.WithAllowedOrigins(cfg.VTT.ParsedAllowedOrigins()),
+	}
+	if store != nil && st != nil {
+		vttOpts = append(vttOpts, vtt.WithPortraitSync(store, st))
+	}
+	health.Handle("/api/vtt/v1/", vtt.NewHandler(store, log, vttOpts...))
 	go func() {
 		if err := health.Start(ctx); err != nil {
 			log.Error("health server", "err", err)

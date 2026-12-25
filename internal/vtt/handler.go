@@ -58,6 +58,8 @@ func WithAllowedOrigins(origins []string) HandlerOption {
 
 type handler struct {
 	store          Store
+	portraitStore  PortraitStore
+	portraitBlobs  PortraitBlobStore
 	log            *slog.Logger
 	allowedOrigins map[string]struct{}
 }
@@ -77,6 +79,7 @@ func NewHandler(store Store, log *slog.Logger, opts ...HandlerOption) http.Handl
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/vtt/v1/snapshots", h.handleSyncSnapshots)
+	mux.HandleFunc("POST /api/vtt/v1/portraits", h.handleSyncPortrait)
 	mux.HandleFunc("GET /api/vtt/v1/outbox/pending", h.handleClaimPending)
 	mux.HandleFunc("POST /api/vtt/v1/outbox/{id}/ack", h.handleAckMutation)
 	return h.corsMiddleware(h.authMiddleware(mux))
@@ -345,6 +348,10 @@ func (h *handler) handleAckMutation(w http.ResponseWriter, r *http.Request) {
 // DisallowUnknownFields, and single-value JSON decoding. On error it writes
 // the appropriate HTTP error response and returns false.
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	return decodeJSONBodyWithLimit(w, r, dst, MaxRequestBodyBytes)
+}
+
+func decodeJSONBodyWithLimit(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64) bool {
 	ct := r.Header.Get("Content-Type")
 	mediaType, _, err := mime.ParseMediaType(ct)
 	if err != nil || mediaType != "application/json" {
@@ -352,7 +359,7 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 		return false
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, MaxRequestBodyBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 
