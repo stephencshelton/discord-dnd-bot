@@ -483,6 +483,25 @@ func (g *Gateway) handleAutocomplete(e *events.AutocompleteInteractionCreate) {
 			}
 			candidates = campaignConfigAutocompleteCandidates(pack, g.proposalRegistry(), sub, focused.Name)
 		}
+
+	case "portrait":
+		if focused.Name == "subject" {
+			if camp := g.autocompleteActiveCampaign(ctx, guildID, userID); camp != nil {
+				kind := strings.TrimSpace(data.String("kind"))
+				var pcs []db.PlayerCharacter
+				var pack *campaignpack.Pack
+				var entities []db.WorldEntity
+				switch kind {
+				case db.PortraitKindCharacter:
+					pcs, _ = g.store.ListPCs(ctx, camp.ID)
+				case db.PortraitKindPersona:
+					pack, _ = campaignpack.Parse(camp.Config)
+				case db.PortraitKindWorldEntity:
+					entities, _ = g.store.ListAllWorldEntities(ctx, camp.ID)
+				}
+				candidates = portraitSubjectAutocompleteCandidates(kind, pcs, pack, entities, userID, canManage)
+			}
+		}
 	}
 
 	choices := filterAutocompleteChoices(candidates, partial)

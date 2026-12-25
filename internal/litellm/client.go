@@ -9,12 +9,14 @@ package litellm
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"strings"
 	"time"
 
@@ -351,6 +353,18 @@ type imageResponse struct {
 	Error *apiError `json:"error,omitempty"`
 }
 
+// maxImageDownloadBytes bounds provider-hosted image URL fetches in
+// GenerateImageWithReferences so a misbehaving upstream cannot exhaust memory.
+const maxImageDownloadBytes = 25 << 20 // 25 MiB
+
+// ReferenceImage is a single reference portrait attached to a multimodal
+// /v1/images/edits request.
+type ReferenceImage struct {
+	Name        string
+	ContentType string
+	Data        []byte
+}
+
 // GenerateImage requests AI scene art and returns the first result's URL (or an
 // empty string if the provider returned base64 only, in which case B64 is set).
 func (c *Client) GenerateImage(ctx context.Context, model, prompt, size string) (url, b64 string, err error) {
@@ -369,6 +383,109 @@ func (c *Client) GenerateImage(ctx context.Context, model, prompt, size string) 
 		return "", "", fmt.Errorf("litellm image: empty response")
 	}
 	return out.Data[0].URL, out.Data[0].B64JSON, nil
+}
+
+// GenerateImageWithReferences requests AI scene art with zero or more reference
+// portraits and returns the decoded image bytes. When refs is empty it
+// delegates directly to GenerateImage; when non-empty it sends a
+// multipart/form-data POST to /v1/images/edits with image[] parts carrying each
+// portrait's real Content-Type header (PNG/JPEG/WebP).
+func (c *Client) GenerateImageWithReferences(ctx context.Context, model, prompt, size string, refs []ReferenceImage) ([]byte, error) {
+	if len(refs) == 0 {
+		imgURL, b64, err := c.GenerateImage(ctx, model, prompt, size)
+		if err != nil {
+			return nil, err
+		}
+		return c.resolveImageResult(ctx, imgURL, b64)
+	}
+
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	if err := w.WriteField("model", model); err != nil {
+		return nil, err
+	}
+	if err := w.WriteField("prompt", prompt); err != nil {
+		return nil, err
+	}
+	if size != "" {
+		if err := w.WriteField("size", size); err != nil {
+			return nil, err
+		}
+	}
+	if err := w.WriteField("response_format", "b64_json"); err != nil {
+		return nil, err
+	}
+	for i, ref := range refs {
+		filename := strings.TrimSpace(ref.Name)
+		if filename == "" {
+			filename = fmt.Sprintf("reference_%d.png", i+1)
+		}
+		contentType := strings.TrimSpace(ref.ContentType)
+		if contentType == "" {
+			if len(ref.Data) > 0 {
+				contentType = http.DetectContentType(ref.Data)
+			} else {
+				contentType = "image/png"
+			}
+		}
+		h := make(textproto.MIMEHeader)
+		h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="image[]"; filename="%s"`, escapeMultipartQuotes(filename)))
+		h.Set("Content-Type", contentType)
+		part, err := w.CreatePart(h)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := part.Write(ref.Data); err != nil {
+			return nil, err
+		}
+	}
+	if err := w.Close(); err != nil {
+		return nil, err
+	}
+
+	var out imageResponse
+	if err := c.do(ctx, "image", http.MethodPost, "/v1/images/edits", w.FormDataContentType(), &buf, &out); err != nil {
+		return nil, err
+	}
+	if out.Error != nil {
+		return nil, fmt.Errorf("litellm image edit error: %s", out.Error.Message)
+	}
+	if len(out.Data) == 0 {
+		return nil, fmt.Errorf("litellm image edit: empty response")
+	}
+	return c.resolveImageResult(ctx, out.Data[0].URL, out.Data[0].B64JSON)
+}
+
+var multipartQuoteEscaper = strings.NewReplacer("\\", "\\\\", `"`, `\"`, "\r", "", "\n", "")
+
+func escapeMultipartQuotes(s string) string {
+	return multipartQuoteEscaper.Replace(s)
+}
+
+func (c *Client) resolveImageResult(ctx context.Context, imgURL, b64 string) ([]byte, error) {
+	if b64 != "" {
+		data, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			return nil, fmt.Errorf("litellm decode image base64: %w", err)
+		}
+		return data, nil
+	}
+	if imgURL == "" {
+		return nil, fmt.Errorf("litellm image: empty response data")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, imgURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("litellm build image fetch request: %w", err)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("litellm fetch image url: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("litellm fetch image url: status %d", resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, maxImageDownloadBytes))
 }
 
 // do performs the HTTP request and decodes JSON into out. kind labels the call

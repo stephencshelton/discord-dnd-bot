@@ -1,7 +1,9 @@
 package worker
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -11,6 +13,9 @@ import (
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
+	"github.com/stephencshelton/discord-dnd-bot/internal/litellm"
+	"github.com/stephencshelton/discord-dnd-bot/internal/prompts"
+	"github.com/stephencshelton/discord-dnd-bot/internal/storage"
 )
 
 // TestMatchArtSubjectsPriorityAndDedup verifies deterministic matching across
@@ -203,4 +208,209 @@ func TestLoadArtCampaignContextBestEffort(t *testing.T) {
 	if len(subjects) != 1 || subjects[0].Name != "Varek" {
 		t.Fatalf("expected Varek entity despite pack/PC errors, got %+v", subjects)
 	}
+}
+
+type fakeArtPortraitStore struct {
+	portraits []db.ReferencePortrait
+	err       error
+}
+
+func (f fakeArtPortraitStore) ListReferencePortraits(context.Context, uuid.UUID) ([]db.ReferencePortrait, error) {
+	return f.portraits, f.err
+}
+
+type fakeArtBlobReader struct {
+	blobs map[string][]byte
+	errs  map[string]error
+}
+
+func (f fakeArtBlobReader) Get(_ context.Context, key string) ([]byte, error) {
+	if err, ok := f.errs[key]; ok {
+		return nil, err
+	}
+	b, ok := f.blobs[key]
+	if !ok {
+		return nil, errors.New("not found")
+	}
+	return b, nil
+}
+
+// TestLoadArtReferenceImagesOrderCapAndSkipErrors protects three invariants:
+//  1. Matched portraits preserve subject priority order and also match subjects
+//     mentioned in the prompt that lack text visual notes.
+//  2. At most maxArtReferencePortraits (3) portraits are attached per /art call.
+//  3. A storage fetch error for one portrait is skipped so remaining portraits
+//     still attach.
+func TestLoadArtReferenceImagesOrderCapAndSkipErrors(t *testing.T) {
+	campID := uuid.New()
+	store := fakeArtPortraitStore{
+		portraits: []db.ReferencePortrait{
+			{CampaignID: campID, SubjectKind: db.PortraitKindPersona, SubjectKey: "odette", SubjectName: "Odette", StorageKey: "portraits/c/persona/odette.png", ContentType: "image/png"},
+			{CampaignID: campID, SubjectKind: db.PortraitKindCharacter, SubjectKey: "pc-kessa", SubjectName: "Kessa", StorageKey: "portraits/c/character/pc-kessa.jpg", ContentType: "image/jpeg"},
+			{CampaignID: campID, SubjectKind: db.PortraitKindCharacter, SubjectKey: "pc-broken", SubjectName: "Broken", StorageKey: "portraits/c/character/pc-broken.png", ContentType: "image/png"},
+			{CampaignID: campID, SubjectKind: db.PortraitKindWorldEntity, SubjectKey: "ent-varek", SubjectName: "Varek", StorageKey: "portraits/c/world_entity/ent-varek.webp", ContentType: "image/webp"},
+			{CampaignID: campID, SubjectKind: db.PortraitKindCharacter, SubjectKey: "pc-bare", SubjectName: "Bare", StorageKey: "portraits/c/character/pc-bare.png", ContentType: "image/png"},
+			{CampaignID: campID, SubjectKind: db.PortraitKindCharacter, SubjectKey: "pc-extra", SubjectName: "Extra", StorageKey: "portraits/c/character/pc-extra.png", ContentType: "image/png"},
+		},
+	}
+	blobs := fakeArtBlobReader{
+		blobs: map[string][]byte{
+			"portraits/c/persona/odette.png":          []byte("odette-bytes"),
+			"portraits/c/character/pc-kessa.jpg":      []byte("kessa-bytes"),
+			"portraits/c/world_entity/ent-varek.webp": []byte("varek-bytes"),
+			"portraits/c/character/pc-bare.png":       []byte("bare-bytes"),
+			"portraits/c/character/pc-extra.png":      []byte("extra-bytes"),
+		},
+		errs: map[string]error{
+			"portraits/c/character/pc-broken.png": errors.New("s3 timeout"),
+		},
+	}
+
+	subjects := []prompts.ArtSubjectReference{
+		{Name: "Odette", Kind: "persona", Description: "Host"},
+		{Name: "Kessa", Kind: "player character", Description: "Elf Rogue"},
+		{Name: "Broken", Kind: "player character", Description: "Unreachable blob"},
+		{Name: "Varek", Kind: "npc", Description: "Harbor captain"},
+	}
+
+	// Prompt also mentions Bare (no text visual description) and Extra (beyond cap of 3).
+	refs, names := loadArtReferenceImages(context.Background(), store, blobs, campID, "Odette, Kessa, Broken, Varek, Bare, and Extra meet at the pier", subjects, nil)
+	if len(refs) != maxArtReferencePortraits {
+		t.Fatalf("got %d refs, want %d (cap)", len(refs), maxArtReferencePortraits)
+	}
+	wantNames := []string{"Odette", "Kessa", "Varek"}
+	for i, want := range wantNames {
+		if names[i] != want {
+			t.Errorf("names[%d] = %q, want %q", i, names[i], want)
+		}
+	}
+	if refs[0].ContentType != "image/png" || !bytes.Equal(refs[0].Data, []byte("odette-bytes")) {
+		t.Errorf("refs[0] = %+v", refs[0])
+	}
+	if refs[1].ContentType != "image/jpeg" || !bytes.Equal(refs[1].Data, []byte("kessa-bytes")) {
+		t.Errorf("refs[1] = %+v", refs[1])
+	}
+	if refs[2].ContentType != "image/webp" || !bytes.Equal(refs[2].Data, []byte("varek-bytes")) {
+		t.Errorf("refs[2] = %+v", refs[2])
+	}
+
+	// Verify a subject with no text ArtSubjectReference still matches its portrait via prompt mention.
+	refs2, names2 := loadArtReferenceImages(context.Background(), store, blobs, campID, "Bare stands alone in the fog", nil, nil)
+	if len(refs2) != 1 || len(names2) != 1 || names2[0] != "Bare" {
+		t.Fatalf("expected Bare portrait without text subject, got refs=%d names=%v", len(refs2), names2)
+	}
+}
+
+// TestLoadArtReferenceImagesNilDependenciesDoNotPanic protects against Go
+// typed-nil interface panics when *db.Store or *storage.Store is nil.
+func TestLoadArtReferenceImagesNilDependenciesDoNotPanic(t *testing.T) {
+	var nilStore *db.Store
+	var nilStorage *storage.Store
+	refs, names := loadArtReferenceImages(
+		context.Background(),
+		artPortraitStoreOrNil(nilStore),
+		artBlobReaderOrNil(nilStorage),
+		uuid.New(),
+		"Odette at her desk",
+		nil,
+		nil,
+	)
+	if len(refs) != 0 || len(names) != 0 {
+		t.Fatalf("expected empty result with nil dependencies, got refs=%d names=%v", len(refs), names)
+	}
+}
+
+type fakeArtImageGenerator struct {
+	textCalls        int
+	textPrompt       string
+	textB64          string
+	textErr          error
+	multimodalCalls  int
+	multimodalPrompt string
+	multimodalRefs   []litellm.ReferenceImage
+	multimodalOut    []byte
+	multimodalErr    error
+}
+
+func (f *fakeArtImageGenerator) GenerateImage(_ context.Context, _, prompt, _ string) (string, string, error) {
+	f.textCalls++
+	f.textPrompt = prompt
+	return "", f.textB64, f.textErr
+}
+
+func (f *fakeArtImageGenerator) GenerateImageWithReferences(_ context.Context, _, prompt, _ string, refs []litellm.ReferenceImage) ([]byte, error) {
+	f.multimodalCalls++
+	f.multimodalPrompt = prompt
+	f.multimodalRefs = refs
+	return f.multimodalOut, f.multimodalErr
+}
+
+// TestGenerateArtImageMultimodalAndAutomaticFallback protects the core /art
+// reliability contract: multimodal edits run when portraits are matched, fall
+// back transparently to text-only GenerateImage if /v1/images/edits fails, and
+// leave the zero-portrait text-only path untouched.
+func TestGenerateArtImageMultimodalAndAutomaticFallback(t *testing.T) {
+	w := &Worker{}
+	subjects := []prompts.ArtSubjectReference{
+		{Name: "Odette", Kind: "persona", Description: "Porcelain-and-brass host."},
+	}
+	refs := []litellm.ReferenceImage{
+		{Name: "odette.png", ContentType: "image/png", Data: []byte("ref-png")},
+	}
+
+	t.Run("multimodal succeeds without calling text-only", func(t *testing.T) {
+		ai := &fakeArtImageGenerator{
+			multimodalOut: []byte("multimodal-result"),
+			textB64:       base64.StdEncoding.EncodeToString([]byte("text-result")),
+		}
+		got, err := w.generateArtImage(context.Background(), ai, "dnd-art", "D&D 5e", "Odette at her desk", "", subjects, refs, []string{"Odette"}, nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !bytes.Equal(got, []byte("multimodal-result")) {
+			t.Errorf("got %q, want multimodal-result", got)
+		}
+		if ai.multimodalCalls != 1 || ai.textCalls != 0 {
+			t.Errorf("calls: multimodal=%d text=%d, want 1/0", ai.multimodalCalls, ai.textCalls)
+		}
+		if !strings.Contains(ai.multimodalPrompt, "Reference portraits attached in order for: Odette.") {
+			t.Errorf("multimodal prompt missing reference note: %q", ai.multimodalPrompt)
+		}
+	})
+
+	t.Run("multimodal failure automatically falls back to text-only", func(t *testing.T) {
+		ai := &fakeArtImageGenerator{
+			multimodalErr: errors.New("images/edits unsupported"),
+			textB64:       base64.StdEncoding.EncodeToString([]byte("fallback-result")),
+		}
+		got, err := w.generateArtImage(context.Background(), ai, "dnd-art", "D&D 5e", "Odette at her desk", "", subjects, refs, []string{"Odette"}, nil)
+		if err != nil {
+			t.Fatalf("unexpected error on fallback: %v", err)
+		}
+		if !bytes.Equal(got, []byte("fallback-result")) {
+			t.Errorf("got %q, want fallback-result", got)
+		}
+		if ai.multimodalCalls != 1 || ai.textCalls != 1 {
+			t.Errorf("calls: multimodal=%d text=%d, want 1/1", ai.multimodalCalls, ai.textCalls)
+		}
+		if strings.Contains(ai.textPrompt, "Reference portraits attached") {
+			t.Errorf("text fallback prompt should not mention attached portraits: %q", ai.textPrompt)
+		}
+	})
+
+	t.Run("zero portraits takes unchanged text-only path", func(t *testing.T) {
+		ai := &fakeArtImageGenerator{
+			textB64: base64.StdEncoding.EncodeToString([]byte("plain-result")),
+		}
+		got, err := w.generateArtImage(context.Background(), ai, "dnd-art", "D&D 5e", "A quiet tavern", "", nil, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !bytes.Equal(got, []byte("plain-result")) {
+			t.Errorf("got %q, want plain-result", got)
+		}
+		if ai.multimodalCalls != 0 || ai.textCalls != 1 {
+			t.Errorf("calls: multimodal=%d text=%d, want 0/1", ai.multimodalCalls, ai.textCalls)
+		}
+	})
 }
