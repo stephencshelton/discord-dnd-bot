@@ -128,7 +128,7 @@ func (g *Gateway) campaignConfigEditPersona(ctx context.Context, ic *ictx, guild
 	if !ic.canManageGuild() {
 		return ic.reply(errManageGuildRequired, true)
 	}
-	c, err := g.activeCampaign(ctx, guildID)
+	c, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}
@@ -159,7 +159,7 @@ func (g *Gateway) campaignConfigEditPrompts(ctx context.Context, ic *ictx, guild
 	if !ic.canManageGuild() {
 		return ic.reply(errManageGuildRequired, true)
 	}
-	c, err := g.activeCampaign(ctx, guildID)
+	c, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}
@@ -175,7 +175,7 @@ func (g *Gateway) campaignConfigEditBroadcast(ctx context.Context, ic *ictx, gui
 	if !ic.canManageGuild() {
 		return ic.reply(errManageGuildRequired, true)
 	}
-	c, err := g.activeCampaign(ctx, guildID)
+	c, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}
@@ -196,7 +196,7 @@ func (g *Gateway) campaignConfigEditEvent(ctx context.Context, ic *ictx, guildID
 		return ic.reply(fmt.Sprintf("⚠️ Invalid event key: %v.", err), true)
 	}
 
-	c, err := g.activeCampaign(ctx, guildID)
+	c, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}
@@ -223,7 +223,7 @@ func (g *Gateway) campaignConfigEditEventOutcomes(ctx context.Context, ic *ictx,
 		return ic.reply(fmt.Sprintf("⚠️ Invalid event key: %v.", err), true)
 	}
 
-	c, err := g.activeCampaign(ctx, guildID)
+	c, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}
@@ -512,7 +512,8 @@ func (g *Gateway) handleConfigEditModalSubmit(ctx context.Context, e *events.Mod
 		return
 	}
 
-	c, err := g.activeCampaign(ctx, guildID)
+	chID, parentID := interactionChannelPair(guildID != "", e.Channel())
+	c, err := g.activeCampaignForChannel(ctx, guildID, chID, parentID)
 	if err != nil {
 		_ = e.CreateMessage(discord.MessageCreate{
 			Content: err.Error(),

@@ -136,7 +136,13 @@ func (g *Gateway) handleCopilotStart(ctx context.Context, ic *ictx) error {
 		}
 	}
 
-	camp, err := g.store.GetActiveCampaign(ctx, guildID)
+	channelID := ""
+	parentChannelID := ""
+	if inGuild {
+		channelID = ic.channelID()
+		parentChannelID = ic.parentChannelID()
+	}
+	camp, err := g.resolveCampaignForChannel(ctx, guildID, channelID, parentChannelID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			return ic.reply("No active campaign is set for this server. Run `/campaign create` first.", true)

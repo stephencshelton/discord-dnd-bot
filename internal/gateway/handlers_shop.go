@@ -62,7 +62,7 @@ func (g *Gateway) handleShop(ctx context.Context, ic *ictx) error {
 }
 
 func (g *Gateway) handleShopBrowse(ctx context.Context, ic *ictx) error {
-	camp, pack, errMsg, err := g.loadShopCampaign(ctx, ic.guildID())
+	camp, pack, errMsg, err := g.loadShopCampaign(ctx, ic.guildID(), ic.channelID(), ic.parentChannelID())
 	if err != nil {
 		return err
 	}
@@ -76,7 +76,7 @@ func (g *Gateway) handleShopBrowse(ctx context.Context, ic *ictx) error {
 }
 
 func (g *Gateway) handleShopBuy(ctx context.Context, ic *ictx) error {
-	camp, pack, errMsg, err := g.loadShopCampaign(ctx, ic.guildID())
+	camp, pack, errMsg, err := g.loadShopCampaign(ctx, ic.guildID(), ic.channelID(), ic.parentChannelID())
 	if err != nil {
 		return err
 	}
@@ -95,7 +95,7 @@ func (g *Gateway) handleShopBuy(ctx context.Context, ic *ictx) error {
 }
 
 func (g *Gateway) handleShopSell(ctx context.Context, ic *ictx) error {
-	camp, pack, errMsg, err := g.loadShopCampaign(ctx, ic.guildID())
+	camp, pack, errMsg, err := g.loadShopCampaign(ctx, ic.guildID(), ic.channelID(), ic.parentChannelID())
 	if err != nil {
 		return err
 	}
@@ -118,7 +118,7 @@ func (g *Gateway) handleShopSell(ctx context.Context, ic *ictx) error {
 }
 
 func (g *Gateway) handleShopUse(ctx context.Context, ic *ictx) error {
-	camp, pack, errMsg, err := g.loadShopUseCampaign(ctx, ic.guildID())
+	camp, pack, errMsg, err := g.loadShopUseCampaign(ctx, ic.guildID(), ic.channelID(), ic.parentChannelID())
 	if err != nil {
 		return err
 	}
@@ -141,7 +141,7 @@ func (g *Gateway) handleShopUse(ctx context.Context, ic *ictx) error {
 }
 
 func (g *Gateway) handleShopCraft(ctx context.Context, ic *ictx) error {
-	camp, pack, errMsg, err := g.loadShopCampaign(ctx, ic.guildID())
+	camp, pack, errMsg, err := g.loadShopCampaign(ctx, ic.guildID(), ic.channelID(), ic.parentChannelID())
 	if err != nil {
 		return err
 	}
@@ -160,7 +160,7 @@ func (g *Gateway) handleShopCraft(ctx context.Context, ic *ictx) error {
 }
 
 func (g *Gateway) handleShopHistory(ctx context.Context, ic *ictx) error {
-	camp, _, errMsg, err := g.loadShopCampaign(ctx, ic.guildID())
+	camp, _, errMsg, err := g.loadShopCampaign(ctx, ic.guildID(), ic.channelID(), ic.parentChannelID())
 	if err != nil {
 		return err
 	}
@@ -179,7 +179,8 @@ func (g *Gateway) handleShopButton(ctx context.Context, e *events.ComponentInter
 	if e.GuildID() != nil {
 		guildID = e.GuildID().String()
 	}
-	camp, pack, errMsg, err := g.loadShopCampaign(ctx, guildID)
+	chID, parentID := interactionChannelPair(guildID != "", e.Channel())
+	camp, pack, errMsg, err := g.loadShopCampaign(ctx, guildID, chID, parentID)
 	if err != nil || errMsg != "" {
 		if errMsg == "" {
 			errMsg = "Could not load campaign storefront."
@@ -230,7 +231,8 @@ func (g *Gateway) handleShopSelectMenu(ctx context.Context, e *events.ComponentI
 	if e.GuildID() != nil {
 		guildID = e.GuildID().String()
 	}
-	_, pack, errMsg, err := g.loadShopCampaign(ctx, guildID)
+	chID, parentID := interactionChannelPair(guildID != "", e.Channel())
+	_, pack, errMsg, err := g.loadShopCampaign(ctx, guildID, chID, parentID)
 	if err != nil || errMsg != "" {
 		if errMsg == "" {
 			errMsg = "Could not load campaign storefront."
@@ -285,8 +287,8 @@ func (g *Gateway) handleShopSelectMenu(ctx context.Context, e *events.ComponentI
 	})
 }
 
-func (g *Gateway) loadShopCampaign(ctx context.Context, guildID string) (*db.Campaign, *campaignpack.Pack, string, error) {
-	camp, err := g.activeCampaign(ctx, guildID)
+func (g *Gateway) loadShopCampaign(ctx context.Context, guildID, channelID, parentChannelID string) (*db.Campaign, *campaignpack.Pack, string, error) {
+	camp, err := g.activeCampaignForChannel(ctx, guildID, channelID, parentChannelID)
 	if err != nil {
 		return nil, nil, "", err
 	}
@@ -309,8 +311,8 @@ func (g *Gateway) loadShopCampaign(ctx context.Context, guildID string) (*db.Cam
 // loadShopUseCampaign loads the active campaign and pack for /shop use without
 // requiring catalog items to be configured, since players may use looted VTT
 // consumables that are not listed in the campaign storefront.
-func (g *Gateway) loadShopUseCampaign(ctx context.Context, guildID string) (*db.Campaign, *campaignpack.Pack, string, error) {
-	camp, err := g.activeCampaign(ctx, guildID)
+func (g *Gateway) loadShopUseCampaign(ctx context.Context, guildID, channelID, parentChannelID string) (*db.Campaign, *campaignpack.Pack, string, error) {
+	camp, err := g.activeCampaignForChannel(ctx, guildID, channelID, parentChannelID)
 	if err != nil {
 		return nil, nil, "", err
 	}

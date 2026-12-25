@@ -240,7 +240,7 @@ func (g *Gateway) sendDMOnlyEventOffer(
 }
 
 func (g *Gateway) resolveEventStartInputs(ctx context.Context, ic *ictx) (*db.Campaign, *campaignpack.Pack, string, campaignpack.EventTypeSpec, string, string, error) {
-	camp, err := g.activeCampaign(ctx, ic.guildID())
+	camp, err := g.activeCampaignForInteraction(ctx, ic.guildID(), ic)
 	if err != nil {
 		return nil, nil, "", campaignpack.EventTypeSpec{}, "", "", err
 	}
@@ -427,7 +427,7 @@ func (g *Gateway) handleEventRollInvites(ctx context.Context, ic *ictx) error {
 		return err
 	}
 
-	camp, err := g.activeCampaign(ctx, ic.guildID())
+	camp, err := g.activeCampaignForInteraction(ctx, ic.guildID(), ic)
 	if err != nil {
 		return err
 	}
@@ -518,7 +518,7 @@ func formatEventStartConfirmation(spec campaignpack.EventTypeSpec, ev *db.AsyncE
 }
 
 func (g *Gateway) handleEventList(ctx context.Context, ic *ictx) error {
-	embed, components, errMsg, err := g.loadEventListView(ctx, ic.guildID(), ic.userID(), ic.canManageGuild())
+	embed, components, errMsg, err := g.loadEventListView(ctx, ic.guildID(), ic.channelID(), ic.parentChannelID(), ic.userID(), ic.canManageGuild())
 	if err != nil {
 		return err
 	}
@@ -528,8 +528,8 @@ func (g *Gateway) handleEventList(ctx context.Context, ic *ictx) error {
 	return ic.replyEmbedComponents(embed, components, true)
 }
 
-func (g *Gateway) loadEventListView(ctx context.Context, guildID, userID string, isDM bool) (discord.Embed, []discord.LayoutComponent, string, error) {
-	camp, err := g.activeCampaign(ctx, guildID)
+func (g *Gateway) loadEventListView(ctx context.Context, guildID, channelID, parentChannelID, userID string, isDM bool) (discord.Embed, []discord.LayoutComponent, string, error) {
+	camp, err := g.activeCampaignForChannel(ctx, guildID, channelID, parentChannelID)
 	if err != nil {
 		return discord.Embed{}, nil, "", err
 	}
@@ -566,7 +566,7 @@ func (g *Gateway) loadEventListView(ctx context.Context, guildID, userID string,
 }
 
 func (g *Gateway) handleEventInfo(ctx context.Context, ic *ictx) error {
-	camp, err := g.activeCampaign(ctx, ic.guildID())
+	camp, err := g.activeCampaignForInteraction(ctx, ic.guildID(), ic)
 	if err != nil {
 		return err
 	}
@@ -594,7 +594,8 @@ func (g *Gateway) handleEventListSelectMenu(ctx context.Context, e *events.Compo
 	if !ok || data.CustomID() != eventListInspectCustomID || len(strData.Values) == 0 {
 		return
 	}
-	camp, err := g.activeCampaign(ctx, componentGuildID(e))
+	chID, parentID := interactionChannelPair(componentGuildID(e) != "", e.Channel())
+	camp, err := g.activeCampaignForChannel(ctx, componentGuildID(e), chID, parentID)
 	if err != nil || camp == nil {
 		_ = e.CreateMessage(discord.MessageCreate{
 			Content: "No active campaign in this server.",
@@ -638,7 +639,8 @@ func (g *Gateway) handleEventListButton(ctx context.Context, e *events.Component
 	if data.CustomID() != eventListBackCustomID {
 		return
 	}
-	embed, comps, errMsg, err := g.loadEventListView(ctx, componentGuildID(e), e.User().ID.String(), memberCanManageGuild(e.Member()))
+	chID, parentID := interactionChannelPair(componentGuildID(e) != "", e.Channel())
+	embed, comps, errMsg, err := g.loadEventListView(ctx, componentGuildID(e), chID, parentID, e.User().ID.String(), memberCanManageGuild(e.Member()))
 	if err != nil || errMsg != "" {
 		if errMsg == "" {
 			errMsg = "Could not reload the event list."

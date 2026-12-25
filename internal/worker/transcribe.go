@@ -84,18 +84,18 @@ func (w *Worker) handleTranscribeSession(ctx context.Context, raw json.RawMessag
 		// Transcription/storage failures are usually transient — only tell the
 		// players it failed once we've stopped retrying.
 		if lastAttempt {
-			w.markFailed(ctx, sessionID, p.GuildID, "Transcription failed. Please try again later.")
+			w.markFailed(ctx, sessionID, p.GuildID, sess.CampaignID, "Transcription failed. Please try again later.")
 		}
 		return fmt.Errorf("transcribe: %w", err)
 	}
 	if !hadAudio {
 		// No audio ever made it to storage — retrying can't conjure it.
-		w.markFailed(ctx, sessionID, p.GuildID, "No audio was captured for that session.")
+		w.markFailed(ctx, sessionID, p.GuildID, sess.CampaignID, "No audio was captured for that session.")
 		return queue.Permanent(fmt.Errorf("session %s has no audio", sessionID))
 	}
 	if strings.TrimSpace(transcript) == "" {
 		// The recording had no speech — a retry produces the same empty result.
-		w.markFailed(ctx, sessionID, p.GuildID, "The recording had no discernible speech to transcribe.")
+		w.markFailed(ctx, sessionID, p.GuildID, sess.CampaignID, "The recording had no discernible speech to transcribe.")
 		return queue.Permanent(fmt.Errorf("session %s produced an empty transcript", sessionID))
 	}
 	metrics.AIRequests.WithLabelValues("transcribe", "ok").Inc()
@@ -157,9 +157,9 @@ func (w *Worker) handleTranscribeSession(ctx context.Context, raw json.RawMessag
 		metrics.AIRequests.WithLabelValues("embed", "ok").Inc()
 	}
 
-	// 5) Post the notes to the guild's notes channel (fall back to the voice
-	// channel the session was recorded in).
-	channelID := w.notesChannel(ctx, p.GuildID, sess.VoiceChannelID)
+	// 5) Post the notes to the campaign's notes channel (falling back to the
+	// guild's notes channel, then the voice channel the session was recorded in).
+	channelID := w.notesChannel(ctx, p.GuildID, sess.CampaignID, sess.VoiceChannelID)
 	w.postNotes(channelID, campName, notes)
 
 	// 6) Kick off campaign-state extraction as a SEPARATE job so it never
@@ -355,11 +355,12 @@ func (w *Worker) transcribeUserTrack(ctx context.Context, sess *db.Session, keys
 	return out.String(), nil
 }
 
-// notesChannel resolves where to post: the guild's configured notes channel if
-// set, otherwise the provided fallback channel.
-func (w *Worker) notesChannel(ctx context.Context, guildID, fallback string) string {
-	if g, err := w.store.GetGuild(ctx, guildID); err == nil && g.NotesChannelID != "" {
-		return g.NotesChannelID
+// notesChannel resolves where to post: the campaign's configured notes channel
+// if set, else the guild's configured notes channel, otherwise the provided
+// fallback channel.
+func (w *Worker) notesChannel(ctx context.Context, guildID string, campaignID uuid.UUID, fallback string) string {
+	if ch, err := w.store.ResolveNotesChannel(ctx, guildID, campaignID); err == nil && ch != "" {
+		return ch
 	}
 	return fallback
 }
@@ -398,10 +399,10 @@ func (w *Worker) postNotes(channelID, campaign, notes string) {
 }
 
 // markFailed records a failed session and notifies the channel.
-func (w *Worker) markFailed(ctx context.Context, sessionID uuid.UUID, guildID, msg string) {
+func (w *Worker) markFailed(ctx context.Context, sessionID uuid.UUID, guildID string, campaignID uuid.UUID, msg string) {
 	_ = w.store.SetSessionResult(ctx, sessionID, "", "", "failed")
-	// Best-effort notify in the notes channel.
-	if ch := w.notesChannel(ctx, guildID, ""); ch != "" {
+	// Best-effort notify in the campaign/guild notes channel.
+	if ch := w.notesChannel(ctx, guildID, campaignID, ""); ch != "" {
 		w.notify(guildID, ch, "⚠️ "+msg)
 	}
 }

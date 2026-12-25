@@ -7,12 +7,55 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
 	"github.com/stephencshelton/discord-dnd-bot/internal/discordfmt"
 	"github.com/stephencshelton/discord-dnd-bot/internal/logging"
 	"github.com/stephencshelton/discord-dnd-bot/internal/queue"
 )
+
+// campaignResolverStore is the narrow slice of *db.Store needed to resolve
+// the campaign for a channel, allowing pure-Go unit tests without PostgreSQL.
+type campaignResolverStore interface {
+	GetChannelCampaign(ctx context.Context, guildID, channelID string) (*db.Campaign, error)
+	GetActiveCampaign(ctx context.Context, guildID string) (*db.Campaign, error)
+}
+
+// resolveCampaignForChannelStore resolves the campaign targeting a Discord
+// channel in precedence order:
+//  1. direct channel binding in channel_campaigns for channelID;
+//  2. parent channel binding for parentChannelID (so threads inside a bound
+//     channel automatically inherit its campaign);
+//  3. guild-wide active_campaign fallback.
+func resolveCampaignForChannelStore(ctx context.Context, st campaignResolverStore, guildID, channelID, parentChannelID string) (*db.Campaign, error) {
+	if channelID != "" {
+		c, err := st.GetChannelCampaign(ctx, guildID, channelID)
+		if err == nil {
+			return c, nil
+		}
+		if !errors.Is(err, db.ErrNotFound) {
+			return nil, err
+		}
+	}
+	if parentChannelID != "" && parentChannelID != channelID {
+		c, err := st.GetChannelCampaign(ctx, guildID, parentChannelID)
+		if err == nil {
+			return c, nil
+		}
+		if !errors.Is(err, db.ErrNotFound) {
+			return nil, err
+		}
+	}
+	return st.GetActiveCampaign(ctx, guildID)
+}
+
+// resolveCampaignForChannel resolves the campaign for a Discord channel (or
+// thread) in guildID, falling back to the guild's active campaign.
+func (g *Gateway) resolveCampaignForChannel(ctx context.Context, guildID, channelID, parentChannelID string) (*db.Campaign, error) {
+	return resolveCampaignForChannelStore(ctx, g.store, guildID, channelID, parentChannelID)
+}
 
 // activeCampaign resolves the guild's active campaign or returns a user-facing
 // error suitable for followup.
@@ -22,6 +65,77 @@ func (g *Gateway) activeCampaign(ctx context.Context, guildID string) (*db.Campa
 		return nil, errors.New("no active campaign — create one with `/campaign create` then `/campaign activate`")
 	}
 	return c, err
+}
+
+// activeCampaignForChannel resolves the campaign bound to channelID (or its
+// parentChannelID if a thread), falling back to the guild's active campaign,
+// and maps db.ErrNotFound to the standard user-facing prompt.
+func (g *Gateway) activeCampaignForChannel(ctx context.Context, guildID, channelID, parentChannelID string) (*db.Campaign, error) {
+	c, err := g.resolveCampaignForChannel(ctx, guildID, channelID, parentChannelID)
+	if errors.Is(err, db.ErrNotFound) {
+		return nil, errors.New("no active campaign — create one with `/campaign create` then `/campaign activate`")
+	}
+	return c, err
+}
+
+// activeCampaignForInteraction resolves the campaign for a slash-command
+// interaction. Guild invocations check the channel (and thread parent) binding
+// before falling back to the guild's active campaign; DM invocations skip
+// channel bindings and use the resolved guild's active campaign.
+func (g *Gateway) activeCampaignForInteraction(ctx context.Context, guildID string, ic *ictx) (*db.Campaign, error) {
+	channelID := ""
+	parentID := ""
+	if ic != nil && ic.guildID() != "" {
+		channelID = ic.channelID()
+		parentID = ic.parentChannelID()
+	}
+	return g.activeCampaignForChannel(ctx, guildID, channelID, parentID)
+}
+
+// checkCampaignChannelBindAccess enforces server-only, Manage Server/Admin
+// RBAC, and non-thread guards for /campaign bind and /campaign unbind.
+func checkCampaignChannelBindAccess(action string, inGuild, canManageGuild, isThread bool, parentChannelID string) string {
+	if !inGuild {
+		return fmt.Sprintf("Use `/campaign %s` inside a server channel.", action)
+	}
+	if !canManageGuild {
+		return fmt.Sprintf("`/campaign %s` requires **Manage Server** or **Administrator** permissions.", action)
+	}
+	if isThread {
+		if parentChannelID != "" {
+			return fmt.Sprintf("Threads automatically inherit their parent channel's campaign binding. Run `/campaign %s` in <#%s> instead.", action, parentChannelID)
+		}
+		return fmt.Sprintf("Threads automatically inherit their parent channel's campaign binding. Run `/campaign %s` in the parent channel instead.", action)
+	}
+	return ""
+}
+
+// formatCampaignList renders /campaign list output, marking the guild's active
+// campaign and listing any channels bound to each campaign.
+func formatCampaignList(camps []db.Campaign, active *db.Campaign, bindings []db.ChannelCampaignBinding) string {
+	boundByCamp := make(map[uuid.UUID][]string)
+	for _, b := range bindings {
+		boundByCamp[b.CampaignID] = append(boundByCamp[b.CampaignID], fmt.Sprintf("<#%s>", b.ChannelID))
+	}
+	var b strings.Builder
+	for _, c := range camps {
+		marker := "•"
+		if active != nil && active.ID == c.ID {
+			marker = "▶"
+		}
+		line := fmt.Sprintf("%s **%s**", marker, c.Name)
+		if c.System != "" {
+			line += " *(" + c.System + ")*"
+		}
+		if channels := boundByCamp[c.ID]; len(channels) > 0 {
+			line += " — bound to " + strings.Join(channels, ", ")
+		}
+		if c.Archived {
+			line += " — archived"
+		}
+		b.WriteString(listLine(line) + "\n")
+	}
+	return b.String()
 }
 
 // listLineLimit caps a single entry's line in a listing. Listings are indexes:
@@ -76,22 +190,8 @@ func (g *Gateway) handleCampaign(ctx context.Context, ic *ictx) error {
 			return ic.reply("No campaigns yet. Create one with `/campaign create`.", true)
 		}
 		active, _ := g.store.GetActiveCampaign(ctx, guildID)
-		var b strings.Builder
-		for _, c := range camps {
-			marker := "•"
-			if active != nil && active.ID == c.ID {
-				marker = "▶"
-			}
-			line := fmt.Sprintf("%s **%s**", marker, c.Name)
-			if c.System != "" {
-				line += " *(" + c.System + ")*"
-			}
-			if c.Archived {
-				line += " — archived"
-			}
-			b.WriteString(listLine(line) + "\n")
-		}
-		return ic.replyLong(b.String(), true)
+		bindings, _ := g.store.ListChannelCampaignBindings(ctx, guildID)
+		return ic.replyLong(formatCampaignList(camps, active, bindings), true)
 
 	case "activate":
 		name := ic.optString("name")
@@ -103,6 +203,33 @@ func (g *Gateway) handleCampaign(ctx context.Context, ic *ictx) error {
 			return err
 		}
 		return ic.reply(fmt.Sprintf("▶ Active campaign is now **%s**.", c.Name), false)
+
+	case "bind":
+		if denied := checkCampaignChannelBindAccess("bind", ic.guildID() != "", ic.canManageGuild(), ic.isThread(), ic.parentChannelID()); denied != "" {
+			return ic.reply(denied, true)
+		}
+		name := ic.optString("name")
+		c, err := g.findCampaignByName(ctx, guildID, name)
+		if err != nil {
+			return ic.reply(err.Error(), true)
+		}
+		if err := g.store.BindChannelCampaign(ctx, ic.channelID(), guildID, c.ID); err != nil {
+			return err
+		}
+		return ic.reply(fmt.Sprintf("📌 Bound <#%s> to campaign **%s**. Commands and threads in this channel will now target **%s**.", ic.channelID(), c.Name, c.Name), false)
+
+	case "unbind":
+		if denied := checkCampaignChannelBindAccess("unbind", ic.guildID() != "", ic.canManageGuild(), ic.isThread(), ic.parentChannelID()); denied != "" {
+			return ic.reply(denied, true)
+		}
+		removed, err := g.store.UnbindChannelCampaign(ctx, ic.channelID(), guildID)
+		if err != nil {
+			return err
+		}
+		if !removed {
+			return ic.reply("This channel isn't bound to a specific campaign (it already uses the server's active campaign).", true)
+		}
+		return ic.reply(fmt.Sprintf("🔓 Unbound <#%s>. Commands here will now use the server's active campaign.", ic.channelID()), false)
 
 	case "archive":
 		name := ic.optString("name")
@@ -198,7 +325,7 @@ func (g *Gateway) handleCharacter(ctx context.Context, ic *ictx) error {
 	if !ok {
 		return ic.reply(dmGuildHelp, true)
 	}
-	camp, err := g.activeCampaign(ctx, guildID)
+	camp, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}
@@ -265,7 +392,7 @@ func (g *Gateway) handleWorld(ctx context.Context, ic *ictx) error {
 	if !ok {
 		return ic.reply(dmGuildHelp, true)
 	}
-	camp, err := g.activeCampaign(ctx, guildID)
+	camp, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}

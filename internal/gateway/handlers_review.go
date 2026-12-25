@@ -98,7 +98,7 @@ func (g *Gateway) handleReviewSession(ctx context.Context, ic *ictx) error {
 	if guildID == "" {
 		return ic.reply("Use `/review-session` inside a server.", true)
 	}
-	camp, err := g.activeCampaign(ctx, guildID)
+	camp, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}
@@ -663,12 +663,12 @@ func ptr[T any](v T) *T { return &v }
 
 // reviewSessionAutocomplete suggests recent sessions that still have pending
 // proposals, for the /review-session session_id option.
-func (g *Gateway) reviewSessionAutocomplete(ctx context.Context, guildID, userID string, add func(name, value string) bool) {
+func (g *Gateway) reviewSessionAutocomplete(ctx context.Context, guildID, channelID, parentChannelID, userID string, add func(name, value string) bool) {
 	gid, ok := g.resolveGuild(ctx, guildID, userID)
 	if !ok {
 		return
 	}
-	camp, err := g.store.GetActiveCampaign(ctx, gid)
+	camp, err := g.resolveCampaignForChannel(ctx, gid, channelID, parentChannelID)
 	if err != nil {
 		return
 	}

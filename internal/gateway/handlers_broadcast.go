@@ -40,7 +40,7 @@ func (g *Gateway) handleBroadcastRun(ctx context.Context, ic *ictx, guildID stri
 	if _, err := g.store.EnsureGuild(ctx, guildID); err != nil {
 		return err
 	}
-	camp, err := g.activeCampaign(ctx, guildID)
+	camp, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}

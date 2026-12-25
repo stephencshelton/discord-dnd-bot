@@ -17,15 +17,26 @@ type Guild struct {
 
 // Campaign is a single ongoing story within a guild.
 type Campaign struct {
-	ID        uuid.UUID
-	GuildID   string
-	Name      string
-	System    string
-	Premise   string
-	Config    json.RawMessage
-	Archived  bool
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	ID             uuid.UUID
+	GuildID        string
+	Name           string
+	System         string
+	Premise        string
+	Config         json.RawMessage
+	NotesChannelID string
+	Archived       bool
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+}
+
+// ChannelCampaignBinding maps a Discord channel to a specific campaign so
+// multiple campaigns in the same guild can run concurrently in separate
+// channels without sharing the guild's single active_campaign pointer.
+type ChannelCampaignBinding struct {
+	ChannelID  string
+	GuildID    string
+	CampaignID uuid.UUID
+	UpdatedAt  time.Time
 }
 
 // PlayerCharacter is a hero owned by a Discord user.

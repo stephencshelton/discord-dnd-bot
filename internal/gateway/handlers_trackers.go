@@ -57,7 +57,7 @@ func (g *Gateway) handleClock(ctx context.Context, ic *ictx) error {
 }
 
 func (g *Gateway) clockStatus(ctx context.Context, ic *ictx, guildID string) error {
-	c, err := g.activeCampaign(ctx, guildID)
+	c, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}
@@ -78,7 +78,7 @@ func (g *Gateway) clockSet(ctx context.Context, ic *ictx, guildID string) error 
 	if !ic.canManageGuild() {
 		return ic.reply(errClockManageRequired, true)
 	}
-	c, err := g.activeCampaign(ctx, guildID)
+	c, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}
@@ -130,7 +130,7 @@ func (g *Gateway) clockTick(ctx context.Context, ic *ictx, guildID string) error
 	if !ic.canManageGuild() {
 		return ic.reply(errClockManageRequired, true)
 	}
-	c, err := g.activeCampaign(ctx, guildID)
+	c, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}
@@ -167,7 +167,7 @@ func (g *Gateway) clockReset(ctx context.Context, ic *ictx, guildID string) erro
 	if !ic.canManageGuild() {
 		return ic.reply(errClockManageRequired, true)
 	}
-	c, err := g.activeCampaign(ctx, guildID)
+	c, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}
@@ -219,7 +219,7 @@ func (g *Gateway) handleMeter(ctx context.Context, ic *ictx) error {
 }
 
 func (g *Gateway) meterShow(ctx context.Context, ic *ictx, guildID string) error {
-	c, err := g.activeCampaign(ctx, guildID)
+	c, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}
@@ -260,7 +260,7 @@ func (g *Gateway) meterAdjust(ctx context.Context, ic *ictx, guildID string) err
 	if !ic.canManageGuild() {
 		return ic.reply(errMeterManageRequired, true)
 	}
-	c, err := g.activeCampaign(ctx, guildID)
+	c, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}
@@ -333,7 +333,7 @@ func (g *Gateway) meterRefill(ctx context.Context, ic *ictx, guildID string) err
 	if !ic.canManageGuild() {
 		return ic.reply(errMeterManageRequired, true)
 	}
-	c, err := g.activeCampaign(ctx, guildID)
+	c, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}
@@ -821,7 +821,8 @@ func (g *Gateway) handleClockSelectMenu(ctx context.Context, e *events.Component
 	}
 	selectedKey := strings.TrimSpace(strData.Values[0])
 
-	camp, err := g.activeCampaign(ctx, e.GuildID().String())
+	chID, parentID := interactionChannelPair(true, e.Channel())
+	camp, err := g.activeCampaignForChannel(ctx, e.GuildID().String(), chID, parentID)
 	if err != nil {
 		_ = e.CreateMessage(discord.MessageCreate{Content: err.Error(), Flags: discord.MessageFlagEphemeral})
 		return
@@ -856,7 +857,8 @@ func (g *Gateway) handleClockButton(ctx context.Context, e *events.ComponentInte
 	if !ok {
 		return
 	}
-	camp, err := g.activeCampaign(ctx, e.GuildID().String())
+	chID, parentID := interactionChannelPair(true, e.Channel())
+	camp, err := g.activeCampaignForChannel(ctx, e.GuildID().String(), chID, parentID)
 	if err != nil {
 		_ = e.CreateMessage(discord.MessageCreate{Content: err.Error(), Flags: discord.MessageFlagEphemeral})
 		return

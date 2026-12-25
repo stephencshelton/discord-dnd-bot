@@ -392,7 +392,8 @@ func (g *Gateway) handleShareButton(ctx context.Context, e *events.ComponentInte
 		_ = e.CreateMessage(discord.MessageCreate{Embeds: []discord.Embed{shared}})
 
 	case "world":
-		camp, err := g.activeCampaign(ctx, guildID)
+		chID, parentID := interactionChannelPair(componentGuildID(e) != "", e.Channel())
+		camp, err := g.activeCampaignForChannel(ctx, guildID, chID, parentID)
 		if err != nil {
 			_ = e.CreateMessage(discord.MessageCreate{
 				Content: err.Error(),
@@ -419,7 +420,8 @@ func (g *Gateway) handleShareButton(ctx context.Context, e *events.ComponentInte
 		g.postSharedEmbed(e, embed, overflow)
 
 	case "char":
-		camp, err := g.activeCampaign(ctx, guildID)
+		chID, parentID := interactionChannelPair(componentGuildID(e) != "", e.Channel())
+		camp, err := g.activeCampaignForChannel(ctx, guildID, chID, parentID)
 		if err != nil {
 			_ = e.CreateMessage(discord.MessageCreate{
 				Content: err.Error(),
@@ -567,7 +569,8 @@ func (g *Gateway) handleInspectSelectMenu(ctx context.Context, e *events.Compone
 		})
 		return
 	}
-	camp, err := g.activeCampaign(ctx, guildID)
+	chID, parentID := interactionChannelPair(componentGuildID(e) != "", e.Channel())
+	camp, err := g.activeCampaignForChannel(ctx, guildID, chID, parentID)
 	if err != nil {
 		_ = e.CreateMessage(discord.MessageCreate{
 			Content: err.Error(),

@@ -117,6 +117,59 @@ func (ic *ictx) displayName() string {
 // channelID returns the interaction's channel ID as a string.
 func (ic *ictx) channelID() string { return ic.e.Channel().ID().String() }
 
+// isThreadChannelType reports whether t is a Discord guild thread channel type.
+func isThreadChannelType(t discord.ChannelType) bool {
+	switch t {
+	case discord.ChannelTypeGuildNewsThread,
+		discord.ChannelTypeGuildPublicThread,
+		discord.ChannelTypeGuildPrivateThread:
+		return true
+	default:
+		return false
+	}
+}
+
+// threadParentChannelID returns the parent channel ID when ch is a Discord
+// guild thread, or "" for non-thread channels (whose ParentID is a category,
+// not a bindable text channel).
+func threadParentChannelID(ch discord.Channel) string {
+	if ch == nil || !isThreadChannelType(ch.Type()) {
+		return ""
+	}
+	if gc, ok := ch.(discord.GuildChannel); ok {
+		if pid := gc.ParentID(); pid != nil {
+			return pid.String()
+		}
+	}
+	return ""
+}
+
+// isThread reports whether the interaction was invoked inside a guild thread.
+func (ic *ictx) isThread() bool {
+	if ic == nil || ic.e == nil {
+		return false
+	}
+	return ic.e.Channel().MessageChannel != nil && isThreadChannelType(ic.e.Channel().Type())
+}
+
+// parentChannelID returns the parent channel ID if the interaction was invoked
+// inside a guild thread, or "" otherwise.
+func (ic *ictx) parentChannelID() string {
+	if ic == nil || ic.e == nil {
+		return ""
+	}
+	return threadParentChannelID(ic.e.Channel().MessageChannel)
+}
+
+// interactionChannelPair extracts (channelID, parentChannelID) for a guild
+// component/modal/autocomplete interaction, returning empty strings in DMs.
+func interactionChannelPair(inGuild bool, ch discord.InteractionChannel) (channelID, parentChannelID string) {
+	if !inGuild || ch.MessageChannel == nil {
+		return "", ""
+	}
+	return ch.ID().String(), threadParentChannelID(ch.MessageChannel)
+}
+
 // commandName returns the top-level command name.
 func (ic *ictx) commandName() string { return ic.data.CommandName() }
 
