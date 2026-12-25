@@ -12,11 +12,11 @@ import (
 	"github.com/stephencshelton/discord-dnd-bot/internal/queue"
 )
 
-// handleBroadcast routes /broadcast subcommands (currently `run`). Guild-only
-// and restricted to Manage Server / Administrator because generating and
-// publishing in-world broadcasts triggers LLM generation and optional outbound
-// webhooks. Defers ephemerally and enqueues JobGenerateBroadcast to Redis so
-// the gateway never blocks on slow AI calls.
+// handleBroadcast routes /broadcast subcommands (`run`, `previously-on`).
+// Guild-only and restricted to Manage Server / Administrator because generating
+// broadcasts and pre-session digests triggers LLM generation, optional art
+// generation, and optional outbound webhooks. Enqueues jobs onto Redis so the
+// gateway never blocks on slow AI calls.
 func (g *Gateway) handleBroadcast(ctx context.Context, ic *ictx) error {
 	guildID := ic.guildID()
 	if guildID == "" {
@@ -32,6 +32,8 @@ func (g *Gateway) handleBroadcast(ctx context.Context, ic *ictx) error {
 	switch ic.subcommand() {
 	case "run":
 		return g.handleBroadcastRun(ctx, ic, guildID)
+	case "previously-on":
+		return g.handleBroadcastPreviouslyOn(ctx, ic, guildID)
 	}
 	return fmt.Errorf("unknown broadcast subcommand %q", ic.subcommand())
 }
@@ -94,4 +96,42 @@ func (g *Gateway) handleBroadcastRun(ctx context.Context, ic *ictx, guildID stri
 	logging.FromContext(ctx, g.log).Info("broadcast run queued",
 		"campaign", camp.ID, "guild", guildID, "window_key", windowKey, "mode", mode, "user", ic.userID())
 	return ic.followup(fmt.Sprintf("📡 Queued in-world broadcast (`%s`) for **%s**. %s", windowKey, camp.Name, note))
+}
+
+func (g *Gateway) handleBroadcastPreviouslyOn(ctx context.Context, ic *ictx, guildID string) error {
+	if _, err := g.store.EnsureGuild(ctx, guildID); err != nil {
+		return err
+	}
+	camp, err := g.activeCampaignForInteraction(ctx, guildID, ic)
+	if err != nil {
+		return ic.reply(err.Error(), true)
+	}
+
+	targetChannel := ic.channelID()
+	if ch, rerr := g.store.ResolveNotesChannel(ctx, guildID, camp.ID); rerr == nil && strings.TrimSpace(ch) != "" {
+		targetChannel = strings.TrimSpace(ch)
+	}
+
+	includeArt := true
+	if v, ok := ic.optBoolOpt("include_art"); ok {
+		includeArt = v
+	}
+
+	payload := queue.PreviouslyOnPayload{
+		GuildID:        guildID,
+		CampaignID:     camp.ID.String(),
+		ChannelID:      targetChannel,
+		RequestedBy:    ic.userID(),
+		IncludeArt:     includeArt,
+		IdempotencyKey: fmt.Sprintf("previously-on:manual:%s", ic.interactionID()),
+	}
+	if err := g.queue.Enqueue(ctx, queue.JobPreviouslyOn, payload); err != nil {
+		logging.FromContext(ctx, g.log).Error("broadcast previously-on: enqueue job",
+			"campaign", camp.ID, "channel", targetChannel, "err", err)
+		return ic.reply("I couldn't enqueue the 'Previously On…' digest job. Please try again.", true)
+	}
+
+	logging.FromContext(ctx, g.log).Info("broadcast previously-on queued",
+		"campaign", camp.ID, "guild", guildID, "channel", targetChannel, "include_art", includeArt, "user", ic.userID())
+	return ic.reply(fmt.Sprintf("🎬 Generating your 'Previously On…' digest — I'll post it in <#%s> shortly.", targetChannel), true)
 }

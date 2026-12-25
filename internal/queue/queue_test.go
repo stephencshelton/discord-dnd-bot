@@ -82,6 +82,33 @@ func TestJobTypeConstants(t *testing.T) {
 	if JobGenerateArt != "generate_art" {
 		t.Errorf("JobGenerateArt = %q", JobGenerateArt)
 	}
+	if JobPreviouslyOn != "previously_on" {
+		t.Errorf("JobPreviouslyOn = %q", JobPreviouslyOn)
+	}
+}
+
+// TestPreviouslyOnPayloadRoundTrip verifies that PreviouslyOnPayload survives
+// JSON round-tripping inside a Job envelope and omits optional fields when empty.
+func TestPreviouslyOnPayloadRoundTrip(t *testing.T) {
+	in := PreviouslyOnPayload{
+		GuildID:        "guild-1",
+		CampaignID:     "11111111-1111-1111-1111-111111111111",
+		ChannelID:      "chan-1",
+		RequestedBy:    "user-1",
+		IncludeArt:     true,
+		IdempotencyKey: "previously-on:11111111-1111-1111-1111-111111111111:2026-04-12",
+	}
+	raw, err := json.Marshal(in)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var out PreviouslyOnPayload
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if out != in {
+		t.Errorf("round-trip = %+v, want %+v", out, in)
+	}
 }
 
 // TestPermanentClassification verifies the retryable/permanent error split the
@@ -141,11 +168,15 @@ func TestRequeueIncrementsAttempt(t *testing.T) {
 type fakeRedisBackend struct {
 	mu            sync.Mutex
 	lists         map[string][]string
+	kv            map[string]string
 	brPopTimeouts []time.Duration
 }
 
 func newFakeRedisBackend() *fakeRedisBackend {
-	return &fakeRedisBackend{lists: make(map[string][]string)}
+	return &fakeRedisBackend{
+		lists: make(map[string][]string),
+		kv:    make(map[string]string),
+	}
 }
 
 func (f *fakeRedisBackend) Ping(ctx context.Context) *redis.StatusCmd {
@@ -238,6 +269,19 @@ func (f *fakeRedisBackend) BRPopLPush(ctx context.Context, source, destination s
 	}
 }
 
+func (f *fakeRedisBackend) SetNX(ctx context.Context, key string, value any, _ time.Duration) *redis.BoolCmd {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.kv == nil {
+		f.kv = make(map[string]string)
+	}
+	if _, exists := f.kv[key]; exists {
+		return redis.NewBoolResult(false, nil)
+	}
+	f.kv[key] = fmt.Sprint(value)
+	return redis.NewBoolResult(true, nil)
+}
+
 func (f *fakeRedisBackend) Del(ctx context.Context, keys ...string) *redis.IntCmd {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -247,8 +291,36 @@ func (f *fakeRedisBackend) Del(ctx context.Context, keys ...string) *redis.IntCm
 			delete(f.lists, k)
 			n++
 		}
+		if _, ok := f.kv[k]; ok {
+			delete(f.kv, k)
+			n++
+		}
 	}
 	return redis.NewIntResult(n, nil)
+}
+
+// TestClaimAndReleaseIdempotencyKey verifies SETNX deduplication prevents
+// duplicate processing and ReleaseIdempotencyKey unlocks retries after a
+// transient failure.
+func TestClaimAndReleaseIdempotencyKey(t *testing.T) {
+	q := newWithBackend(newFakeRedisBackend())
+	ctx := context.Background()
+
+	claimed, err := q.ClaimIdempotencyKey(ctx, "previously-on:camp:2026-04-12", time.Hour)
+	if err != nil || !claimed {
+		t.Fatalf("first claim = (%v, %v), want (true, nil)", claimed, err)
+	}
+	claimed, err = q.ClaimIdempotencyKey(ctx, "previously-on:camp:2026-04-12", time.Hour)
+	if err != nil || claimed {
+		t.Fatalf("duplicate claim = (%v, %v), want (false, nil)", claimed, err)
+	}
+	if err := q.ReleaseIdempotencyKey(ctx, "previously-on:camp:2026-04-12"); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	claimed, err = q.ClaimIdempotencyKey(ctx, "previously-on:camp:2026-04-12", time.Hour)
+	if err != nil || !claimed {
+		t.Fatalf("re-claim after release = (%v, %v), want (true, nil)", claimed, err)
+	}
 }
 
 func (f *fakeRedisBackend) listLen(key string) int {

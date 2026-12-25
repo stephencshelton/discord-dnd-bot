@@ -58,6 +58,10 @@ const (
 	// default; Redis + worker serve as the overflow, transient-retry, and
 	// rolling-deploy fallback path.
 	JobCopilotTurn JobType = "copilot_turn"
+	// JobPreviouslyOn: generate and post a "Previously On…" pre-session
+	// cold-open digest (and optionally enqueue a multimodal episode title card)
+	// grounded in the latest session notes and between-session activity (#132).
+	JobPreviouslyOn JobType = "previously_on"
 )
 
 // Job is a unit of asynchronous work. Payload is type-specific JSON.
@@ -187,6 +191,20 @@ type CopilotTurnPayload struct {
 	AutoReset bool      `json:"auto_reset,omitempty"`
 }
 
+// PreviouslyOnPayload requests worker generation of a "Previously On…"
+// pre-session cold-open digest (#132). RequestedBy is empty for scheduled T-24h
+// runs (so 0-session campaigns skip silently) and set to the invoking Discord
+// user ID for on-demand /broadcast previously-on runs. IdempotencyKey dedupes
+// at-least-once Redis retries and repeated scheduled triggers.
+type PreviouslyOnPayload struct {
+	GuildID        string `json:"guild_id"`
+	CampaignID     string `json:"campaign_id"`
+	ChannelID      string `json:"channel_id"`
+	RequestedBy    string `json:"requested_by,omitempty"`
+	IncludeArt     bool   `json:"include_art,omitempty"`
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
+}
+
 const (
 	// queueKey is the main pending-jobs list for general worker jobs (LPUSH to
 	// enqueue, the tail is consumed oldest-first).
@@ -208,6 +226,10 @@ const (
 	// KEDA keep the GPU STT deployment alive during long transcriptions without
 	// ever waking STT for non-transcription jobs.
 	transcribeProcessingKey = transcribeQueueKey + ":processing"
+
+	// idempotencyKeyPrefix namespaces SETNX job-deduplication keys so they
+	// never collide with queue list keys.
+	idempotencyKeyPrefix = "discord-dnd-bot:idem:"
 
 	// dequeuePollSlice bounds each blocking BRPOPLPUSH slice when Dequeue waits
 	// across both the transcribe and general lists. Redis BRPOPLPUSH takes
@@ -277,6 +299,7 @@ type redisBackend interface {
 	LRem(ctx context.Context, key string, count int64, value any) *redis.IntCmd
 	RPopLPush(ctx context.Context, source, destination string) *redis.StringCmd
 	BRPopLPush(ctx context.Context, source, destination string, timeout time.Duration) *redis.StringCmd
+	SetNX(ctx context.Context, key string, value any, expiration time.Duration) *redis.BoolCmd
 	Del(ctx context.Context, keys ...string) *redis.IntCmd
 }
 
@@ -306,6 +329,34 @@ func (q *Queue) Ping(ctx context.Context) error { return q.rdb.Ping(ctx).Err() }
 
 // Close releases the client.
 func (q *Queue) Close() error { return q.rdb.Close() }
+
+// ClaimIdempotencyKey atomically claims key in Redis via SETNX with ttl so
+// at-least-once job retries or duplicate scheduled enqueues never double-post.
+// Empty keys are treated as unguarded (returns true, nil).
+func (q *Queue) ClaimIdempotencyKey(ctx context.Context, key string, ttl time.Duration) (bool, error) {
+	if key == "" {
+		return true, nil
+	}
+	ok, err := q.rdb.SetNX(ctx, idempotencyKeyPrefix+key, "1", ttl).Result()
+	if err != nil {
+		metrics.ComponentError("redis", "claim_idempotency")
+		return false, err
+	}
+	return ok, nil
+}
+
+// ReleaseIdempotencyKey deletes a previously claimed idempotency key so a
+// retryable failure before delivery can be retried cleanly.
+func (q *Queue) ReleaseIdempotencyKey(ctx context.Context, key string) error {
+	if key == "" {
+		return nil
+	}
+	if err := q.rdb.Del(ctx, idempotencyKeyPrefix+key).Err(); err != nil {
+		metrics.ComponentError("redis", "release_idempotency")
+		return err
+	}
+	return nil
+}
 
 // Depth returns the number of jobs currently OUTSTANDING across both the
 // general and transcribe queues — pending plus in-flight (on their respective

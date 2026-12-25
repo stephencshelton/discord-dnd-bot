@@ -141,6 +141,9 @@ func (w *Worker) registerDefaultHandlers() {
 	w.mustRegister(queue.JobCopilotTurn, func(ctx context.Context, job *queue.Job) error {
 		return w.handleCopilotTurn(ctx, job.Payload)
 	})
+	w.mustRegister(queue.JobPreviouslyOn, func(ctx context.Context, job *queue.Job) error {
+		return w.handlePreviouslyOn(ctx, job.Payload)
+	})
 }
 
 // dispatch looks up the registered handler for job.Type and invokes it.

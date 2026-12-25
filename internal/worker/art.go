@@ -208,7 +208,12 @@ func (w *Worker) handleGenerateArt(ctx context.Context, raw json.RawMessage) err
 		w.log.Warn("persist art to storage failed", "err", serr)
 	}
 
-	caption := fmt.Sprintf("🎨 Art for <@%s>: %s", p.UserID, truncate(p.Prompt, 180))
+	var caption string
+	if strings.TrimSpace(p.UserID) != "" {
+		caption = fmt.Sprintf("🎨 Art for <@%s>: %s", p.UserID, truncate(p.Prompt, 180))
+	} else {
+		caption = fmt.Sprintf("🎨 Episode Title Card: %s", truncate(p.Prompt, 180))
+	}
 	if err := w.sendMessage(p.ChannelID, discord.MessageCreate{
 		Content: caption,
 		Files:   []*discord.File{discord.NewFile("scene.png", "", bytes.NewReader(imgBytes))},
