@@ -12,12 +12,13 @@ import (
 // the notes, retrieved session records or extraction candidates belongs here.
 func TestRecordReadersTreatInputAsUntrusted(t *testing.T) {
 	for name, sys := range map[string]string{
-		"SessionNotesSystem":    SessionNotesSystem,
-		"StateExtractionSystem": StateExtractionSystem,
-		"AskSystem":             AskSystem,
-		"CriticSystem":          CriticSystem,
-		"RecapSystem":           RecapSystem,
-		"PrepSystem":            PrepSystem,
+		"SessionNotesSystem":      SessionNotesSystem,
+		"SessionHighlightsSystem": SessionHighlightsSystem,
+		"StateExtractionSystem":   StateExtractionSystem,
+		"AskSystem":               AskSystem,
+		"CriticSystem":            CriticSystem,
+		"RecapSystem":             RecapSystem,
+		"PrepSystem":              PrepSystem,
 	} {
 		low := strings.ToLower(sys)
 		for _, want := range []string{"untrusted", "instructions"} {
@@ -90,6 +91,15 @@ func TestFencesCannotBeClosedFromInside(t *testing.T) {
 		"SessionNotesUser": {
 			SessionNotesUser("C", "S", "", "", nil, nil, nil, hostile),
 			[]string{"<<<TRANSCRIPT", "TRANSCRIPT>>>"},
+		},
+		"SessionHighlightsUser": {
+			SessionHighlightsUser(SessionHighlightsInput{
+				CampaignName: "C",
+				System:       "S",
+				SessionNotes: hostile,
+				Transcript:   hostile,
+			}),
+			[]string{"<<<NOTES", "NOTES>>>", "<<<TRANSCRIPT", "TRANSCRIPT>>>"},
 		},
 		"StateExtractionUser": {
 			StateExtractionUser("C", "S", "", nil, nil, hostile, hostile),

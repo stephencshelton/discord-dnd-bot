@@ -131,6 +131,9 @@ func (w *Worker) handleTranscribeSession(ctx context.Context, raw json.RawMessag
 	metrics.AIRequests.WithLabelValues("chat", "ok").Inc()
 
 	// 4) Persist results (status "complete" so recaps can find these notes).
+	// Snapshot whether this session already had completed notes prior to this
+	// attempt so an at-least-once retry never double-posts the Keepsake Card.
+	alreadyCompleted := sess.Status == "complete" || strings.TrimSpace(sess.Notes) != ""
 	if err := w.store.SetSessionResult(ctx, sessionID, transcript, notes, "complete"); err != nil {
 		return fmt.Errorf("save result: %w", err)
 	}
@@ -140,9 +143,12 @@ func (w *Worker) handleTranscribeSession(ctx context.Context, raw json.RawMessag
 	// campaign pack. Keyed by session ID so retries never double-refill or
 	// duplicate invites, and strictly non-fatal so an error here never fails
 	// an already-completed session.
+	var loadedCamp *db.Campaign
+	downtimeRefilled := false
 	if cerr == nil && camp != nil {
+		loadedCamp = camp
 		log := logging.FromContext(ctx, w.log)
-		refillDowntimeBudgets(ctx, w.store, camp, sessionID, log)
+		downtimeRefilled = refillDowntimeBudgets(ctx, w.store, camp, sessionID, log) > 0
 		rollPostSessionInvites(ctx, w.store, camp, sessionID, notes, nil, log)
 	}
 
@@ -157,9 +163,14 @@ func (w *Worker) handleTranscribeSession(ctx context.Context, raw json.RawMessag
 		metrics.AIRequests.WithLabelValues("embed", "ok").Inc()
 	}
 
-	// 5) Post the notes to the campaign's notes channel (falling back to the
-	// guild's notes channel, then the voice channel the session was recorded in).
+	// 5) Post the visual Highlights Keepsake Card (best-effort, failure-isolated)
+	// followed by the full session notes to the campaign's notes channel (falling
+	// back to the guild's notes channel, then the voice channel the session was
+	// recorded in).
 	channelID := w.notesChannel(ctx, p.GuildID, sess.CampaignID, sess.VoiceChannelID)
+	if !alreadyCompleted {
+		w.postSessionHighlightsKeepsake(ctx, sessionID, channelID, loadedCamp, tuning, roster, notes, transcript, downtimeRefilled)
+	}
 	w.postNotes(channelID, campName, notes)
 
 	// 6) Kick off campaign-state extraction as a SEPARATE job so it never
