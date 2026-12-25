@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/disgoorg/disgo/discord"
 
@@ -41,6 +42,13 @@ const (
 	// instead of dumping dozens of internal VTT engine fields into one blob.
 	maxSecondarySheetStats = 4
 	maxFallbackSheetMeters = 4
+
+	// vttSyncStaleThreshold marks a synced VTT sheet stale in Discord embeds
+	// once more than 10 minutes have elapsed since the last refresh. This stays
+	// well above the bridge's default 30s poll interval to avoid false alarms
+	// during brief network jitter while alerting players promptly if
+	// foundry-sync or the GM browser stops syncing.
+	vttSyncStaleThreshold = 10 * time.Minute
 )
 
 // Embed-rendering helpers that keep replies inside Discord's limits.
@@ -125,11 +133,21 @@ func formatCompactSheetStatus(
 // formatProjectedSheetStatus renders the compact Character Status summary using
 // a projected VTT snapshot so pending outbox mutations (currency spends/credits,
 // meters, statuses) appear immediately alongside a subtle pending-sync indicator
-// when PendingSyncCount > 0.
+// when PendingSyncCount > 0 and a VTT sync freshness/staleness timestamp when
+// snap.SyncedAt is set.
 func formatProjectedSheetStatus(
 	proj *vtt.ProjectedSnapshot,
 	downtimeMeter *trackers.CharacterTracker,
 	budget *campaignpack.DowntimeBudgetSpec,
+) string {
+	return formatProjectedSheetStatusAt(proj, downtimeMeter, budget, time.Now())
+}
+
+func formatProjectedSheetStatusAt(
+	proj *vtt.ProjectedSnapshot,
+	downtimeMeter *trackers.CharacterTracker,
+	budget *campaignpack.DowntimeBudgetSpec,
+	now time.Time,
 ) string {
 	var snap *vtt.SheetSnapshot
 	var pendingCount int
@@ -172,6 +190,15 @@ func formatProjectedSheetStatus(
 
 	if indicator := vtt.FormatPendingSyncIndicator(pendingCount); indicator != "" {
 		lines = append(lines, indicator)
+	}
+
+	if snap != nil && !snap.SyncedAt.IsZero() {
+		unix := snap.SyncedAt.Unix()
+		if now.Sub(snap.SyncedAt) > vttSyncStaleThreshold {
+			lines = append(lines, fmt.Sprintf("⚠️ VTT sync stale · last synced <t:%d:R>", unix))
+		} else {
+			lines = append(lines, fmt.Sprintf("Synced <t:%d:R>", unix))
+		}
 	}
 
 	if len(lines) == 0 {

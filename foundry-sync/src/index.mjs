@@ -52,6 +52,7 @@ let currentState = {
   world: null,
   user: null,
   bridgeActive: false,
+  bridgeHealth: null,
 };
 
 let shuttingDown = false;
@@ -115,11 +116,25 @@ async function readGameState(page) {
     } catch {
       noCanvas = null;
     }
+    const rawHealth = window.__discordDndBridgeHealth;
+    const bridgeHealth =
+      rawHealth && typeof rawHealth === "object"
+        ? {
+            lastSuccessAt:
+              typeof rawHealth.lastSuccessAt === "number" ? rawHealth.lastSuccessAt : null,
+            lastError: typeof rawHealth.lastError === "string" ? rawHealth.lastError : null,
+            pollIntervalSeconds:
+              typeof rawHealth.pollIntervalSeconds === "number"
+                ? rawHealth.pollIntervalSeconds
+                : null,
+          }
+        : null;
     return {
       ready: g.ready === true,
       user: g.user?.name ?? null,
       world: g.world?.id ?? null,
       bridgeActive: Boolean(g.modules?.get?.(moduleId)?.active),
+      bridgeHealth,
       noCanvas,
     };
   }, BRIDGE_MODULE_ID);
@@ -227,7 +242,7 @@ async function ensureCanvasDisabled(page) {
   });
 }
 
-async function runSession() {
+async function runSession({ onReady } = {}) {
   // --no-sandbox and --disable-setuid-sandbox are required in unprivileged
   // Kubernetes pods running with allowPrivilegeEscalation=false and dropped
   // Linux capabilities; --disable-gpu and --disable-dev-shm-usage prevent
@@ -298,6 +313,12 @@ async function runSession() {
       );
     }
 
+    // Reset reconnect backoff as soon as the session reaches ready so a later
+    // disconnect after hours of uptime reconnects promptly at min backoff.
+    if (typeof onReady === "function") {
+      onReady();
+    }
+
     log("info", "Foundry session ready", {
       world: firstState.world,
       user: firstState.user,
@@ -352,7 +373,11 @@ async function main() {
   let attempt = 0;
   while (!shuttingDown) {
     try {
-      await runSession();
+      await runSession({
+        onReady: () => {
+          attempt = 0;
+        },
+      });
       attempt = 0;
     } catch (err) {
       if (shuttingDown) {
@@ -364,6 +389,7 @@ async function main() {
         world: null,
         user: null,
         bridgeActive: false,
+        bridgeHealth: null,
       };
       const delayMs = calculateBackoffMs(
         attempt,
@@ -392,6 +418,7 @@ async function shutdown(signal) {
     world: null,
     user: null,
     bridgeActive: false,
+    bridgeHealth: null,
   };
   log("info", "received shutdown signal; closing browser and HTTP server", { signal });
   shutdownController.abort();

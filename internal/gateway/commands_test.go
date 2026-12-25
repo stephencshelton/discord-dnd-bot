@@ -198,6 +198,7 @@ func TestExpectedAutocompleteOptionsAreEnabled(t *testing.T) {
 	}{
 		{"clock", "tick", "key"},
 		{"clock", "reset", "key"},
+		{"character", "active", "character"},
 		{"meter", "show", "character"},
 		{"meter", "adjust", "character"},
 		{"meter", "adjust", "key"},

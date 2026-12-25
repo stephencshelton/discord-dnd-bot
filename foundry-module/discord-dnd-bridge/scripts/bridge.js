@@ -20,6 +20,16 @@ const MAX_SNAPSHOTS_PER_BATCH = 100;
 let pollTimerId = null;
 let syncInFlight = false;
 
+// Health state exposed on globalThis so headless companions (foundry-sync)
+// can verify that background sync is actually succeeding rather than merely
+// checking that the Foundry module is enabled.
+const bridgeHealth = {
+  lastSuccessAt: null,
+  lastError: null,
+  pollIntervalSeconds: DEFAULT_POLL_INTERVAL_SEC,
+};
+globalThis.__discordDndBridgeHealth = bridgeHealth;
+
 function parseDiscordUserMap(raw) {
   if (typeof raw !== "string" || raw.trim() === "") return {};
   try {
@@ -205,12 +215,18 @@ export async function syncOnce() {
       });
     }
 
+    bridgeHealth.lastSuccessAt = Date.now();
+    bridgeHealth.lastError = null;
+
     return {
       skipped: false,
       applied: appliedCount,
       failed: failedCount,
       syncedSnapshots: snapshots.length,
     };
+  } catch (err) {
+    bridgeHealth.lastError = String(err?.message || err);
+    throw err;
   } finally {
     syncInFlight = false;
   }
@@ -255,6 +271,7 @@ function restartPolling() {
     Number.isFinite(rawSec) && rawSec >= MIN_POLL_INTERVAL_SEC
       ? Math.trunc(rawSec)
       : DEFAULT_POLL_INTERVAL_SEC;
+  bridgeHealth.pollIntervalSeconds = intervalSec;
 
   syncOnce().catch((err) => console.error(`[${MODULE_ID}] Sync failed:`, err));
   pollTimerId = setInterval(() => {

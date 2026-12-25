@@ -224,3 +224,69 @@ test("use_item throws before recording appliedIdempotencyKeys when item is missi
   assert.equal(state.actorUpdates.length, 0);
   assert.equal(potion.system.quantity, 1);
 });
+
+test("use_item falls back to manual decrement when PF2e item.consume() throws in headless session", async () => {
+  let consumeCalls = 0;
+  const warnings = [];
+  const potion = {
+    id: "item-pf2e-throw",
+    name: "Minor Healing Potion",
+    type: "consumable",
+    system: { quantity: 3 },
+    async consume() {
+      consumeCalls++;
+      throw new Error("headless canvas/dialog unavailable");
+    },
+  };
+  const { actor, state } = createMockActor([potion]);
+
+  const res = await applyMutation(
+    actor,
+    {
+      kind: "use_item",
+      idempotency_key: "use-consume-throws",
+      payload: { name: "Minor Healing Potion", quantity: 2 },
+    },
+    { warn: (msg, err) => warnings.push({ msg, err }) }
+  );
+
+  assert.equal(res.skipped, false);
+  assert.equal(consumeCalls, 1, "should stop retrying consume() after first failure and fall back");
+  assert.equal(potion.system.quantity, 1, "fallback must decrement remaining quantity from 3 to 1");
+  assert.equal(state.updates.length, 1);
+  assert.equal(state.deletes.length, 0);
+  assert.deepEqual(state.appliedKeys, ["use-consume-throws"]);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0].msg, /item\.consume\(\) failed/);
+});
+
+test("use_item falls back to item delete when item.use() throws on final unit", async () => {
+  const warnings = [];
+  const scroll = {
+    id: "item-5e-throw",
+    name: "Scroll of Shield",
+    type: "consumable",
+    system: { quantity: 1 },
+    async use() {
+      throw new Error("dialog render failed");
+    },
+  };
+  const { actor, state } = createMockActor([scroll]);
+
+  const res = await applyMutation(
+    actor,
+    {
+      kind: "use_item",
+      idempotency_key: "use-method-throws",
+      payload: { name: "Scroll of Shield", quantity: 1 },
+    },
+    { warn: (msg, err) => warnings.push({ msg, err }) }
+  );
+
+  assert.equal(res.skipped, false);
+  assert.equal(state.items.length, 0, "final unit must be deleted via fallback");
+  assert.deepEqual(state.deletes, [["item-5e-throw"]]);
+  assert.deepEqual(state.appliedKeys, ["use-method-throws"]);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0].msg, /item\.use\(\) failed/);
+});
