@@ -39,6 +39,9 @@ spec:
       {{- end }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      # Give voice teardown, in-flight interactive turn drain, fallback Redis
+      # enqueues, and Discord gateway close time to finish before SIGKILL.
+      terminationGracePeriodSeconds: {{ .Values.gateway.terminationGracePeriodSeconds | default 60 }}
       containers:
         - name: gateway
           image: {{ include "discord-dnd-bot.image" (dict "root" . "svc" .Values.gateway "default" "gateway") }}

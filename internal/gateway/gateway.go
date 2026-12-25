@@ -14,6 +14,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/disgoorg/disgo"
@@ -203,15 +204,38 @@ func (g *Gateway) Open(ctx context.Context) error {
 	return nil
 }
 
-// Close disconnects cleanly.
+// discordCloseTimeout bounds how long Gateway.Close waits for the Discord
+// gateway/REST client to close cleanly after voice teardown and interactive
+// turn drain finish. Combined with interactiveShutdownTimeout (20s) and
+// interactiveFallbackEnqueueTimeout (10s), worst-case shutdown is 40s, safely
+// inside gateway.terminationGracePeriodSeconds (60s in values.yaml).
+const discordCloseTimeout = 10 * time.Second
+
+// Close disconnects cleanly. Voice teardown and interactive turn drain run
+// concurrently so their shutdown budgets do not stack sequentially before
+// closing the Discord REST/gateway client.
 func (g *Gateway) Close() error {
-	g.voice.stopAll()
-	// Drain in-flight interactive turns before closing the Discord REST client
-	// so replies in progress can still be posted to Discord.
-	g.turns.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	g.client.Close(ctx)
+	var wg sync.WaitGroup
+	if g.voice != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			g.voice.stopAll()
+		}()
+	}
+	if g.turns != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			g.turns.Close()
+		}()
+	}
+	wg.Wait()
+	if g.client != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), discordCloseTimeout)
+		defer cancel()
+		g.client.Close(ctx)
+	}
 	return nil
 }
 

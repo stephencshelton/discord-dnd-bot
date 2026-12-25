@@ -81,9 +81,12 @@ func (g *Gateway) handleMessageCreate(e *events.MessageCreate) {
 	}
 
 	// Give registered thread-message handlers (e.g. active async persona
-	// threads) first crack at guild messages before requiring an @mention. If
-	// no handler claims the message, fall through to normal @mention/DM chat.
-	if !isDM && g.router != nil && g.router.dispatchThreadMessage(ctx, guildID, e) {
+	// threads and guild /copilot threads) first crack at guild thread messages
+	// before requiring an @mention. Checking disgo's channel cache first skips
+	// both Postgres lookups on every non-bot message in normal guild channels
+	// (#general, etc.), while failing open on a cache miss so no thread message
+	// is ever dropped.
+	if !isDM && g.router != nil && mayHostGuildThreadWorkflow(e) && g.router.dispatchThreadMessage(ctx, guildID, e) {
 		return
 	}
 
@@ -141,6 +144,29 @@ func (g *Gateway) handleMessageCreate(e *events.MessageCreate) {
 		return
 	}
 	g.sendReply(e, truncateForDiscord(markTruncated(answer, truncated)))
+}
+
+// mayHostGuildThreadWorkflow reports whether a guild message's channel could
+// host a thread-bound workflow (async persona thread or guild /copilot thread).
+//
+// When disgo's channel cache knows the channel and it is NOT a thread (e.g.
+// #general or #memes), we return false so handleMessageCreate skips both
+// GetActiveAsyncEventByThread and GetActiveCopilotSessionByChannel (0 Postgres
+// queries on ordinary guild chatter). On a cache miss (or nil client in tests),
+// it fails open so an active thread message is never silently missed.
+func mayHostGuildThreadWorkflow(e *events.MessageCreate) bool {
+	if e == nil || e.GenericEvent == nil {
+		return true
+	}
+	client := e.Client()
+	if client == nil || client.Caches == nil {
+		return true
+	}
+	ch, ok := client.Caches.Channel(e.ChannelID)
+	if !ok || ch == nil {
+		return true
+	}
+	return isThreadChannelType(ch.Type())
 }
 
 // sendReply posts a reply referencing the triggering message, falling back to a
