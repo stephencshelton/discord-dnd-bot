@@ -16,9 +16,11 @@ import (
 	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/discord"
+	"github.com/google/uuid"
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
+	"github.com/stephencshelton/discord-dnd-bot/internal/litellm"
 	"github.com/stephencshelton/discord-dnd-bot/internal/logging"
 	"github.com/stephencshelton/discord-dnd-bot/internal/metrics"
 	"github.com/stephencshelton/discord-dnd-bot/internal/prompts"
@@ -39,6 +41,14 @@ const (
 	// guestOnEventPrefix is the common invite-event phrasing ("Guest on <Show>")
 	// whose trailing venue/show name players naturally type in /art prompts.
 	guestOnEventPrefix = "guest on "
+
+	// maxArtReferencePortraits caps how many stored reference portraits are
+	// attached to a single multimodal /v1/images/edits call so multipart
+	// payload size and model multi-image input limits stay bounded.
+	maxArtReferencePortraits = 3
+
+	// artImageSize is the square output resolution requested for /art scenes.
+	artImageSize = "1024x1024"
 )
 
 // visualEntityMetadataKeys lists structured world-entity metadata keys that
@@ -63,6 +73,26 @@ var visualEntityMetadataKeys = []string{
 // slow host can't tie up a worker slot for the whole job budget.
 var imageFetchClient = &http.Client{Timeout: 30 * time.Second}
 
+// artPortraitStore is the narrow slice of *db.Store needed to load stored
+// reference portraits for /art jobs.
+type artPortraitStore interface {
+	ListReferencePortraits(ctx context.Context, campaignID uuid.UUID) ([]db.ReferencePortrait, error)
+}
+
+// artBlobReader is the narrow slice of *storage.Store needed to fetch portrait
+// image bytes for multimodal /art generation.
+type artBlobReader interface {
+	Get(ctx context.Context, key string) ([]byte, error)
+}
+
+// artImageGenerator is the narrow slice of *litellm.Client used by /art so
+// multimodal generation and automatic text-only fallback can be unit-tested
+// without live HTTP endpoints.
+type artImageGenerator interface {
+	GenerateImage(ctx context.Context, model, prompt, size string) (url, b64 string, err error)
+	GenerateImageWithReferences(ctx context.Context, model, prompt, size string, refs []litellm.ReferenceImage) ([]byte, error)
+}
+
 // handleGenerateArt generates scene art via LiteLLM and posts it back to the
 // requesting channel. LiteLLM may return either a hosted URL or inline base64;
 // we handle both and always upload the bytes to Discord so the image persists.
@@ -72,34 +102,30 @@ func (w *Worker) handleGenerateArt(ctx context.Context, raw json.RawMessage) err
 		return fmt.Errorf("decode payload: %w", err)
 	}
 
-	// Enrich the prompt with campaign-appropriate style and matched visual
-	// references best-effort: any lookup or pack error logs a warning and falls
-	// back rather than failing /art.
+	// Enrich the prompt with campaign-appropriate style, matched visual
+	// references, and any stored reference portraits best-effort: any lookup or
+	// pack error logs a warning and falls back rather than failing /art.
 	log := logging.FromContext(ctx, w.log)
 	system := ""
 	artStyle := ""
 	var subjects []prompts.ArtSubjectReference
+	var refs []litellm.ReferenceImage
+	var refNames []string
 	if camp, cerr := w.store.GetActiveCampaign(ctx, p.GuildID); cerr != nil {
 		log.Warn("load active campaign for art context", "guild", p.GuildID, "err", cerr)
 	} else if camp != nil {
 		system = camp.System
 		artStyle, subjects = loadArtCampaignContext(ctx, w.store, camp, p.Prompt, log)
+		refs, refNames = loadArtReferenceImages(ctx, w.store, w.storage, camp.ID, p.Prompt, subjects, log)
 	}
-	fullPrompt := prompts.ArtPromptWithContext(system, p.Prompt, artStyle, subjects)
 
-	url, b64, err := w.ai.GenerateImage(ctx, w.cfg.LiteLLM.ImageModel, fullPrompt, "1024x1024")
+	imgBytes, err := w.generateArtImage(ctx, w.ai, w.cfg.LiteLLM.ImageModel, system, p.Prompt, artStyle, subjects, refs, refNames, log)
 	if err != nil {
 		metrics.AIRequests.WithLabelValues("image", "error").Inc()
 		w.notify(p.GuildID, p.ChannelID, "🎨 Art generation failed. Please try again later.")
 		return fmt.Errorf("generate image: %w", err)
 	}
 	metrics.AIRequests.WithLabelValues("image", "ok").Inc()
-
-	imgBytes, err := w.resolveImageBytes(ctx, url, b64)
-	if err != nil {
-		w.notify(p.GuildID, p.ChannelID, "🎨 The art was generated but I couldn't retrieve it.")
-		return fmt.Errorf("resolve image: %w", err)
-	}
 
 	// Store a copy in object storage for durability, keyed by time.
 	key := fmt.Sprintf("art/%s/%d.png", p.GuildID, time.Now().UnixNano())
@@ -115,6 +141,209 @@ func (w *Worker) handleGenerateArt(ctx context.Context, raw json.RawMessage) err
 		return fmt.Errorf("post art: %w", err)
 	}
 	return nil
+}
+
+// generateArtImage runs multimodal /v1/images/edits when reference portraits
+// were loaded, automatically falling back to text-only GenerateImage if the
+// configured image route does not support multimodal edits or fails.
+func (w *Worker) generateArtImage(
+	ctx context.Context,
+	ai artImageGenerator,
+	model, system, userPrompt, artStyle string,
+	subjects []prompts.ArtSubjectReference,
+	refs []litellm.ReferenceImage,
+	refNames []string,
+	log *slog.Logger,
+) ([]byte, error) {
+	if len(refs) > 0 {
+		refPrompt := prompts.ArtPromptWithReferences(system, userPrompt, artStyle, subjects, refNames)
+		imgBytes, err := ai.GenerateImageWithReferences(ctx, model, refPrompt, artImageSize, refs)
+		if err == nil && len(imgBytes) > 0 {
+			return imgBytes, nil
+		}
+		if log != nil {
+			log.Warn("multimodal art generation failed; falling back to text-only",
+				"refs", len(refs), "err", err)
+		}
+	}
+
+	textPrompt := prompts.ArtPromptWithContext(system, userPrompt, artStyle, subjects)
+	imgURL, b64, err := ai.GenerateImage(ctx, model, textPrompt, artImageSize)
+	if err != nil {
+		return nil, err
+	}
+	return w.resolveImageBytes(ctx, imgURL, b64)
+}
+
+// loadArtReferenceImages loads stored reference portraits for campaign subjects
+// matched by the /art prompt, fetches up to maxArtReferencePortraits blobs from
+// object storage, and returns the image payloads together with their ordered
+// subject names. All failures are best-effort warnings so /art never fails
+// because a portrait could not be retrieved.
+func loadArtReferenceImages(
+	ctx context.Context,
+	store artPortraitStore,
+	blobs artBlobReader,
+	campaignID uuid.UUID,
+	prompt string,
+	subjects []prompts.ArtSubjectReference,
+	log *slog.Logger,
+) ([]litellm.ReferenceImage, []string) {
+	if store == nil || blobs == nil {
+		return nil, nil
+	}
+	portraits, err := store.ListReferencePortraits(ctx, campaignID)
+	if err != nil {
+		if log != nil {
+			log.Warn("load reference portraits for art context", "campaign", campaignID, "err", err)
+		}
+		return nil, nil
+	}
+	if len(portraits) == 0 {
+		return nil, nil
+	}
+
+	matched := matchArtReferencePortraits(prompt, subjects, portraits)
+	if len(matched) == 0 {
+		return nil, nil
+	}
+
+	refs := make([]litellm.ReferenceImage, 0, len(matched))
+	names := make([]string, 0, len(matched))
+	for _, p := range matched {
+		if len(refs) >= maxArtReferencePortraits {
+			break
+		}
+		data, gerr := blobs.Get(ctx, p.StorageKey)
+		if gerr != nil || len(data) == 0 {
+			if log != nil {
+				log.Warn("fetch reference portrait from storage failed; skipping",
+					"campaign", campaignID, "subject", p.SubjectName, "key", p.StorageKey, "err", gerr)
+			}
+			continue
+		}
+		refs = append(refs, litellm.ReferenceImage{
+			Name:        portraitFilename(p),
+			ContentType: p.ContentType,
+			Data:        data,
+		})
+		names = append(names, p.SubjectName)
+	}
+	return refs, names
+}
+
+// matchArtReferencePortraits selects stored reference portraits relevant to an
+// /art prompt in deterministic order: first portraits matching subjects already
+// selected by matchArtSubjects (preserving persona -> PC -> world entity
+// priority), then any remaining stored portraits explicitly mentioned in the
+// prompt (so a PC or entity without text notes still gets its portrait).
+func matchArtReferencePortraits(
+	prompt string,
+	subjects []prompts.ArtSubjectReference,
+	portraits []db.ReferencePortrait,
+) []db.ReferencePortrait {
+	if len(portraits) == 0 {
+		return nil
+	}
+
+	seenKey := make(map[string]bool, len(portraits))
+	var out []db.ReferencePortrait
+
+	add := func(p db.ReferencePortrait) {
+		k := p.SubjectKind + "\x00" + p.SubjectKey
+		if seenKey[k] || strings.TrimSpace(p.StorageKey) == "" {
+			return
+		}
+		seenKey[k] = true
+		out = append(out, p)
+	}
+
+	// 1. Follow matched subjects' priority order.
+	for _, subj := range subjects {
+		normSubj := normalizeArtSubjectKey(subj.Name)
+		if normSubj == "" {
+			continue
+		}
+		for _, p := range portraits {
+			if !portraitMatchesSubjectKind(p.SubjectKind, subj.Kind) {
+				continue
+			}
+			if normalizeArtSubjectKey(p.SubjectName) == normSubj {
+				add(p)
+				break
+			}
+		}
+	}
+
+	// 2. Also match any stored portrait whose subject name (or persona key) is
+	// mentioned in the prompt, even if the subject had no text visual notes.
+	promptLower := strings.ToLower(strings.TrimSpace(prompt))
+	if promptLower != "" {
+		sorted := make([]db.ReferencePortrait, len(portraits))
+		copy(sorted, portraits)
+		sort.SliceStable(sorted, func(i, j int) bool {
+			if sorted[i].SubjectKind != sorted[j].SubjectKind {
+				return portraitKindPriority(sorted[i].SubjectKind) < portraitKindPriority(sorted[j].SubjectKind)
+			}
+			ni, nj := normalizeArtSubjectKey(sorted[i].SubjectName), normalizeArtSubjectKey(sorted[j].SubjectName)
+			if ni != nj {
+				return ni < nj
+			}
+			return sorted[i].SubjectKey < sorted[j].SubjectKey
+		})
+		for _, p := range sorted {
+			if promptMentions(promptLower, p.SubjectName) {
+				add(p)
+				continue
+			}
+			if p.SubjectKind == db.PortraitKindPersona && promptMentions(promptLower, p.SubjectKey) {
+				add(p)
+			}
+		}
+	}
+
+	return out
+}
+
+func portraitMatchesSubjectKind(portraitKind, subjectKind string) bool {
+	switch portraitKind {
+	case db.PortraitKindPersona:
+		return subjectKind == "persona"
+	case db.PortraitKindCharacter:
+		return subjectKind == "player character"
+	case db.PortraitKindWorldEntity:
+		return subjectKind != "persona" && subjectKind != "player character" && subjectKind != "event"
+	default:
+		return false
+	}
+}
+
+func portraitKindPriority(kind string) int {
+	switch kind {
+	case db.PortraitKindPersona:
+		return 0
+	case db.PortraitKindCharacter:
+		return 1
+	case db.PortraitKindWorldEntity:
+		return 2
+	default:
+		return 3
+	}
+}
+
+func portraitFilename(p db.ReferencePortrait) string {
+	ext := ".png"
+	switch strings.ToLower(strings.TrimSpace(p.ContentType)) {
+	case "image/jpeg":
+		ext = ".jpg"
+	case "image/webp":
+		ext = ".webp"
+	}
+	base := strings.TrimSpace(p.SubjectKey)
+	if base == "" {
+		base = "portrait"
+	}
+	return base + ext
 }
 
 // resolveImageBytes returns the raw image bytes from either a base64 payload or

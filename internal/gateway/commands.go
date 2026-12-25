@@ -414,6 +414,58 @@ func allCommandSpecs() []commandSpec {
 		}},
 
 		{dm: false, def: discord.SlashCommandCreate{
+			Name:        "portrait",
+			Description: "Manage reference portraits used by /art",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "set",
+					Description: "Upload a reference portrait for a character, persona, or world entity",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{
+							Name:        "kind",
+							Description: "Subject type",
+							Required:    true,
+							Choices:     portraitKindChoices(),
+						},
+						discord.ApplicationCommandOptionString{
+							Name:         "subject",
+							Description:  "Character, persona, or world entity",
+							Required:     true,
+							Autocomplete: true,
+						},
+						discord.ApplicationCommandOptionAttachment{
+							Name:        "image",
+							Description: "Reference portrait image (PNG, JPEG, or WebP, max 5 MiB)",
+							Required:    true,
+						},
+					},
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "list",
+					Description: "List stored reference portraits for this campaign",
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "clear",
+					Description: "Remove a stored reference portrait",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{
+							Name:        "kind",
+							Description: "Subject type",
+							Required:    true,
+							Choices:     portraitKindChoices(),
+						},
+						discord.ApplicationCommandOptionString{
+							Name:         "subject",
+							Description:  "Character, persona, or world entity",
+							Required:     true,
+							Autocomplete: true,
+						},
+					},
+				},
+			},
+		}},
+
+		{dm: false, def: discord.SlashCommandCreate{
 			Name:        "remind",
 			Description: "Manage the recurring session reminder for the active campaign",
 			Options: []discord.ApplicationCommandOption{

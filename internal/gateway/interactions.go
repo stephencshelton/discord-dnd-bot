@@ -52,6 +52,13 @@ const (
 	// CDN latency does not abort a valid import, while staying well inside
 	// Discord's ~15-minute followup window.
 	deferredImportTimeout = 30 * time.Second
+
+	// deferredPortraitTimeout bounds /portrait set, which downloads a bounded
+	// image attachment (<= 5 MiB) from Discord's CDN, validates its MIME type,
+	// uploads it to object storage, and upserts metadata in PostgreSQL. Sized
+	// above deferredImportTimeout because portraits are up to 80x larger than
+	// campaign-pack JSON files and require an S3 PUT after the CDN download.
+	deferredPortraitTimeout = 60 * time.Second
 )
 
 // deferredTimeout is how long a handler may keep working AFTER it has deferred.
@@ -638,6 +645,8 @@ func (g *Gateway) routeCommand(ic *ictx) {
 		err = g.handleAsk(ctx, ic)
 	case "art":
 		err = g.handleArt(ctx, ic)
+	case "portrait":
+		err = g.handlePortrait(ctx, ic)
 	case "remind":
 		err = g.handleRemind(ctx, ic)
 	case "notes-channel":

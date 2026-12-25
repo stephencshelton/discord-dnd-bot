@@ -1,9 +1,13 @@
 package litellm
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -497,5 +501,172 @@ func TestChatWithToolsRoundTripsThoughtSignature(t *testing.T) {
 	}
 	if !strings.Contains(string(step2Body), `"tool_call_id":"call_abc"`) {
 		t.Errorf("step 2 missing tool_call_id: %s", step2Body)
+	}
+}
+
+// TestGenerateImageWithReferencesDelegatesWhenEmpty ensures calling
+// GenerateImageWithReferences with zero references delegates to
+// /v1/images/generations (text-only) rather than /v1/images/edits.
+func TestGenerateImageWithReferencesDelegatesWhenEmpty(t *testing.T) {
+	wantBytes := []byte("fake-png-bytes")
+	wantB64 := base64.StdEncoding.EncodeToString(wantBytes)
+
+	var gotPath string
+	c, srv := newTestClient(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.Write([]byte(`{"data":[{"b64_json":"` + wantB64 + `"}]}`))
+	})
+	defer srv.Close()
+
+	got, err := c.GenerateImageWithReferences(context.Background(), "dnd-art", "dragon", "1024x1024", nil)
+	if err != nil {
+		t.Fatalf("GenerateImageWithReferences error: %v", err)
+	}
+	if gotPath != "/v1/images/generations" {
+		t.Errorf("path = %q, want /v1/images/generations", gotPath)
+	}
+	if !bytes.Equal(got, wantBytes) {
+		t.Errorf("bytes = %q, want %q", got, wantBytes)
+	}
+}
+
+// TestGenerateImageWithReferencesMultipartEdits verifies multipart/form-data
+// encoding on /v1/images/edits: form fields (model, prompt, size,
+// response_format=b64_json), image[] parts carrying per-part Content-Type
+// headers for PNG/JPEG/WebP, and b64_json response decoding.
+func TestGenerateImageWithReferencesMultipartEdits(t *testing.T) {
+	wantOut := []byte("multimodal-scene-png")
+	wantB64 := base64.StdEncoding.EncodeToString(wantOut)
+
+	type gotPart struct {
+		fieldName   string
+		fileName    string
+		contentType string
+		data        []byte
+	}
+	var fields map[string]string
+	var parts []gotPart
+
+	c, srv := newTestClient(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/images/edits" {
+			t.Errorf("path = %q, want /v1/images/edits", r.URL.Path)
+		}
+		mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil {
+			t.Fatalf("parse Content-Type: %v", err)
+		}
+		if mediaType != "multipart/form-data" {
+			t.Fatalf("mediaType = %q, want multipart/form-data", mediaType)
+		}
+		fields = make(map[string]string)
+		mr := multipart.NewReader(r.Body, params["boundary"])
+		for {
+			p, err := mr.NextPart()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatalf("NextPart: %v", err)
+			}
+			data, _ := io.ReadAll(p)
+			if p.FileName() == "" {
+				fields[p.FormName()] = string(data)
+			} else {
+				parts = append(parts, gotPart{
+					fieldName:   p.FormName(),
+					fileName:    p.FileName(),
+					contentType: p.Header.Get("Content-Type"),
+					data:        data,
+				})
+			}
+		}
+		w.Write([]byte(`{"data":[{"b64_json":"` + wantB64 + `"}]}`))
+	})
+	defer srv.Close()
+
+	refs := []ReferenceImage{
+		{Name: "odette.png", ContentType: "image/png", Data: []byte("png-1")},
+		{Name: "grog.jpg", ContentType: "image/jpeg", Data: []byte("jpg-2")},
+		{Name: "vault.webp", ContentType: "image/webp", Data: []byte("webp-3")},
+	}
+	got, err := c.GenerateImageWithReferences(context.Background(), "dnd-art", "Odette and Grog", "1024x1024", refs)
+	if err != nil {
+		t.Fatalf("GenerateImageWithReferences error: %v", err)
+	}
+	if !bytes.Equal(got, wantOut) {
+		t.Fatalf("output bytes = %q, want %q", got, wantOut)
+	}
+	if fields["model"] != "dnd-art" || fields["prompt"] != "Odette and Grog" || fields["size"] != "1024x1024" || fields["response_format"] != "b64_json" {
+		t.Errorf("unexpected form fields: %+v", fields)
+	}
+	if len(parts) != 3 {
+		t.Fatalf("got %d file parts, want 3", len(parts))
+	}
+	for i, want := range refs {
+		if parts[i].fieldName != "image[]" {
+			t.Errorf("part[%d] fieldName = %q, want image[]", i, parts[i].fieldName)
+		}
+		if parts[i].fileName != want.Name {
+			t.Errorf("part[%d] fileName = %q, want %q", i, parts[i].fileName, want.Name)
+		}
+		if parts[i].contentType != want.ContentType {
+			t.Errorf("part[%d] Content-Type = %q, want %q", i, parts[i].contentType, want.ContentType)
+		}
+		if !bytes.Equal(parts[i].data, want.Data) {
+			t.Errorf("part[%d] data = %q, want %q", i, parts[i].data, want.Data)
+		}
+	}
+}
+
+// TestGenerateImageWithReferencesURLResponse verifies that when a provider
+// ignores response_format=b64_json and returns a hosted URL, the client fetches
+// and returns the image bytes.
+func TestGenerateImageWithReferencesURLResponse(t *testing.T) {
+	wantBytes := []byte("hosted-image-bytes")
+	var srv *httptest.Server
+	var c *Client
+	c, srv = newTestClient(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/images/edits":
+			w.Write([]byte(`{"data":[{"url":"` + srv.URL + `/img.png"}]}`))
+		case "/img.png":
+			w.Write(wantBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	defer srv.Close()
+
+	got, err := c.GenerateImageWithReferences(context.Background(), "dnd-art", "scene", "1024x1024", []ReferenceImage{
+		{Name: "ref.png", ContentType: "image/png", Data: []byte("ref")},
+	})
+	if err != nil {
+		t.Fatalf("GenerateImageWithReferences error: %v", err)
+	}
+	if !bytes.Equal(got, wantBytes) {
+		t.Errorf("got %q, want %q", got, wantBytes)
+	}
+}
+
+// TestGenerateImageWithReferencesAPIError verifies that HTTP 400 (e.g. model
+// does not support /v1/images/edits) fails immediately without retries so the
+// worker can fall back promptly to text-only generation.
+func TestGenerateImageWithReferencesAPIError(t *testing.T) {
+	var hits atomic.Int32
+	c, srv := newTestClient(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+		w.Write([]byte(`{"error":{"message":"images/edits not supported for this model"}}`))
+	})
+	defer srv.Close()
+
+	_, err := c.GenerateImageWithReferences(context.Background(), "dnd-art", "scene", "1024x1024", []ReferenceImage{
+		{Name: "ref.png", ContentType: "image/png", Data: []byte("ref")},
+	})
+	if err == nil {
+		t.Fatal("expected error on HTTP 400")
+	}
+	if got := hits.Load(); got != 1 {
+		t.Errorf("400 should not retry; got %d attempts", got)
 	}
 }
