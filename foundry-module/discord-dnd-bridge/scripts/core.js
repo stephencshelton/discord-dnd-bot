@@ -256,6 +256,34 @@ function getItemCurrencyKey(item) {
   return typeof key === "string" && key.trim() !== "" ? key.trim() : "";
 }
 
+function findMatchingOwnedItems(items, itemName, itemRef) {
+  const lowerName = String(itemName ?? "").trim().toLowerCase();
+  const trimmedRef = String(itemRef ?? "").trim();
+  const lowerRef = trimmedRef.toLowerCase();
+  return items.filter((it) => {
+    if (getItemCurrencyKey(it) !== "") return false;
+    if (trimmedRef !== "") {
+      const modRef = String(getModuleFlags(it).itemRef ?? "").trim().toLowerCase();
+      if (modRef !== "" && modRef === lowerRef) return true;
+      const compSource = getDocumentCompendiumSource(it);
+      if (compSource !== "" && compSource.toLowerCase() === lowerRef) return true;
+    }
+    if (lowerName !== "" && String(it?.name ?? "").trim().toLowerCase() === lowerName) {
+      return true;
+    }
+    return false;
+  });
+}
+
+function sumItemQuantities(items) {
+  let total = 0;
+  for (const it of items) {
+    const q = extractItemQuantity(it);
+    if (q > 0) total += q;
+  }
+  return total;
+}
+
 function extractMetersFromObject(obj, target) {
   if (!isPlainObject(obj)) return;
   for (const [key, val] of Object.entries(obj)) {
@@ -562,6 +590,7 @@ export function planMutation(actorLike, mutation, opts = {}) {
   let statusToggle = null;
   let coinAdjustment = null;
   let conditionAction = null;
+  let useItemAction = null;
 
   switch (mutation.kind) {
     case "adjust_currency": {
@@ -777,6 +806,32 @@ export function planMutation(actorLike, mutation, opts = {}) {
       break;
     }
 
+    case "use_item": {
+      const itemName = String(payload.name ?? "").trim();
+      const itemRef = String(payload.item_ref ?? "").trim();
+      if (itemName === "" && itemRef === "") {
+        throw new Error("payload.name or payload.item_ref is required for use_item");
+      }
+      const quantity = parsePositiveQuantity(payload.quantity, 1);
+      const matching = findMatchingOwnedItems(items, itemName, itemRef);
+      const label = itemName || itemRef;
+      if (matching.length === 0) {
+        throw new Error(`insufficient item quantity: ${label} not found`);
+      }
+      const currentQty = sumItemQuantities(matching);
+      if (currentQty < quantity) {
+        throw new Error(
+          `insufficient item quantity: have ${currentQty} of ${label}, need ${quantity}`
+        );
+      }
+      useItemAction = {
+        name: itemName,
+        itemRef,
+        quantity,
+      };
+      break;
+    }
+
     case "adjust_meter": {
       const meter = String(payload.meter ?? "").trim();
       const delta = payload.delta;
@@ -965,6 +1020,7 @@ export function planMutation(actorLike, mutation, opts = {}) {
     statusToggle,
     coinAdjustment,
     conditionAction,
+    useItemAction,
   };
 }
 
@@ -1119,6 +1175,55 @@ export async function applyMutation(actor, mutation, opts = {}) {
     await actor.toggleStatusEffect(plan.statusToggle.status, {
       active: plan.statusToggle.active,
     });
+  }
+  if (plan.useItemAction) {
+    const { name: useName, itemRef: useRef, quantity: useQty } = plan.useItemAction;
+    const getCurrentMatching = () =>
+      findMatchingOwnedItems(toArray(actor.items), useName, useRef);
+    const initialTotal = sumItemQuantities(getCurrentMatching());
+    const targetTotal = Math.max(0, initialTotal - useQty);
+
+    for (let used = 0; used < useQty; used++) {
+      const currentMatching = getCurrentMatching();
+      const item =
+        currentMatching.find((it) => extractItemQuantity(it) > 0) || currentMatching[0];
+      if (!item) break;
+      if (typeof item.consume === "function") {
+        await item.consume();
+      } else if (typeof item.use === "function") {
+        await item.use({ createMessage: false });
+      } else {
+        break;
+      }
+    }
+
+    // Only apply manual quantity decrement / delete fallback for whatever
+    // quantity item.consume() / item.use() did not already deduct, preventing
+    // double-decrement on PF2e consumables while still decrementing generic items.
+    let remainingToDecrement = sumItemQuantities(getCurrentMatching()) - targetTotal;
+    if (remainingToDecrement > 0) {
+      const fallbackUpdates = [];
+      const fallbackDeletes = [];
+      for (const it of getCurrentMatching()) {
+        if (remainingToDecrement <= 0) break;
+        const q = extractItemQuantity(it);
+        if (q <= 0) continue;
+        const take = Math.min(q, remainingToDecrement);
+        const nextQty = q - take;
+        remainingToDecrement -= take;
+        if (nextQty <= 0) {
+          fallbackDeletes.push(String(it.id ?? it._id));
+        } else {
+          fallbackUpdates.push(buildItemQuantityUpdate(it, nextQty));
+        }
+      }
+      if (fallbackUpdates.length > 0) {
+        await actor.updateEmbeddedDocuments("Item", fallbackUpdates);
+      }
+      if (fallbackDeletes.length > 0) {
+        await actor.deleteEmbeddedDocuments("Item", fallbackDeletes);
+      }
+    }
   }
   if (Object.keys(plan.actorUpdate).length > 0) {
     await actor.update(plan.actorUpdate);

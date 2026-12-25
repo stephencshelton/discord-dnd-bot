@@ -254,3 +254,74 @@ func TestBuildSellMutationsPassesVTTValidation(t *testing.T) {
 		t.Fatalf("zero proceeds err = %v, want ErrUnsellableItem", err)
 	}
 }
+
+// TestValidateUseInventoryAndBuildUseMutations verifies anti-double-use
+// inventory validation, catalog + non-catalog item resolution, and validated
+// use_item mutation emission.
+func TestValidateUseInventoryAndBuildUseMutations(t *testing.T) {
+	snap := &vtt.SheetSnapshot{
+		Name: "Valeros",
+		Inventory: []vtt.InventoryItem{
+			{Name: "Greater Healing Potion", Quantity: 2},
+			{Name: "Looted Antidote", Quantity: 1},
+		},
+	}
+	pack := &campaignpack.Pack{
+		Catalog: &campaignpack.CatalogSpec{
+			Items: map[string]campaignpack.CatalogItemSpec{
+				"greater_healing": {Name: "Greater Healing Potion", VTTItemRef: "Compendium.pf2e.equipment-srd.Item.healing"},
+			},
+		},
+	}
+
+	// Catalog key resolves to display name + vtt_item_ref.
+	key, name, ref := ResolveOwnedItem(pack, snap, "greater_healing")
+	if key != "greater_healing" || name != "Greater Healing Potion" || ref != "Compendium.pf2e.equipment-srd.Item.healing" {
+		t.Errorf("ResolveOwnedItem(catalog key) = (%q, %q, %q)", key, name, ref)
+	}
+	// Non-catalog looted Foundry item resolves by inventory name.
+	key2, name2, ref2 := ResolveOwnedItem(pack, snap, "looted antidote")
+	if key2 != "Looted Antidote" || name2 != "Looted Antidote" || ref2 != "" {
+		t.Errorf("ResolveOwnedItem(looted) = (%q, %q, %q)", key2, name2, ref2)
+	}
+
+	// Pending removal of 1 leaves only 1 available -> using 2 fails, using 1 succeeds.
+	pending := map[string]int64{"greater healing potion": 1}
+	if err := ValidateUseInventory(snap, "Greater Healing Potion", 2, pending); !errors.Is(err, ErrInsufficientInventory) {
+		t.Fatalf("anti-double-use err = %v, want ErrInsufficientInventory", err)
+	}
+	if err := ValidateUseInventory(snap, "Greater Healing Potion", 1, pending); err != nil {
+		t.Fatalf("using remaining 1 failed: %v", err)
+	}
+
+	orderID := uuid.New()
+	muts, err := BuildUseMutations(UseMutationSpec{
+		OrderID:         orderID,
+		CampaignID:      uuid.New(),
+		ExternalActorID: "actor-1",
+		UserID:          "user-1",
+		ItemKey:         "greater_healing",
+		ItemName:        "Greater Healing Potion",
+		ItemRef:         ref,
+		Quantity:        1,
+		CorrelationID:   "corr-use-1",
+	})
+	if err != nil {
+		t.Fatalf("BuildUseMutations unexpected error: %v", err)
+	}
+	if len(muts) != 1 || muts[0].Kind != vtt.MutationUseItem {
+		t.Fatalf("BuildUseMutations = %+v, want 1 use_item mutation", muts)
+	}
+	if muts[0].Payload["name"] != "Greater Healing Potion" || muts[0].Payload["item_ref"] != ref || muts[0].Payload["quantity"] != 1 {
+		t.Errorf("use_item payload mismatch: %+v", muts[0].Payload)
+	}
+	if muts[0].IdempotencyKey != "order:"+orderID.String()+":use" {
+		t.Errorf("idempotency key = %q", muts[0].IdempotencyKey)
+	}
+	if err := vtt.ValidateMutation(muts[0]); err != nil {
+		t.Errorf("vtt.ValidateMutation failed: %v", err)
+	}
+	if _, err := BuildUseMutations(UseMutationSpec{OrderID: orderID, ExternalActorID: "a1", ItemName: "Potion", Quantity: 0}); !errors.Is(err, ErrInsufficientInventory) {
+		t.Errorf("quantity 0 err = %v, want ErrInsufficientInventory", err)
+	}
+}

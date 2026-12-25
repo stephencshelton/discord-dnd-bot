@@ -29,6 +29,7 @@ const (
 	// Player-allowed action kinds.
 	ActionShopBuy      = "shop_buy"
 	ActionShopSell     = "shop_sell"
+	ActionShopUse      = "shop_use"
 	ActionShopCraft    = "shop_craft"
 	ActionStartEvent   = "start_event"
 	ActionClaimDrop    = "claim_drop"
@@ -107,6 +108,7 @@ func PlanNeedsBroadcastSync(actions []PlanAction) bool {
 var playerActionKinds = map[string]bool{
 	ActionShopBuy:      true,
 	ActionShopSell:     true,
+	ActionShopUse:      true,
 	ActionShopCraft:    true,
 	ActionStartEvent:   true,
 	ActionClaimDrop:    true,
@@ -191,6 +193,7 @@ const (
 	proposePlanPlayerParamRef = " Action params by kind: " +
 		"shop_buy:{item_key,quantity?}; " +
 		"shop_sell:{item_key,quantity?}; " +
+		"shop_use:{item_key,quantity?}; " +
 		"shop_craft:{recipe_key}; " +
 		"start_event:{event_key,note?}; " +
 		"claim_drop:{drop_id,decision:\"open\"|\"accept\"|\"decline\"}; " +
@@ -446,6 +449,56 @@ func (r *Registry) validateAndDryRunAction(ctx context.Context, execCtx ExecCont
 		}
 		if plannedRemovals != nil {
 			plannedRemovals[strings.ToLower(strings.TrimSpace(spec.Name))] += int64(qty)
+		}
+		return false, nil
+
+	case ActionShopUse:
+		var p struct {
+			ItemKey  string `json:"item_key,omitempty"`
+			Item     string `json:"item,omitempty"`
+			Quantity int    `json:"quantity,omitempty"`
+		}
+		if err := decodeStrictJSON(act.Params, &p); err != nil {
+			return false, err
+		}
+		rawItem := strings.TrimSpace(p.ItemKey)
+		if rawItem == "" {
+			rawItem = strings.TrimSpace(p.Item)
+		}
+		if rawItem == "" {
+			return false, fmt.Errorf("item_key (or item) is required")
+		}
+		if p.Quantity < 0 {
+			return false, fmt.Errorf("quantity must be >= 1 when specified")
+		}
+		if p.Quantity > MaxShopBuyQuantity {
+			return false, fmt.Errorf("quantity must be <= %d", MaxShopBuyQuantity)
+		}
+		qty := p.Quantity
+		if qty == 0 {
+			qty = 1
+		}
+		snap, err := r.store.GetCharacterSnapshotByUser(ctx, execCtx.CampaignID, execCtx.ActorUserID)
+		if errors.Is(err, vtt.ErrNotFound) || (err == nil && snap == nil) {
+			return false, catalog.ErrNoSyncedSheet
+		}
+		if err != nil {
+			return false, fmt.Errorf("load character snapshot: %w", err)
+		}
+		pendingMuts, err := r.store.ListPendingOutboxByActor(ctx, execCtx.CampaignID, snap.ExternalActorID)
+		if err != nil {
+			return false, fmt.Errorf("list pending outbox mutations: %w", err)
+		}
+		pendingRemoved := pendingRemovedFromMutations(pendingMuts)
+		for k, rem := range plannedRemovals {
+			pendingRemoved[k] += rem
+		}
+		_, itemName, _ := catalog.ResolveOwnedItem(pack, snap, rawItem)
+		if err := catalog.ValidateUseInventory(snap, itemName, qty, pendingRemoved); err != nil {
+			return false, err
+		}
+		if plannedRemovals != nil {
+			plannedRemovals[strings.ToLower(strings.TrimSpace(itemName))] += int64(qty)
 		}
 		return false, nil
 
@@ -1081,16 +1134,37 @@ func FormatActionStepWithPack(act PlanAction, pack *campaignpack.Pack) string {
 			}
 		}
 	}
+	if act.Kind == ActionShopUse {
+		var p struct {
+			ItemKey  string `json:"item_key"`
+			Item     string `json:"item"`
+			Quantity int    `json:"quantity"`
+		}
+		if json.Unmarshal(act.Params, &p) == nil {
+			raw := strings.TrimSpace(p.ItemKey)
+			if raw == "" {
+				raw = strings.TrimSpace(p.Item)
+			}
+			if raw != "" {
+				qty := p.Quantity
+				if qty <= 0 {
+					qty = 1
+				}
+				_, displayName, _ := catalog.ResolveOwnedItem(pack, nil, raw)
+				return fmt.Sprintf("Use %d× %s", qty, displayName)
+			}
+		}
+	}
 	return FormatActionStep(act)
 }
 
-// pendingRemovedFromMutations aggregates pending or dispatched remove_item
-// quantities by normalized lowercase item name so dry-run inventory checks
-// match the transactional store guard.
+// pendingRemovedFromMutations aggregates pending or dispatched remove_item and
+// use_item quantities by normalized lowercase item name so dry-run inventory
+// checks match the transactional store guard.
 func pendingRemovedFromMutations(muts []vtt.Mutation) map[string]int64 {
 	out := make(map[string]int64)
 	for _, m := range muts {
-		if m.Kind != vtt.MutationRemoveItem {
+		if m.Kind != vtt.MutationRemoveItem && m.Kind != vtt.MutationUseItem {
 			continue
 		}
 		if m.Status != vtt.StatusPending && m.Status != vtt.StatusDispatched {
@@ -1142,6 +1216,25 @@ func FormatActionStep(act PlanAction) string {
 				return fmt.Sprintf("Sell %d× `%s`", p.Quantity, strings.TrimSpace(p.ItemKey))
 			}
 			return fmt.Sprintf("Sell `%s`", strings.TrimSpace(p.ItemKey))
+		}
+	case ActionShopUse:
+		var p struct {
+			ItemKey  string `json:"item_key"`
+			Item     string `json:"item"`
+			Quantity int    `json:"quantity"`
+		}
+		if json.Unmarshal(act.Params, &p) == nil {
+			raw := strings.TrimSpace(p.ItemKey)
+			if raw == "" {
+				raw = strings.TrimSpace(p.Item)
+			}
+			if raw != "" {
+				qty := p.Quantity
+				if qty <= 0 {
+					qty = 1
+				}
+				return fmt.Sprintf("Use %d× %s", qty, raw)
+			}
 		}
 	case ActionShopCraft:
 		var p struct {

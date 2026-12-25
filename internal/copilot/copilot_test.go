@@ -767,8 +767,8 @@ func TestProposePlanRoleScopedSchemaAndEnum(t *testing.T) {
 
 	playerDesc, playerEnum := extractProposePlan(RolePlayer)
 	wantPlayer := AllowedActionsForRole(RolePlayer)
-	if len(wantPlayer) != 7 {
-		t.Fatalf("AllowedActionsForRole(RolePlayer) count = %d, want 7", len(wantPlayer))
+	if len(wantPlayer) != 8 {
+		t.Fatalf("AllowedActionsForRole(RolePlayer) count = %d, want 8", len(wantPlayer))
 	}
 	if !slices.Equal(playerEnum, wantPlayer) {
 		t.Errorf("Player propose_plan enum = %v, want %v", playerEnum, wantPlayer)
@@ -776,6 +776,7 @@ func TestProposePlanRoleScopedSchemaAndEnum(t *testing.T) {
 	for _, snippet := range []string{
 		"shop_buy:{item_key,quantity?}",
 		"shop_sell:{item_key,quantity?}",
+		"shop_use:{item_key,quantity?}",
 		"claim_drop:{drop_id,decision:",
 		"link_vtt_actor:{external_actor_id,is_primary?}",
 	} {
@@ -1352,5 +1353,117 @@ func TestCopilotShopSellReadDryRunAndPreview(t *testing.T) {
 	}, pack)
 	if preview != "Sell Healing Potion for 25 gold" {
 		t.Errorf("FormatActionStepWithPack = %q, want %q", preview, "Sell Healing Potion for 25 gold")
+	}
+}
+
+// TestProposePlanShopUseDryRunAndAntiDoubleUse verifies Player Copilot
+// shop_use dry-run supports both catalog items and non-catalog looted items,
+// blocks double-use and use-and-sell races across pending remove_item/use_item
+// mutations and multi-step plans, excludes RoleDM, and renders slug-free previews.
+func TestProposePlanShopUseDryRunAndAntiDoubleUse(t *testing.T) {
+	st, campID, _ := newFixtureStore()
+	pack := &campaignpack.Pack{
+		Version: campaignpack.SupportedVersion,
+		Modules: map[string]bool{"catalog": true},
+		Catalog: &campaignpack.CatalogSpec{
+			Items: map[string]campaignpack.CatalogItemSpec{
+				"greater_healing": {
+					Name:        "Greater Healing Potion",
+					Price:       100,
+					CurrencyKey: "gold",
+					VTTItemRef:  "item.greater_healing",
+				},
+			},
+		},
+	}
+	raw, err := pack.Marshal()
+	if err != nil {
+		t.Fatalf("pack.Marshal: %v", err)
+	}
+	st.campaign.Config = raw
+	st.snapshots["user-1"] = &vtt.SheetSnapshot{
+		ExternalActorID: "actor-valeros",
+		DiscordUserID:   "user-1",
+		Name:            "Valeros",
+		Inventory: []vtt.InventoryItem{
+			{Name: "Greater Healing Potion", Quantity: 3},
+			{Name: "Looted Antidote", Quantity: 1},
+		},
+	}
+	st.pendingOutbox = map[string][]vtt.Mutation{
+		"actor-valeros": {
+			{
+				Kind:   vtt.MutationUseItem,
+				Status: vtt.StatusPending,
+				Payload: map[string]any{
+					"name":     "Greater Healing Potion",
+					"quantity": 1,
+				},
+			},
+		},
+	}
+
+	reg := NewRegistry(st, nil)
+	playerCtx := ExecContext{
+		SessionID:   uuid.New(),
+		CampaignID:  campID,
+		GuildID:     "g-1",
+		ActorUserID: "user-1",
+		Role:        RolePlayer,
+	}
+
+	// 1) Happy path: use 1 catalog item + 1 non-catalog looted item.
+	out, err := reg.Execute(context.Background(), playerCtx, litellm.ToolCall{
+		Function: litellm.ToolCallFunction{
+			Name: "propose_plan",
+			Arguments: `{"summary":"Use consumables","actions":[
+				{"kind":"shop_use","params":{"item_key":"greater_healing","quantity":1}},
+				{"kind":"shop_use","params":{"item":"Looted Antidote"}}
+			]}`,
+		},
+	})
+	if err != nil {
+		t.Fatalf("propose_plan shop_use happy path failed: %v", err)
+	}
+	if !strings.Contains(out, "Use 1× Greater Healing Potion") || !strings.Contains(out, "Use 1× Looted Antidote") {
+		t.Errorf("step_previews missing clean human lines: %s", out)
+	}
+	if strings.Contains(out, "greater_healing") {
+		t.Errorf("step_previews must not expose raw slug: %s", out)
+	}
+
+	// 2) Anti-double-use: 3 owned - 1 pending use_item = 2 available; using 3 fails.
+	if _, err := reg.Execute(context.Background(), playerCtx, litellm.ToolCall{
+		Function: litellm.ToolCallFunction{
+			Name:      "propose_plan",
+			Arguments: `{"summary":"Over-use","actions":[{"kind":"shop_use","params":{"item_key":"greater_healing","quantity":3}}]}`,
+		},
+	}); !errors.Is(err, ErrInvalidArguments) {
+		t.Fatalf("over-use err = %v, want ErrInvalidArguments", err)
+	}
+
+	// 3) Anti-sell-after-use in same plan: 2 available -> use 2 + sell 1 MUST fail.
+	if _, err := reg.Execute(context.Background(), playerCtx, litellm.ToolCall{
+		Function: litellm.ToolCallFunction{
+			Name: "propose_plan",
+			Arguments: `{"summary":"Use and sell same item","actions":[
+				{"kind":"shop_use","params":{"item_key":"greater_healing","quantity":2}},
+				{"kind":"shop_sell","params":{"item_key":"greater_healing","quantity":1}}
+			]}`,
+		},
+	}); !errors.Is(err, ErrInvalidArguments) {
+		t.Fatalf("use-and-sell overdraw err = %v, want ErrInvalidArguments", err)
+	}
+
+	// 4) RoleDM cannot call shop_use.
+	dmCtx := playerCtx
+	dmCtx.Role = RoleDM
+	if _, err := reg.Execute(context.Background(), dmCtx, litellm.ToolCall{
+		Function: litellm.ToolCallFunction{
+			Name:      "propose_plan",
+			Arguments: `{"summary":"DM use","actions":[{"kind":"shop_use","params":{"item_key":"greater_healing"}}]}`,
+		},
+	}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("RoleDM shop_use err = %v, want ErrUnauthorized", err)
 	}
 }

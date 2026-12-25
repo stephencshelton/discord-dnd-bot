@@ -320,3 +320,131 @@ func TestShopSellAutocompletePrioritizesOwnedItems(t *testing.T) {
 		t.Errorf("second candidate = %+v, want unowned Healing Potion without raw slug", got[1])
 	}
 }
+
+type fakeShopUseStore struct {
+	calls []db.CatalogUseParams
+	err   error
+	proj  *vtt.ProjectedSnapshot
+}
+
+func (f *fakeShopUseStore) ExecuteCatalogUse(_ context.Context, p db.CatalogUseParams) (*db.CatalogOrder, bool, error) {
+	f.calls = append(f.calls, p)
+	if f.err != nil {
+		return nil, false, f.err
+	}
+	return &db.CatalogOrder{
+		ID:         uuid.New(),
+		CampaignID: p.CampaignID,
+		UserID:     p.UserID,
+		OrderKind:  catalog.OrderKindUse,
+		ItemKey:    p.ItemKey,
+		ItemName:   p.ItemName,
+		Quantity:   p.Quantity,
+		Status:     "completed",
+		CreatedAt:  time.Date(2026, 4, 2, 19, 30, 0, 0, time.UTC),
+	}, true, nil
+}
+
+func (f *fakeShopUseStore) GetProjectedCharacterSnapshotByUser(_ context.Context, _ uuid.UUID, _ string) (*vtt.ProjectedSnapshot, error) {
+	return f.proj, nil
+}
+
+// TestExecuteUseCoreHappyPathAndRejections verifies /shop use executes
+// consumable usage for both catalog and non-catalog Foundry items, renders a
+// slug-free receipt with remaining inventory and pending sync indicator, and
+// rejects invalid quantities and insufficient inventory.
+func TestExecuteUseCoreHappyPathAndRejections(t *testing.T) {
+	camp := &db.Campaign{ID: uuid.New(), Name: "Kyonin"}
+	pack := &campaignpack.Pack{
+		Version: campaignpack.SupportedVersion,
+		Modules: map[string]bool{"catalog": true},
+		Catalog: &campaignpack.CatalogSpec{
+			Items: map[string]campaignpack.CatalogItemSpec{
+				"greater_healing": {Name: "Greater Healing Potion", Price: 100, CurrencyKey: "gold", VTTItemRef: "item.greater_healing"},
+			},
+		},
+	}
+	ts := time.Date(2026, 4, 2, 19, 30, 0, 0, time.UTC)
+
+	snap := &vtt.SheetSnapshot{
+		Name: "Valeros",
+		Inventory: []vtt.InventoryItem{
+			{Name: "Greater Healing Potion", Quantity: 3},
+			{Name: "Looted Antidote", Quantity: 2},
+		},
+	}
+	proj := vtt.ProjectSnapshot(snap, []vtt.Mutation{
+		{Kind: vtt.MutationUseItem, Status: vtt.StatusPending, Payload: map[string]any{"name": "Greater Healing Potion", "quantity": 1}},
+	})
+	st := &fakeShopUseStore{proj: proj}
+	embed, audit := executeUseCore(context.Background(), st, camp, pack, "u-1", "greater_healing", 1, "idem-use-1", ts)
+	if audit == nil || embed.Color != colorAmber {
+		t.Fatalf("happy path failed: audit=%v embed=%+v", audit, embed)
+	}
+	assertEmbedWithinDiscordLimits(t, embed)
+	var joined strings.Builder
+	joined.WriteString(embed.Title + "\n")
+	for _, f := range embed.Fields {
+		joined.WriteString(f.Name + ":" + f.Value + "\n")
+	}
+	for _, want := range []string{"Greater Healing Potion (x1)", "2 remaining in inventory", "⏳ 1 pending VTT sync"} {
+		if !strings.Contains(joined.String(), want) {
+			t.Errorf("use receipt missing %q:\n%s", want, joined.String())
+		}
+	}
+	if strings.Contains(joined.String(), "greater_healing") {
+		t.Errorf("use receipt must not expose raw slug:\n%s", joined.String())
+	}
+
+	// Non-catalog looted Foundry item also succeeds with its inventory display name.
+	embed2, audit2 := executeUseCore(context.Background(), st, camp, pack, "u-1", "Looted Antidote", 1, "idem-use-2", ts)
+	if audit2 == nil || embed2.Color != colorAmber || len(st.calls) != 2 || st.calls[1].ItemName != "Looted Antidote" {
+		t.Fatalf("non-catalog item use failed: audit=%v calls=%+v embed=%+v", audit2, st.calls, embed2)
+	}
+
+	// Insufficient inventory surfaces cleanly.
+	stErr := &fakeShopUseStore{proj: proj, err: fmt.Errorf("%w: Greater Healing Potion (need 5, have 2)", catalog.ErrInsufficientInventory)}
+	errEmbed, errAudit := executeUseCore(context.Background(), stErr, camp, pack, "u-1", "greater_healing", 5, "idem-use-3", ts)
+	if errAudit != nil || errEmbed.Color != colorCrimson || !strings.Contains(errEmbed.Description, "need 5, have 2") {
+		t.Fatalf("insufficient inventory embed = %+v", errEmbed)
+	}
+}
+
+// TestShopUseAutocompleteOwnedItemsOnly verifies /shop use item autocomplete
+// lists only currently owned items (with remaining quantity after pending
+// remove_item and use_item mutations), omits raw slugs from labels, and emits
+// catalog keys when matched or display names for looted items.
+func TestShopUseAutocompleteOwnedItemsOnly(t *testing.T) {
+	pack := &campaignpack.Pack{
+		Version: campaignpack.SupportedVersion,
+		Catalog: &campaignpack.CatalogSpec{
+			Items: map[string]campaignpack.CatalogItemSpec{
+				"greater_healing": {Name: "Greater Healing Potion", Price: 100, CurrencyKey: "gold"},
+				"unowned_item":    {Name: "Unowned Scroll", Price: 50, CurrencyKey: "gold"},
+			},
+		},
+	}
+	snap := &vtt.SheetSnapshot{
+		Name: "Valeros",
+		Inventory: []vtt.InventoryItem{
+			{Name: "Greater Healing Potion", Quantity: 3},
+			{Name: "Looted Antidote", Quantity: 1},
+			{Name: "Depleted Elixir", Quantity: 1},
+		},
+	}
+	proj := vtt.ProjectSnapshot(snap, []vtt.Mutation{
+		{Kind: vtt.MutationUseItem, Status: vtt.StatusPending, Payload: map[string]any{"name": "Greater Healing Potion", "quantity": 1}},
+		{Kind: vtt.MutationRemoveItem, Status: vtt.StatusPending, Payload: map[string]any{"name": "Depleted Elixir", "quantity": 1}},
+	})
+
+	got := shopUseAutocompleteCandidates(pack, proj)
+	if len(got) != 2 {
+		t.Fatalf("shopUseAutocompleteCandidates len = %d, want 2: %+v", len(got), got)
+	}
+	if got[0].Value != "greater_healing" || got[0].Name != "Greater Healing Potion (own 2)" {
+		t.Errorf("got[0] = %+v, want Greater Healing Potion (own 2) -> greater_healing", got[0])
+	}
+	if got[1].Value != "Looted Antidote" || got[1].Name != "Looted Antidote (own 1)" {
+		t.Errorf("got[1] = %+v, want Looted Antidote (own 1) -> Looted Antidote", got[1])
+	}
+}

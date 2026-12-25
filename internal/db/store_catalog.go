@@ -478,6 +478,164 @@ func (s *Store) ExecuteCatalogSell(ctx context.Context, p CatalogSellParams) (*C
 	return inserted, true, nil
 }
 
+// CatalogUseParams carries all validated inputs for ExecuteCatalogUse.
+type CatalogUseParams struct {
+	CampaignID     uuid.UUID
+	UserID         string
+	ItemKey        string
+	ItemName       string
+	ItemRef        string
+	Quantity       int
+	ApprovalMode   campaignpack.ApprovalMode
+	IdempotencyKey string
+	CorrelationID  string
+}
+
+// ExecuteCatalogUse atomically validates idempotency and owned VTT inventory
+// (subtracting any pending/dispatched remove_item and use_item outbox mutations
+// so a player can never double-use or use-and-sell the same consumable before
+// Foundry re-syncs), then inside the same Postgres transaction:
+//   - auto mode: enqueues a use_item VTT mutation, records the catalog_orders
+//     audit row (order_kind='use'), and appends a campaign_ledger entry; or
+//   - dm_review mode: creates a pending state_proposals row and records the
+//     order as pending_review without emitting VTT mutations yet.
+//
+// Returns created=false with the existing order when idempotency_key was
+// already processed.
+func (s *Store) ExecuteCatalogUse(ctx context.Context, p CatalogUseParams) (*CatalogOrder, bool, error) {
+	if p.Quantity < 1 {
+		p.Quantity = 1
+	}
+
+	tx, err := s.db.Pool.Begin(ctx)
+	if err != nil {
+		return nil, false, fmt.Errorf("begin catalog use tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// 1) Serialize concurrent catalog transactions for this campaign.
+	var campID uuid.UUID
+	if err := tx.QueryRow(ctx, `SELECT id FROM campaigns WHERE id=$1 FOR UPDATE`, p.CampaignID).Scan(&campID); err != nil {
+		return nil, false, fmt.Errorf("lock campaign %s: %w", p.CampaignID, err)
+	}
+
+	// 2) Idempotency check.
+	existing, err := scanCatalogOrder(tx.QueryRow(ctx,
+		`SELECT `+catalogOrderCols+` FROM catalog_orders WHERE campaign_id=$1 AND idempotency_key=$2`,
+		p.CampaignID, p.IdempotencyKey,
+	))
+	if err == nil {
+		return existing, false, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, fmt.Errorf("check catalog use idempotency: %w", err)
+	}
+
+	// 3) Lock the player's synced VTT character snapshot (FOR UPDATE OF s).
+	snap, err := lockCharacterSnapshotByUserTx(ctx, tx, p.CampaignID, p.UserID)
+	if err != nil {
+		return nil, false, err
+	}
+	if snap == nil {
+		return nil, false, catalog.ErrNoSyncedSheet
+	}
+
+	// 4) Validate owned inventory minus pending/dispatched remove_item and
+	// use_item deltas so a player can never double-use or use-and-sell before
+	// Foundry re-syncs.
+	pendingRemoved, err := pendingRemovedItemsTx(ctx, tx, p.CampaignID, snap.ExternalActorID)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := catalog.ValidateUseInventory(snap, p.ItemName, p.Quantity, pendingRemoved); err != nil {
+		return nil, false, err
+	}
+
+	orderID := uuid.New()
+	orderPayload := map[string]any{
+		"order_id":       orderID.String(),
+		"order_kind":     string(catalog.OrderKindUse),
+		"item_key":       p.ItemKey,
+		"item_name":      p.ItemName,
+		"item_ref":       p.ItemRef,
+		"quantity":       p.Quantity,
+		"external_actor": snap.ExternalActorID,
+	}
+	payloadJSON, err := marshalJSONObject(orderPayload)
+	if err != nil {
+		return nil, false, fmt.Errorf("marshal catalog use payload: %w", err)
+	}
+
+	orderStatus := "completed"
+	var proposalID *uuid.UUID
+
+	if p.ApprovalMode == campaignpack.ApprovalModeDMReview {
+		orderStatus = "pending_review"
+		propID := uuid.New()
+		summary := fmt.Sprintf("%s requested to use %dx %s", snap.Name, p.Quantity, p.ItemName)
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO state_proposals
+				(id, campaign_id, proposal_kind, action, entity_kind, entity_name, patch, explanation, evidence, confidence)
+			 VALUES ($1, $2, 'ledger', 'create', 'catalog_order', $3, $4, $5, $6, 1.0)`,
+			propID, p.CampaignID, p.ItemName, payloadJSON, summary, fmt.Sprintf("item_key=%s", p.ItemKey),
+		); err != nil {
+			return nil, false, fmt.Errorf("insert catalog use review proposal: %w", err)
+		}
+		proposalID = &propID
+	} else {
+		muts, err := catalog.BuildUseMutations(catalog.UseMutationSpec{
+			OrderID:         orderID,
+			CampaignID:      p.CampaignID,
+			ExternalActorID: snap.ExternalActorID,
+			UserID:          p.UserID,
+			ItemKey:         p.ItemKey,
+			ItemName:        p.ItemName,
+			ItemRef:         p.ItemRef,
+			Quantity:        p.Quantity,
+			CorrelationID:   p.CorrelationID,
+		})
+		if err != nil {
+			return nil, false, err
+		}
+		for _, m := range muts {
+			if err := insertVTTMutationTx(ctx, tx, m); err != nil {
+				return nil, false, err
+			}
+		}
+
+		if err := insertLedgerEntryTx(ctx, tx, LedgerEntry{
+			CampaignID: p.CampaignID,
+			Kind:       catalog.ApprovalKindCatalog,
+			Title:      p.ItemName,
+			Summary:    fmt.Sprintf("%s used %dx %s.", snap.Name, p.Quantity, p.ItemName),
+			Evidence:   fmt.Sprintf("item_key=%s", p.ItemKey),
+			Payload:    orderPayload,
+			ApprovedBy: "auto",
+		}); err != nil {
+			return nil, false, fmt.Errorf("insert catalog use ledger entry: %w", err)
+		}
+	}
+
+	inserted, err := scanCatalogOrder(tx.QueryRow(ctx,
+		`INSERT INTO catalog_orders
+			(id, campaign_id, user_id, external_actor_id, order_kind, item_key, item_name,
+			 quantity, currency_key, currency_cost, clock_key, clock_cost, status,
+			 proposal_id, idempotency_key, payload)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '', 0, '', 0, $9, $10, $11, $12)
+		 RETURNING `+catalogOrderCols,
+		orderID, p.CampaignID, p.UserID, snap.ExternalActorID, string(catalog.OrderKindUse), p.ItemKey, p.ItemName,
+		p.Quantity, orderStatus, proposalID, p.IdempotencyKey, payloadJSON,
+	))
+	if err != nil {
+		return nil, false, fmt.Errorf("insert catalog use order: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, false, fmt.Errorf("commit catalog use order: %w", err)
+	}
+	return inserted, true, nil
+}
+
 // ListCatalogOrders returns recent catalog orders for userID in campaignID.
 func (s *Store) ListCatalogOrders(ctx context.Context, campaignID uuid.UUID, userID string, limit int) ([]CatalogOrder, error) {
 	if limit <= 0 {
@@ -584,7 +742,7 @@ func pendingRemovedItemsTx(ctx context.Context, tx pgx.Tx, campaignID uuid.UUID,
 		`SELECT LOWER(TRIM(COALESCE(payload->>'name', ''))), COALESCE(SUM((payload->>'quantity')::bigint), 0)
 		 FROM vtt_mutation_outbox
 		 WHERE campaign_id=$1 AND external_actor_id=$2
-		   AND kind='remove_item' AND status IN ('pending','dispatched')
+		   AND kind IN ('remove_item','use_item') AND status IN ('pending','dispatched')
 		   AND payload ? 'name' AND payload ? 'quantity'
 		 GROUP BY LOWER(TRIM(COALESCE(payload->>'name', '')))`,
 		campaignID, externalActorID,

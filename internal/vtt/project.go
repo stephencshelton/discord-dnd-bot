@@ -7,11 +7,11 @@ import (
 	"strings"
 )
 
-// PendingItemChange describes an unacknowledged grant_item or remove_item
-// mutation waiting in the outbox for an actor.
+// PendingItemChange describes an unacknowledged grant_item, remove_item, or
+// use_item mutation waiting in the outbox for an actor.
 type PendingItemChange struct {
 	Name    string `json:"name"`
-	Delta   int64  `json:"delta"` // positive for grant_item, negative for remove_item
+	Delta   int64  `json:"delta"` // positive for grant_item, negative for remove_item/use_item
 	ItemRef string `json:"item_ref,omitempty"`
 }
 
@@ -47,8 +47,8 @@ type ProjectedSnapshot struct {
 	// PendingItemAdditions lists unacknowledged grant_item mutations.
 	PendingItemAdditions []PendingItemChange `json:"pending_item_additions,omitempty"`
 
-	// PendingItemRemovals lists unacknowledged remove_item mutations (with
-	// negative Delta).
+	// PendingItemRemovals lists unacknowledged remove_item and use_item
+	// mutations (with negative Delta).
 	PendingItemRemovals []PendingItemChange `json:"pending_item_removals,omitempty"`
 
 	// PendingSyncCount is the number of unacknowledged (pending or dispatched)
@@ -170,7 +170,7 @@ func ProjectSnapshot(snap *SheetSnapshot, pendingMutations []Mutation) *Projecte
 			})
 			inventory = applyProjectedItemGrant(inventory, name, qty)
 
-		case MutationRemoveItem:
+		case MutationRemoveItem, MutationUseItem:
 			ref := payloadString(m.Payload, "item_ref")
 			name := payloadString(m.Payload, "name")
 			if name == "" {

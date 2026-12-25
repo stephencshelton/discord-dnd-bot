@@ -50,6 +50,8 @@ func (g *Gateway) handleShop(ctx context.Context, ic *ictx) error {
 		return g.handleShopBuy(ctx, ic)
 	case "sell":
 		return g.handleShopSell(ctx, ic)
+	case "use":
+		return g.handleShopUse(ctx, ic)
 	case "craft":
 		return g.handleShopCraft(ctx, ic)
 	case "history":
@@ -111,6 +113,29 @@ func (g *Gateway) handleShopSell(ctx context.Context, ic *ictx) error {
 	}
 	if auditOrder != nil {
 		g.postShopAuditNotice(pack, ic.userID(), "sold", auditOrder)
+	}
+	return nil
+}
+
+func (g *Gateway) handleShopUse(ctx context.Context, ic *ictx) error {
+	camp, pack, errMsg, err := g.loadShopUseCampaign(ctx, ic.guildID())
+	if err != nil {
+		return err
+	}
+	if errMsg != "" {
+		return ic.reply(errMsg, true)
+	}
+	itemInput := strings.TrimSpace(ic.optString("item"))
+	qty := ic.optInt("quantity")
+	if qty <= 0 {
+		qty = 1
+	}
+	embed, auditOrder := g.executeUse(ctx, camp, pack, ic.userID(), itemInput, qty, "interaction:"+ic.interactionID())
+	if err := ic.replyEmbedEphemeral(embed); err != nil {
+		return err
+	}
+	if auditOrder != nil {
+		g.postShopAuditNotice(pack, ic.userID(), "used", auditOrder)
 	}
 	return nil
 }
@@ -281,6 +306,27 @@ func (g *Gateway) loadShopCampaign(ctx context.Context, guildID string) (*db.Cam
 	return camp, pack, "", nil
 }
 
+// loadShopUseCampaign loads the active campaign and pack for /shop use without
+// requiring catalog items to be configured, since players may use looted VTT
+// consumables that are not listed in the campaign storefront.
+func (g *Gateway) loadShopUseCampaign(ctx context.Context, guildID string) (*db.Campaign, *campaignpack.Pack, string, error) {
+	camp, err := g.activeCampaign(ctx, guildID)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	if camp == nil {
+		return nil, nil, "No active campaign in this server. Create or activate one with `/campaign`.", nil
+	}
+	pack, err := campaignpack.Parse(camp.Config)
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("parse campaign pack: %w", err)
+	}
+	if !pack.ModuleEnabled("catalog") {
+		return nil, nil, "The catalog storefront module is disabled for this campaign. Enable it with `/campaign-config toggle-module module:catalog enabled:true`.", nil
+	}
+	return camp, pack, "", nil
+}
+
 func (g *Gateway) executePurchase(ctx context.Context, camp *db.Campaign, pack *campaignpack.Pack, userID, key, idemKey string) (discord.Embed, *db.CatalogOrder) {
 	log := logging.FromContext(ctx, g.logger())
 	now := time.Now().UTC()
@@ -387,6 +433,92 @@ func executeSellCore(
 		return embed, nil
 	}
 	return embed, order
+}
+
+// shopUseStore is the narrow persistence interface needed by executeUseCore
+// so /shop use behavior can be unit-tested without PostgreSQL.
+type shopUseStore interface {
+	ExecuteCatalogUse(ctx context.Context, p db.CatalogUseParams) (*db.CatalogOrder, bool, error)
+	GetProjectedCharacterSnapshotByUser(ctx context.Context, campaignID uuid.UUID, discordUserID string) (*vtt.ProjectedSnapshot, error)
+}
+
+var _ shopUseStore = (*db.Store)(nil)
+
+func (g *Gateway) executeUse(ctx context.Context, camp *db.Campaign, pack *campaignpack.Pack, userID, itemInput string, qty int, idemKey string) (discord.Embed, *db.CatalogOrder) {
+	return executeUseCore(ctx, g.store, camp, pack, userID, itemInput, qty, idemKey, time.Now().UTC())
+}
+
+func executeUseCore(
+	ctx context.Context,
+	store shopUseStore,
+	camp *db.Campaign,
+	pack *campaignpack.Pack,
+	userID, itemInput string,
+	qty int,
+	idemKey string,
+	now time.Time,
+) (discord.Embed, *db.CatalogOrder) {
+	log := logging.FromContext(ctx, nil)
+	if qty <= 0 {
+		qty = 1
+	}
+	if qty > copilot.MaxShopBuyQuantity {
+		return buildShopOrderEmbed(catalog.OrderKindUse, camp.Name, "", nil, false, "", "",
+			fmt.Sprintf("Quantity %d exceeds the maximum of %d per use.", qty, copilot.MaxShopBuyQuantity), now), nil
+	}
+	raw := strings.TrimSpace(itemInput)
+	if raw == "" {
+		return buildShopOrderEmbed(catalog.OrderKindUse, camp.Name, "", nil, false, "", "",
+			"Please specify an item from your inventory to use.", now), nil
+	}
+	var snap *vtt.SheetSnapshot
+	if proj, perr := store.GetProjectedCharacterSnapshotByUser(ctx, camp.ID, userID); perr == nil && proj != nil {
+		snap = proj.Snapshot
+	}
+	itemKey, itemName, itemRef := catalog.ResolveOwnedItem(pack, snap, raw)
+	mode := catalog.ApprovalMode(pack)
+	order, created, err := store.ExecuteCatalogUse(ctx, db.CatalogUseParams{
+		CampaignID:     camp.ID,
+		UserID:         userID,
+		ItemKey:        itemKey,
+		ItemName:       itemName,
+		ItemRef:        itemRef,
+		Quantity:       qty,
+		ApprovalMode:   mode,
+		IdempotencyKey: idemKey,
+		CorrelationID:  logging.CorrelationIDFromContext(ctx),
+	})
+	if err != nil {
+		log.Warn("catalog use failed", "item_key", itemKey, "user_id", userID, "err", err)
+		return buildShopOrderEmbed(catalog.OrderKindUse, camp.Name, itemName, nil, false, mode, "", formatCatalogOrderError(itemName, err), now), nil
+	}
+	invSummary := ""
+	if proj, perr := store.GetProjectedCharacterSnapshotByUser(ctx, camp.ID, userID); perr == nil && proj != nil {
+		invSummary = formatProjectedItemRemainingSummary(proj, itemName)
+	}
+	embed := buildShopOrderEmbed(catalog.OrderKindUse, camp.Name, itemName, order, created, mode, invSummary, "", now)
+	if !created || mode == campaignpack.ApprovalModeDMReview {
+		return embed, nil
+	}
+	return embed, order
+}
+
+func formatProjectedItemRemainingSummary(proj *vtt.ProjectedSnapshot, itemName string) string {
+	if proj == nil || proj.Snapshot == nil {
+		return ""
+	}
+	want := strings.ToLower(strings.TrimSpace(itemName))
+	var remaining int64
+	for _, it := range proj.Inventory {
+		if strings.ToLower(strings.TrimSpace(it.Name)) == want && it.Quantity > 0 {
+			remaining += it.Quantity
+		}
+	}
+	base := fmt.Sprintf("**%s:** %d remaining in inventory", itemName, remaining)
+	if ind := vtt.FormatPendingSyncIndicator(proj.PendingSyncCount); ind != "" {
+		return base + " · " + ind
+	}
+	return base
 }
 
 func (g *Gateway) executeCraft(ctx context.Context, camp *db.Campaign, pack *campaignpack.Pack, userID, key, idemKey string) (discord.Embed, *db.CatalogOrder) {
@@ -721,6 +853,9 @@ func buildShopOrderEmbed(
 	case catalog.OrderKindSell:
 		icon = "💰"
 		verb = "Sale"
+	case catalog.OrderKindUse:
+		icon = "🧪"
+		verb = "Use"
 	}
 	var footer *discord.EmbedFooter
 	var footerLen int
@@ -748,6 +883,8 @@ func buildShopOrderEmbed(
 		statusBadge = "✅ Crafted — ingredients removed & queued for VTT sync"
 	} else if kind == catalog.OrderKindSell {
 		statusBadge = "✅ Sold — item removal & currency credit queued for VTT sync"
+	} else if kind == catalog.OrderKindUse {
+		statusBadge = "✅ Used — queued for VTT sync"
 	}
 
 	displayName := itemName
@@ -789,7 +926,7 @@ func buildShopOrderEmbed(
 			Inline: boolPtr(true),
 		})
 	}
-	if itemKey != "" && kind != catalog.OrderKindSell {
+	if itemKey != "" && kind != catalog.OrderKindSell && kind != catalog.OrderKindUse {
 		fields = append(fields, discord.EmbedField{
 			Name:   "Key",
 			Value:  fmt.Sprintf("`%s`", itemKey),
@@ -809,8 +946,11 @@ func buildShopOrderEmbed(
 	}
 	if strings.TrimSpace(balanceSummary) != "" {
 		balFieldName := "Remaining Balance"
-		if kind == catalog.OrderKindSell {
+		switch kind {
+		case catalog.OrderKindSell:
 			balFieldName = "Projected Balance"
+		case catalog.OrderKindUse:
+			balFieldName = "Inventory"
 		}
 		fields = append(fields, discord.EmbedField{
 			Name:   balFieldName,
@@ -854,6 +994,8 @@ func buildShopHistoryEmbed(campaignName string, orders []db.CatalogOrder) discor
 			icon = "⚒️"
 		case catalog.OrderKindSell:
 			icon = "💰"
+		case catalog.OrderKindUse:
+			icon = "🧪"
 		}
 		name := fmt.Sprintf("%s %s (x%d)", icon, o.ItemName, o.Quantity)
 		parts := []string{shopOrderStatusBadge(o.Status), fmt.Sprintf("`%s`", o.ItemKey)}
@@ -911,7 +1053,7 @@ func formatCatalogOrderError(itemName string, err error) string {
 	case errors.Is(err, catalog.ErrUnsellableItem):
 		return fmt.Sprintf("Could not sell **%s**: this item cannot be sold to the shop.", itemName)
 	case errors.Is(err, catalog.ErrInsufficientInventory):
-		return fmt.Sprintf("Could not sell **%s**: %s", itemName, strings.TrimPrefix(err.Error(), catalog.ErrInsufficientInventory.Error()+": "))
+		return fmt.Sprintf("Could not process **%s**: %s", itemName, strings.TrimPrefix(err.Error(), catalog.ErrInsufficientInventory.Error()+": "))
 	case errors.Is(err, vtt.ErrInsufficientFunds):
 		return fmt.Sprintf("Could not process **%s**: insufficient available currency.", itemName)
 	case errors.Is(err, trackers.ErrInsufficientClock):
