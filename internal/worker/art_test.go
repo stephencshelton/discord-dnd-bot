@@ -443,10 +443,12 @@ func (f *fakeArtCampaignStore) GetActiveCampaign(_ context.Context, guildID stri
 func TestResolveArtCampaignPrefersSnapshottedCampaignID(t *testing.T) {
 	snapID := uuid.New()
 	activeID := uuid.New()
+	foreignID := uuid.New()
 	st := &fakeArtCampaignStore{
 		byID: map[uuid.UUID]*db.Campaign{
-			snapID:   {ID: snapID, GuildID: "g1", Name: "Spore War", System: "PF2e"},
-			activeID: {ID: activeID, GuildID: "g1", Name: "Strahd", System: "D&D 5e"},
+			snapID:    {ID: snapID, GuildID: "g1", Name: "Spore War", System: "PF2e"},
+			activeID:  {ID: activeID, GuildID: "g1", Name: "Strahd", System: "D&D 5e"},
+			foreignID: {ID: foreignID, GuildID: "g-other", Name: "Foreign Secrets", System: "PF2e"},
 		},
 		active: map[string]*db.Campaign{
 			"g1": {ID: activeID, GuildID: "g1", Name: "Strahd", System: "D&D 5e"},
@@ -457,6 +459,13 @@ func TestResolveArtCampaignPrefersSnapshottedCampaignID(t *testing.T) {
 		got := resolveArtCampaign(context.Background(), st, "g1", snapID.String(), nil)
 		if got == nil || got.ID != snapID {
 			t.Fatalf("got %+v, want snapshotted campaign %s", got, snapID)
+		}
+	})
+
+	t.Run("foreign-guild snapshotted campaign_id returns nil instead of leaking cross-guild data", func(t *testing.T) {
+		got := resolveArtCampaign(context.Background(), st, "g1", foreignID.String(), nil)
+		if got != nil {
+			t.Fatalf("expected nil for foreign-guild campaign, got %+v", got)
 		}
 	})
 

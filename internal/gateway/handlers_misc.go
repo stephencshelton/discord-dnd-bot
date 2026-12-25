@@ -111,7 +111,7 @@ func (g *Gateway) handleNotesChannel(ctx context.Context, ic *ictx) error {
 		return cerr
 	}
 	if camp != nil {
-		if err := g.store.SetCampaignNotesChannel(ctx, camp.ID, channelID); err != nil {
+		if err := g.store.SetCampaignNotesChannel(ctx, guildID, camp.ID, channelID); err != nil {
 			return err
 		}
 		if guild != nil && guild.NotesChannelID == "" {

@@ -45,12 +45,16 @@ func (f *fakeNotesChannelReader) GetGuild(_ context.Context, id string) (*Guild,
 func TestResolveNotesChannelPrecedence(t *testing.T) {
 	campWithNotes := uuid.New()
 	campWithoutNotes := uuid.New()
+	campG2WithoutNotes := uuid.New()
+	campForeignNotes := uuid.New()
 	missingCamp := uuid.New()
 
 	reader := &fakeNotesChannelReader{
 		campaigns: map[uuid.UUID]*Campaign{
-			campWithNotes:    {ID: campWithNotes, GuildID: "g1", NotesChannelID: "ch-camp-notes"},
-			campWithoutNotes: {ID: campWithoutNotes, GuildID: "g1", NotesChannelID: ""},
+			campWithNotes:      {ID: campWithNotes, GuildID: "g1", NotesChannelID: "ch-camp-notes"},
+			campWithoutNotes:   {ID: campWithoutNotes, GuildID: "g1", NotesChannelID: ""},
+			campG2WithoutNotes: {ID: campG2WithoutNotes, GuildID: "g2", NotesChannelID: ""},
+			campForeignNotes:   {ID: campForeignNotes, GuildID: "g-other", NotesChannelID: "ch-foreign-notes"},
 		},
 		guilds: map[string]*Guild{
 			"g1": {ID: "g1", NotesChannelID: "ch-guild-notes"},
@@ -65,6 +69,16 @@ func TestResolveNotesChannelPrecedence(t *testing.T) {
 		}
 		if ch != "ch-camp-notes" {
 			t.Errorf("got %q, want %q", ch, "ch-camp-notes")
+		}
+	})
+
+	t.Run("foreign-guild campaign notes channel is ignored and falls back to guild default", func(t *testing.T) {
+		ch, err := resolveNotesChannel(context.Background(), reader, "g1", campForeignNotes)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if ch != "ch-guild-notes" {
+			t.Errorf("got %q, want %q (must not leak foreign guild notes channel)", ch, "ch-guild-notes")
 		}
 	})
 
@@ -99,7 +113,7 @@ func TestResolveNotesChannelPrecedence(t *testing.T) {
 	})
 
 	t.Run("neither set returns empty string without error", func(t *testing.T) {
-		ch, err := resolveNotesChannel(context.Background(), reader, "g2", campWithoutNotes)
+		ch, err := resolveNotesChannel(context.Background(), reader, "g2", campG2WithoutNotes)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}

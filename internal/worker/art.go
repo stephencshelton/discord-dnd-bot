@@ -143,6 +143,13 @@ func resolveArtCampaign(ctx context.Context, st artCampaignStore, guildID, campa
 			}
 			return nil
 		}
+		if camp == nil || camp.GuildID != guildID {
+			if log != nil {
+				log.Warn("snapshotted campaign guild mismatch in art payload",
+					"guild", guildID, "campaign_id", campaignID)
+			}
+			return nil
+		}
 		return camp
 	}
 	camp, err := st.GetActiveCampaign(ctx, guildID)
