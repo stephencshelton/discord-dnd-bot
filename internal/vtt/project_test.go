@@ -96,6 +96,37 @@ func TestProjectSnapshotAppliesPendingMutationsWithoutMutatingInput(t *testing.T
 	}
 }
 
+// TestProjectSnapshotAppliesPendingUseItem verifies that pending/dispatched
+// use_item mutations subtract from projected inventory and append to
+// PendingItemRemovals with a negative delta, matching remove_item.
+func TestProjectSnapshotAppliesPendingUseItem(t *testing.T) {
+	snap := &SheetSnapshot{
+		ExternalActorID: "actor-1",
+		Name:            "Valeros",
+		Inventory: []InventoryItem{
+			{ID: "i1", Name: "Greater Healing Potion", Quantity: 3},
+			{ID: "i2", Name: "Elixir of Life", Quantity: 1},
+		},
+	}
+	pending := []Mutation{
+		{Kind: MutationUseItem, Payload: map[string]any{"name": "Greater Healing Potion", "item_ref": "item.greater_healing", "quantity": 2}, Status: StatusPending},
+		{Kind: MutationUseItem, Payload: map[string]any{"name": "Elixir of Life", "quantity": 1}, Status: StatusDispatched},
+	}
+	proj := ProjectSnapshot(snap, pending)
+	if proj.PendingSyncCount != 2 {
+		t.Fatalf("PendingSyncCount = %d, want 2", proj.PendingSyncCount)
+	}
+	if len(proj.PendingItemRemovals) != 2 {
+		t.Fatalf("PendingItemRemovals len = %d, want 2: %+v", len(proj.PendingItemRemovals), proj.PendingItemRemovals)
+	}
+	if proj.PendingItemRemovals[0].Name != "Greater Healing Potion" || proj.PendingItemRemovals[0].Delta != -2 || proj.PendingItemRemovals[0].ItemRef != "item.greater_healing" {
+		t.Errorf("PendingItemRemovals[0] = %+v", proj.PendingItemRemovals[0])
+	}
+	if len(proj.Inventory) != 1 || proj.Inventory[0].Name != "Greater Healing Potion" || proj.Inventory[0].Quantity != 1 {
+		t.Errorf("projected Inventory = %+v, want only Greater Healing Potion x1", proj.Inventory)
+	}
+}
+
 // TestFormatPendingSyncIndicator verifies zero pending syncs produce an empty
 // string and positive counts render the exact user-facing badge.
 func TestFormatPendingSyncIndicator(t *testing.T) {

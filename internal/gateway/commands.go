@@ -619,6 +619,19 @@ func allCommandSpecs() []commandSpec {
 					},
 				},
 				discord.ApplicationCommandOptionSubCommand{
+					Name:        "use",
+					Description: "Use a consumable item from your inventory",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{Name: "item", Description: "Inventory item to use", Required: true, Autocomplete: true},
+						discord.ApplicationCommandOptionInt{
+							Name:        "quantity",
+							Description: fmt.Sprintf("Number of items to use (1-%d, default 1)", copilot.MaxShopBuyQuantity),
+							MinValue:    intPtr(1),
+							MaxValue:    intPtr(copilot.MaxShopBuyQuantity),
+						},
+					},
+				},
+				discord.ApplicationCommandOptionSubCommand{
 					Name:        "craft",
 					Description: "Craft an item using a campaign recipe",
 					Options: []discord.ApplicationCommandOption{

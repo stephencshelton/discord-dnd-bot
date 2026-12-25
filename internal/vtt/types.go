@@ -149,6 +149,7 @@ const (
 	MutationAdjustCurrency MutationKind = "adjust_currency"
 	MutationGrantItem      MutationKind = "grant_item"
 	MutationRemoveItem     MutationKind = "remove_item"
+	MutationUseItem        MutationKind = "use_item"
 	MutationAdjustMeter    MutationKind = "adjust_meter"
 	MutationApplyStatus    MutationKind = "apply_status"
 )
@@ -156,7 +157,7 @@ const (
 // ValidMutationKind reports whether k is one of the supported generic mutation kinds.
 func ValidMutationKind(k MutationKind) bool {
 	switch k {
-	case MutationAdjustCurrency, MutationGrantItem, MutationRemoveItem, MutationAdjustMeter, MutationApplyStatus:
+	case MutationAdjustCurrency, MutationGrantItem, MutationRemoveItem, MutationUseItem, MutationAdjustMeter, MutationApplyStatus:
 		return true
 	default:
 		return false
@@ -266,6 +267,18 @@ func ValidateMutation(m Mutation) error {
 	case MutationGrantItem, MutationRemoveItem:
 		if !hasNonEmptyString(m.Payload, "name") {
 			return fmt.Errorf("%w: payload.name is required for %s", ErrInvalidInput, m.Kind)
+		}
+	case MutationUseItem:
+		if !hasNonEmptyString(m.Payload, "name") && !hasNonEmptyString(m.Payload, "item_ref") {
+			return fmt.Errorf("%w: payload.name or payload.item_ref is required for use_item", ErrInvalidInput)
+		}
+		if m.Payload != nil {
+			if _, hasQty := m.Payload["quantity"]; hasQty {
+				q, ok := payloadInt64(m.Payload, "quantity")
+				if !ok || q < 1 {
+					return fmt.Errorf("%w: payload.quantity must be >= 1 for use_item", ErrInvalidInput)
+				}
+			}
 		}
 	case MutationAdjustMeter:
 		if !hasNonEmptyString(m.Payload, "meter") {

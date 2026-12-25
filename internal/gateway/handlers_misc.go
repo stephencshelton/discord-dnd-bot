@@ -425,6 +425,9 @@ func (g *Gateway) handleAutocomplete(e *events.AutocompleteInteractionCreate) {
 				if sub == "sell" && focused.Name == "item" {
 					proj, _ := g.store.GetProjectedCharacterSnapshotByUser(ctx, camp.ID, userID)
 					candidates = shopSellAutocompleteCandidates(pack, proj)
+				} else if sub == "use" && focused.Name == "item" {
+					proj, _ := g.store.GetProjectedCharacterSnapshotByUser(ctx, camp.ID, userID)
+					candidates = shopUseAutocompleteCandidates(pack, proj)
 				} else {
 					candidates = shopAutocompleteCandidates(pack, focused.Name, data.String("tab"))
 				}
@@ -664,6 +667,69 @@ func shopSellAutocompleteCandidates(pack *campaignpack.Pack, proj *vtt.Projected
 	out := make([]autocompleteCandidate, 0, len(opts))
 	for _, opt := range opts {
 		out = append(out, autocompleteCandidate{Name: opt.label, Value: opt.key})
+	}
+	return out
+}
+
+// shopUseAutocompleteCandidates lists items currently owned in the player's
+// projected VTT inventory (with remaining quantity after pending remove_item
+// and use_item mutations). Labels are human-readable without raw slugs; Value
+// carries the canonical catalog key when the item matches a catalog entry, or
+// the display name for non-catalog Foundry items.
+func shopUseAutocompleteCandidates(pack *campaignpack.Pack, proj *vtt.ProjectedSnapshot) []autocompleteCandidate {
+	if proj == nil || len(proj.Inventory) == 0 {
+		return nil
+	}
+	catalogKeyByName := make(map[string]string)
+	if pack != nil && pack.Catalog != nil {
+		keys := sortedMapKeys(pack.Catalog.Items)
+		for _, k := range keys {
+			name := strings.ToLower(strings.TrimSpace(pack.Catalog.Items[k].Name))
+			if name != "" {
+				if _, exists := catalogKeyByName[name]; !exists {
+					catalogKeyByName[name] = k
+				}
+			}
+		}
+	}
+
+	type ownedItem struct {
+		displayName string
+		qty         int64
+	}
+	byLower := make(map[string]*ownedItem)
+	for _, it := range proj.Inventory {
+		name := strings.TrimSpace(it.Name)
+		if name == "" || it.Quantity <= 0 {
+			continue
+		}
+		lower := strings.ToLower(name)
+		if cur, ok := byLower[lower]; ok {
+			cur.qty += it.Quantity
+		} else {
+			byLower[lower] = &ownedItem{displayName: name, qty: it.Quantity}
+		}
+	}
+	items := make([]ownedItem, 0, len(byLower))
+	for _, it := range byLower {
+		if it.qty > 0 {
+			items = append(items, *it)
+		}
+	}
+	slices.SortFunc(items, func(a, b ownedItem) int {
+		return strings.Compare(strings.ToLower(a.displayName), strings.ToLower(b.displayName))
+	})
+
+	out := make([]autocompleteCandidate, 0, len(items))
+	for _, it := range items {
+		val := it.displayName
+		if key, ok := catalogKeyByName[strings.ToLower(it.displayName)]; ok {
+			val = key
+		}
+		out = append(out, autocompleteCandidate{
+			Name:  fmt.Sprintf("%s (own %d)", it.displayName, it.qty),
+			Value: val,
+		})
 	}
 	return out
 }

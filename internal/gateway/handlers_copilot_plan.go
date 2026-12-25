@@ -91,6 +91,7 @@ type copilotPlanStore interface {
 	AllocateManualBroadcastWindow(ctx context.Context, campaignID uuid.UUID) (*db.BroadcastSchedule, error)
 	ExecuteCatalogOrder(ctx context.Context, p db.CatalogOrderParams) (*db.CatalogOrder, bool, error)
 	ExecuteCatalogSell(ctx context.Context, p db.CatalogSellParams) (*db.CatalogOrder, bool, error)
+	ExecuteCatalogUse(ctx context.Context, p db.CatalogUseParams) (*db.CatalogOrder, bool, error)
 }
 
 var _ copilotPlanStore = (*db.Store)(nil)
@@ -1209,6 +1210,58 @@ func executeCopilotStandardDomainAction(
 			return fmt.Sprintf("Sold %d× **%s** for **%d %s**%s", qty, spec.Name, totalProceeds, spec.CurrencyKey, suffix), nil
 		}
 		return fmt.Sprintf("Sold **%s** for **%d %s**%s", spec.Name, totalProceeds, spec.CurrencyKey, suffix), nil
+
+	case copilot.ActionShopUse:
+		var p struct {
+			ItemKey  string `json:"item_key,omitempty"`
+			Item     string `json:"item,omitempty"`
+			Quantity int    `json:"quantity,omitempty"`
+		}
+		if err := json.Unmarshal(act.Params, &p); err != nil {
+			return "", fmt.Errorf("invalid shop_use params: %w", err)
+		}
+		if !pack.ModuleEnabled("catalog") {
+			return "", fmt.Errorf("the catalog storefront module is disabled")
+		}
+		rawItem := strings.TrimSpace(p.ItemKey)
+		if rawItem == "" {
+			rawItem = strings.TrimSpace(p.Item)
+		}
+		if rawItem == "" {
+			return "", fmt.Errorf("item_key (or item) is required")
+		}
+		qty := p.Quantity
+		if qty <= 0 {
+			qty = 1
+		}
+		if qty > copilot.MaxShopBuyQuantity {
+			return "", fmt.Errorf("quantity %d exceeds max %d", qty, copilot.MaxShopBuyQuantity)
+		}
+		snap, _ := deps.store.GetCharacterSnapshotByUser(ctx, camp.ID, plan.ActorUserID)
+		itemKey, itemName, itemRef := catalog.ResolveOwnedItem(pack, snap, rawItem)
+		mode := catalog.ApprovalMode(pack)
+		order, created, err := deps.store.ExecuteCatalogUse(ctx, db.CatalogUseParams{
+			CampaignID:     camp.ID,
+			UserID:         plan.ActorUserID,
+			ItemKey:        itemKey,
+			ItemName:       itemName,
+			ItemRef:        itemRef,
+			Quantity:       qty,
+			ApprovalMode:   mode,
+			IdempotencyKey: idemKey,
+			CorrelationID:  corrID,
+		})
+		if err != nil {
+			return "", errors.New(formatCatalogOrderError(itemName, err))
+		}
+		if created && mode != campaignpack.ApprovalModeDMReview && deps.postShopAudit != nil {
+			deps.postShopAudit(pack, plan.ActorUserID, "used", order)
+		}
+		suffix := ""
+		if mode == campaignpack.ApprovalModeDMReview {
+			suffix = " (queued for DM review)"
+		}
+		return fmt.Sprintf("Used %d× **%s**%s", qty, itemName, suffix), nil
 
 	case copilot.ActionShopCraft:
 		var p struct {

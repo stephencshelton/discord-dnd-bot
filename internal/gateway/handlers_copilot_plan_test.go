@@ -51,6 +51,7 @@ type fakeCopilotPlanStore struct {
 	createdInvites []db.EventInvite
 	catalogOrders  []db.CatalogOrderParams
 	catalogSells   []db.CatalogSellParams
+	catalogUses    []db.CatalogUseParams
 	fronts         []db.WorldFront
 	pcs            []db.PlayerCharacter
 	dropsByID      map[uuid.UUID]*db.SealedDrop
@@ -68,6 +69,7 @@ type fakeCopilotPlanStore struct {
 	tickErr  error
 	orderErr error
 	sellErr  error
+	useErr   error
 }
 
 func newFakeCopilotPlanStore(camp *db.Campaign, sess *db.CopilotSession, plan *db.CopilotPlan) *fakeCopilotPlanStore {
@@ -380,6 +382,21 @@ func (f *fakeCopilotPlanStore) ExecuteCatalogSell(_ context.Context, p db.Catalo
 		CurrencyKey:  p.CurrencyKey,
 		CurrencyCost: p.UnitSellPrice * int64(p.Quantity),
 		Status:       "completed",
+	}, true, nil
+}
+
+func (f *fakeCopilotPlanStore) ExecuteCatalogUse(_ context.Context, p db.CatalogUseParams) (*db.CatalogOrder, bool, error) {
+	f.catalogUses = append(f.catalogUses, p)
+	if f.useErr != nil {
+		return nil, false, f.useErr
+	}
+	return &db.CatalogOrder{
+		ID:        uuid.New(),
+		OrderKind: catalog.OrderKindUse,
+		ItemKey:   p.ItemKey,
+		ItemName:  p.ItemName,
+		Quantity:  p.Quantity,
+		Status:    "completed",
 	}, true, nil
 }
 
@@ -1202,5 +1219,85 @@ func TestApproveCopilotPlanShopSell(t *testing.T) {
 	})
 	if failRes.cardEmbed == nil || failRes.cardEmbed.Color != colorCrimson {
 		t.Fatalf("expected crimson failure embed, got: %+v", failRes)
+	}
+}
+
+// TestApproveCopilotPlanShopUse verifies Player Copilot shop_use plan execution
+// calls ExecuteCatalogUse for both catalog and non-catalog items, posts an
+// audit notice, and renders a clean slug-free receipt.
+func TestApproveCopilotPlanShopUse(t *testing.T) {
+	campID := uuid.New()
+	sessID := uuid.New()
+	planID := uuid.New()
+	pack := &campaignpack.Pack{
+		Version: campaignpack.SupportedVersion,
+		Modules: map[string]bool{"catalog": true},
+		Catalog: &campaignpack.CatalogSpec{
+			Items: map[string]campaignpack.CatalogItemSpec{
+				"greater_healing": {
+					Name:        "Greater Healing Potion",
+					Price:       100,
+					CurrencyKey: "gold",
+					VTTItemRef:  "item.greater_healing",
+				},
+			},
+		},
+	}
+	raw, err := pack.Marshal()
+	if err != nil {
+		t.Fatalf("pack.Marshal: %v", err)
+	}
+	camp := &db.Campaign{ID: campID, Name: "Kyonin", Config: raw}
+	sess := &db.CopilotSession{ID: sessID, CampaignID: campID, GuildID: "guild-1", ChannelID: "thread-p1", UserID: "player-1", Role: db.CopilotRolePlayer}
+	plan := &db.CopilotPlan{
+		ID:          planID,
+		SessionID:   sessID,
+		CampaignID:  campID,
+		GuildID:     "guild-1",
+		ActorUserID: "player-1",
+		Role:        db.CopilotRolePlayer,
+		Summary:     "Drink healing potion and antidote",
+		Actions: mustMarshalActions(t, []copilot.PlanAction{
+			{Kind: copilot.ActionShopUse, Params: json.RawMessage(`{"item_key":"greater_healing","quantity":1}`)},
+			{Kind: copilot.ActionShopUse, Params: json.RawMessage(`{"item":"Looted Antidote","quantity":2}`)},
+		}),
+		Status:    db.CopilotPlanStatusPending,
+		ExpiresAt: time.Date(2026, 6, 1, 12, 15, 0, 0, time.UTC),
+	}
+	st := newFakeCopilotPlanStore(camp, sess, plan)
+	var auditVerbs []string
+	deps := copilotPlanDeps{
+		store: st,
+		now:   func() time.Time { return st.now },
+		postShopAudit: func(_ *campaignpack.Pack, _ string, verb string, _ *db.CatalogOrder) {
+			auditVerbs = append(auditVerbs, verb)
+		},
+	}
+
+	res := approveCopilotPlanCore(context.Background(), deps, copilotPlanClickReq{
+		PlanID: planID, ActorUserID: "player-1", ChannelID: "thread-p1", GuildID: "guild-1",
+	})
+	if res.ephemeralErr != "" || res.cardEmbed == nil || res.cardEmbed.Color != colorGreen {
+		t.Fatalf("shop_use approve failed: %+v", res)
+	}
+	if len(st.catalogUses) != 2 {
+		t.Fatalf("catalogUses count = %d, want 2", len(st.catalogUses))
+	}
+	if st.catalogUses[0].ItemKey != "greater_healing" || st.catalogUses[0].ItemName != "Greater Healing Potion" || st.catalogUses[0].ItemRef != "item.greater_healing" || st.catalogUses[0].Quantity != 1 {
+		t.Errorf("catalogUses[0] = %+v", st.catalogUses[0])
+	}
+	if st.catalogUses[1].ItemName != "Looted Antidote" || st.catalogUses[1].Quantity != 2 {
+		t.Errorf("catalogUses[1] = %+v", st.catalogUses[1])
+	}
+	if len(auditVerbs) != 2 || auditVerbs[0] != "used" || auditVerbs[1] != "used" {
+		t.Errorf("auditVerbs = %v, want [used used]", auditVerbs)
+	}
+	for _, want := range []string{"Used 1× **Greater Healing Potion**", "Used 2× **Looted Antidote**"} {
+		if !strings.Contains(res.cardEmbed.Description, want) {
+			t.Errorf("receipt missing %q:\n%s", want, res.cardEmbed.Description)
+		}
+	}
+	if strings.Contains(res.cardEmbed.Description, "greater_healing") {
+		t.Errorf("receipt must not expose raw slug:\n%s", res.cardEmbed.Description)
 	}
 }

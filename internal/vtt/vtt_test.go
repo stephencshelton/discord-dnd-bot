@@ -461,6 +461,8 @@ func TestValidateMutation(t *testing.T) {
 		{ExternalActorID: "a1", IdempotencyKey: "k1", Kind: MutationAdjustCurrency, CurrencyKey: "gp", CurrencyDelta: -10},
 		{ExternalActorID: "a1", IdempotencyKey: "k2", Kind: MutationGrantItem, Payload: map[string]any{"name": "Healing Potion", "quantity": 1}},
 		{ExternalActorID: "a1", IdempotencyKey: "k3", Kind: MutationRemoveItem, Payload: map[string]any{"name": "Torch"}},
+		{ExternalActorID: "a1", IdempotencyKey: "k3u", Kind: MutationUseItem, Payload: map[string]any{"name": "Greater Healing Potion", "quantity": 1}},
+		{ExternalActorID: "a1", IdempotencyKey: "k3r", Kind: MutationUseItem, Payload: map[string]any{"item_ref": "item.healing_potion", "quantity": 2}},
 		{ExternalActorID: "a1", IdempotencyKey: "k4", Kind: MutationAdjustMeter, Payload: map[string]any{"meter": "hp", "delta": -5}},
 		{ExternalActorID: "a1", IdempotencyKey: "k5", Kind: MutationApplyStatus, Payload: map[string]any{"status": "poisoned"}},
 	}
@@ -477,6 +479,9 @@ func TestValidateMutation(t *testing.T) {
 		{ExternalActorID: "a1", IdempotencyKey: "k1", Kind: MutationAdjustCurrency, CurrencyKey: "", CurrencyDelta: -1},
 		{ExternalActorID: "a1", IdempotencyKey: "k1", Kind: MutationAdjustCurrency, CurrencyKey: "gp", CurrencyDelta: 0},
 		{ExternalActorID: "a1", IdempotencyKey: "k1", Kind: MutationGrantItem, Payload: map[string]any{}},
+		{ExternalActorID: "a1", IdempotencyKey: "k1", Kind: MutationUseItem, Payload: map[string]any{}},
+		{ExternalActorID: "a1", IdempotencyKey: "k1", Kind: MutationUseItem, Payload: map[string]any{"name": "Potion", "quantity": 0}},
+		{ExternalActorID: "a1", IdempotencyKey: "k1", Kind: MutationUseItem, Payload: map[string]any{"name": "Potion", "quantity": -1}},
 		{ExternalActorID: "a1", IdempotencyKey: "k1", Kind: MutationAdjustMeter, Payload: map[string]any{"delta": 1}},
 		{ExternalActorID: "a1", IdempotencyKey: "k1", Kind: MutationApplyStatus, Payload: nil},
 	}

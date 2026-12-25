@@ -41,14 +41,15 @@ var (
 	ErrInsufficientInventory = errors.New("catalog: insufficient item quantity in inventory")
 )
 
-// OrderKind distinguishes direct storefront purchases, crafting exchanges, and
-// item sales back to the shop.
+// OrderKind distinguishes direct storefront purchases, crafting exchanges,
+// item sales back to the shop, and consumable item usage.
 type OrderKind string
 
 const (
 	OrderKindPurchase OrderKind = "purchase"
 	OrderKindCraft    OrderKind = "craft"
 	OrderKindSell     OrderKind = "sell"
+	OrderKindUse      OrderKind = "use"
 )
 
 // CatalogEntry is one sorted item or recipe entry returned by pagination helpers.
@@ -271,9 +272,22 @@ func AvailableItemQuantity(snap *vtt.SheetSnapshot, itemName string, pendingRemo
 }
 
 // ValidateSellInventory verifies that snap.Inventory (minus pending/dispatched
-// remove_item reservations) contains at least quantity units of itemName so a
-// player can never double-sell the same item before the VTT re-syncs.
+// remove_item and use_item reservations) contains at least quantity units of
+// itemName so a player can never double-sell or sell-after-use before the VTT
+// re-syncs.
 func ValidateSellInventory(snap *vtt.SheetSnapshot, itemName string, quantity int, pendingRemoved map[string]int64) error {
+	return validateInventoryQuantity(snap, itemName, quantity, pendingRemoved)
+}
+
+// ValidateUseInventory verifies that snap.Inventory (minus pending/dispatched
+// remove_item and use_item reservations) contains at least quantity units of
+// itemName so a player can never double-use or use-after-sell before the VTT
+// re-syncs.
+func ValidateUseInventory(snap *vtt.SheetSnapshot, itemName string, quantity int, pendingRemoved map[string]int64) error {
+	return validateInventoryQuantity(snap, itemName, quantity, pendingRemoved)
+}
+
+func validateInventoryQuantity(snap *vtt.SheetSnapshot, itemName string, quantity int, pendingRemoved map[string]int64) error {
 	if snap == nil {
 		return ErrNoSyncedSheet
 	}
@@ -285,6 +299,106 @@ func ValidateSellInventory(snap *vtt.SheetSnapshot, itemName string, quantity in
 		return fmt.Errorf("%w: %s (need %d, have %d)", ErrInsufficientInventory, itemName, quantity, avail)
 	}
 	return nil
+}
+
+// ResolveOwnedItem resolves a user-supplied item key or name against the
+// campaign catalog (preserving canonical display name and vtt_item_ref when
+// configured) and falls back to the player's synced VTT inventory so looted
+// non-catalog consumables can still be used seamlessly.
+func ResolveOwnedItem(pack *campaignpack.Pack, snap *vtt.SheetSnapshot, input string) (itemKey, itemName, itemRef string) {
+	raw := strings.TrimSpace(input)
+	if raw == "" {
+		return "", "", ""
+	}
+	if pack != nil && pack.Catalog != nil && len(pack.Catalog.Items) > 0 {
+		if spec, ok := pack.Catalog.Items[raw]; ok {
+			name := strings.TrimSpace(spec.Name)
+			if name == "" {
+				name = raw
+			}
+			return raw, name, strings.TrimSpace(spec.VTTItemRef)
+		}
+		keys := make([]string, 0, len(pack.Catalog.Items))
+		for k := range pack.Catalog.Items {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			spec := pack.Catalog.Items[k]
+			if strings.EqualFold(strings.TrimSpace(spec.Name), raw) {
+				return k, strings.TrimSpace(spec.Name), strings.TrimSpace(spec.VTTItemRef)
+			}
+		}
+	}
+	if snap != nil {
+		for _, it := range snap.Inventory {
+			name := strings.TrimSpace(it.Name)
+			if name != "" && strings.EqualFold(name, raw) {
+				ref := ""
+				if it.Metadata != nil {
+					if r, ok := it.Metadata["item_ref"].(string); ok {
+						ref = strings.TrimSpace(r)
+					}
+				}
+				return name, name, ref
+			}
+		}
+	}
+	return raw, raw, ""
+}
+
+// UseMutationSpec carries the validated fields needed to build a VTT outbox
+// use_item mutation for an auto-approved consumable usage.
+type UseMutationSpec struct {
+	OrderID         uuid.UUID
+	CampaignID      uuid.UUID
+	ExternalActorID string
+	UserID          string
+	ItemKey         string
+	ItemName        string
+	ItemRef         string
+	Quantity        int
+	CorrelationID   string
+}
+
+// BuildUseMutations constructs and validates (via vtt.ValidateMutation) the
+// idempotent VTT use_item outbox mutation for consuming an owned item.
+func BuildUseMutations(spec UseMutationSpec) ([]vtt.Mutation, error) {
+	if spec.Quantity < 1 {
+		return nil, fmt.Errorf("%w: use quantity must be >= 1", ErrInsufficientInventory)
+	}
+	name := strings.TrimSpace(spec.ItemName)
+	ref := strings.TrimSpace(spec.ItemRef)
+	if name == "" && ref == "" {
+		return nil, fmt.Errorf("%w: item name or item_ref is required", vtt.ErrInvalidInput)
+	}
+	label := strings.TrimSpace(spec.ItemKey)
+	if label == "" {
+		label = name
+	}
+	payload := map[string]any{
+		"quantity": spec.Quantity,
+		"reason":   fmt.Sprintf("catalog use %s", label),
+	}
+	if name != "" {
+		payload["name"] = name
+	}
+	if ref != "" {
+		payload["item_ref"] = ref
+	}
+	m := vtt.Mutation{
+		CampaignID:      spec.CampaignID,
+		ExternalActorID: spec.ExternalActorID,
+		DiscordUserID:   spec.UserID,
+		Kind:            vtt.MutationUseItem,
+		Payload:         payload,
+		IdempotencyKey:  fmt.Sprintf("order:%s:use", spec.OrderID),
+		CorrelationID:   spec.CorrelationID,
+	}
+	if err := vtt.ValidateMutation(m); err != nil {
+		return nil, fmt.Errorf("validate catalog use mutation (%s): %w", m.Kind, err)
+	}
+	return []vtt.Mutation{m}, nil
 }
 
 // SellMutationSpec carries the validated fields needed to build VTT outbox
