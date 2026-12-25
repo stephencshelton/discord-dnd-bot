@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
+	"github.com/stephencshelton/discord-dnd-bot/internal/vtt"
 )
 
 type fakeCampaignResolverStore struct {
@@ -221,5 +222,94 @@ func TestBuildArtPayloadSnapshotsCampaignID(t *testing.T) {
 	empty := buildArtPayload(context.Background(), &fakeCampaignResolverStore{}, "g2", "ch-1", "", "u1", "a tavern")
 	if empty.CampaignID != "" {
 		t.Errorf("expected empty CampaignID when guild has no campaign, got %q", empty.CampaignID)
+	}
+}
+
+// TestCharacterActiveOwnershipAndAutocomplete protects the security invariant
+// that /character active only lists and resolves VTT actors owned by the caller
+// (never allowing a player to claim another player's or unlinked actor), while
+// honoring explicit vtt_actor_links precedence over snapshot discord_user_id.
+func TestCharacterActiveOwnershipAndAutocomplete(t *testing.T) {
+	campID := uuid.New()
+	actors := []vtt.ActorWithLink{
+		{
+			Snapshot: vtt.SheetSnapshot{
+				CampaignID:      campID,
+				ExternalActorID: "actor-valeros",
+				Name:            "Valeros",
+				DiscordUserID:   "user-a",
+			},
+			Link: &vtt.ActorLink{
+				CampaignID:      campID,
+				ExternalActorID: "actor-valeros",
+				DiscordUserID:   "user-a",
+				IsPrimary:       true,
+			},
+		},
+		{
+			// Legacy snapshot-level link without explicit vtt_actor_links row.
+			Snapshot: vtt.SheetSnapshot{
+				CampaignID:      campID,
+				ExternalActorID: "actor-pip",
+				Name:            "Pip",
+				DiscordUserID:   "user-a",
+			},
+		},
+		{
+			// Reassigned via explicit link to user-b even though snapshot has user-a.
+			Snapshot: vtt.SheetSnapshot{
+				CampaignID:      campID,
+				ExternalActorID: "actor-reassigned",
+				Name:            "Kyra",
+				DiscordUserID:   "user-a",
+			},
+			Link: &vtt.ActorLink{
+				CampaignID:      campID,
+				ExternalActorID: "actor-reassigned",
+				DiscordUserID:   "user-b",
+				IsPrimary:       true,
+			},
+		},
+		{
+			// Unlinked NPC/actor.
+			Snapshot: vtt.SheetSnapshot{
+				CampaignID:      campID,
+				ExternalActorID: "actor-npc",
+				Name:            "Innkeeper",
+			},
+		},
+	}
+
+	cands := characterActiveAutocompleteCandidates(actors, "user-a")
+	if len(cands) != 2 {
+		t.Fatalf("autocomplete candidates = %d (%+v), want 2", len(cands), cands)
+	}
+	if cands[0].Name != "Valeros (active)" || cands[0].Value != "actor-valeros" {
+		t.Errorf("cand[0] = %+v, want Valeros (active) / actor-valeros", cands[0])
+	}
+	if cands[1].Name != "Pip" || cands[1].Value != "actor-pip" {
+		t.Errorf("cand[1] = %+v, want Pip / actor-pip", cands[1])
+	}
+
+	// Resolving by external actor ID and by case-insensitive name succeeds for owned actors.
+	got, msg := resolveOwnedVTTActor(actors, "user-a", "actor-pip")
+	if got == nil || got.Snapshot.ExternalActorID != "actor-pip" || msg != "" {
+		t.Fatalf("resolve by ID = (%+v, %q), want actor-pip", got, msg)
+	}
+	gotByName, msg := resolveOwnedVTTActor(actors, "user-a", "valeros")
+	if gotByName == nil || gotByName.Snapshot.ExternalActorID != "actor-valeros" || msg != "" {
+		t.Fatalf("resolve by name = (%+v, %q), want actor-valeros", gotByName, msg)
+	}
+
+	// Attempting to claim another user's actor (by ID or name) or an unlinked actor MUST fail.
+	for _, forbidden := range []string{"actor-reassigned", "Kyra", "actor-npc", "Innkeeper"} {
+		if target, errMsg := resolveOwnedVTTActor(actors, "user-a", forbidden); target != nil || errMsg == "" {
+			t.Errorf("resolveOwnedVTTActor(%q) = (%+v, %q), want nil with error", forbidden, target, errMsg)
+		}
+	}
+
+	// User with no linked actors gets a helpful message.
+	if target, errMsg := resolveOwnedVTTActor(actors, "user-none", "Valeros"); target != nil || !strings.Contains(errMsg, "don't have any linked VTT characters") {
+		t.Errorf("unlinked user got (%+v, %q), want no-linked-characters message", target, errMsg)
 	}
 }

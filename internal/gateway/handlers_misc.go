@@ -354,11 +354,21 @@ func (g *Gateway) handleAutocomplete(e *events.AutocompleteInteractionCreate) {
 		}
 
 	case "character":
-		// Character names, for /character delete and /character show.
 		if camp := g.autocompleteActiveCampaign(ctx, guildID, channelID, parentChannelID, userID); camp != nil {
-			pcs, _ := g.store.ListPCs(ctx, camp.ID)
-			for _, pc := range pcs {
-				candidates = append(candidates, autocompleteCandidate{Name: pc.Name, Value: pc.Name})
+			sub := ""
+			if data.SubCommandName != nil {
+				sub = *data.SubCommandName
+			}
+			if sub == "active" && focused.Name == "character" {
+				if actors, err := g.store.ListVTTActorsWithLinks(ctx, camp.ID); err == nil {
+					candidates = characterActiveAutocompleteCandidates(actors, userID)
+				}
+			} else {
+				// Character names, for /character delete and /character show.
+				pcs, _ := g.store.ListPCs(ctx, camp.ID)
+				for _, pc := range pcs {
+					candidates = append(candidates, autocompleteCandidate{Name: pc.Name, Value: pc.Name})
+				}
 			}
 		}
 

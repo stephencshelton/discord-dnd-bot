@@ -257,6 +257,13 @@ func allCommandSpecs() []commandSpec {
 					},
 				},
 				discord.ApplicationCommandOptionSubCommand{
+					Name:        "active",
+					Description: "Switch your active VTT character for this campaign",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{Name: "character", Description: "Your linked VTT character", Required: true, Autocomplete: true},
+					},
+				},
+				discord.ApplicationCommandOptionSubCommand{
 					Name:        "delete",
 					Description: "Delete a character",
 					Options: []discord.ApplicationCommandOption{

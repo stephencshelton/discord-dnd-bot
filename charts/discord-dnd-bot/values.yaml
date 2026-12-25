@@ -329,10 +329,10 @@ s3:
   # Optional CORS rules (ACK Bucket.spec.cors.corsRules shape). Empty = no CORS.
   cors: []
   # Optional lifecycle rules (ACK Bucket.spec.lifecycle.rules shape), e.g.
-  # expire raw session audio after N days to control cost:
-  #   - id: expire-audio
+  # expire raw session audio chunks under sessions/ after 30 days to control cost:
+  #   - id: expire-session-audio
   #     status: Enabled
-  #     filter: { prefix: audio/ }
+  #     filter: { prefix: sessions/ }
   #     expiration: { days: 30 }
   lifecycle: []
   # Extra tags applied on top of Application/Environment.
@@ -816,7 +816,10 @@ litellmProxy:
   replicaCount: 1
   image:
     repository: ghcr.io/berriai/litellm
-    tag: "main-latest"
+    # Pin an immutable LiteLLM release tag rather than floating `main-latest` so
+    # pod restarts and Helm rollouts remain reproducible and never silently pull
+    # breaking proxy changes.
+    tag: "main-v1.63.14-stable"
     pullPolicy: IfNotPresent
   # Port LiteLLM listens on inside the container and on the ClusterIP Service.
   port: 4000

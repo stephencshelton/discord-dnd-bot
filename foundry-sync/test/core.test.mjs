@@ -6,10 +6,12 @@ import {
   DEFAULT_HEALTH_PORT,
   DEFAULT_RECONNECT_BACKOFF_MAX_MS,
   DEFAULT_RECONNECT_BACKOFF_MIN_MS,
+  MIN_MAX_SYNC_AGE_MS,
   buildHealthResponse,
   buildReadyResponse,
   calculateBackoffMs,
   classifyPageState,
+  computeMaxSyncAgeMs,
   formatLogEntry,
   normalizeFoundryUrl,
   parseConfig,
@@ -149,6 +151,8 @@ describe("secret redaction and structured logging", () => {
         err: new Error(`bad auth: ${secret}`),
         foundryPassword: secret,
         apiToken: "tok-123",
+        authorization: "Bearer secret-bearer",
+        sessionCookie: "sid=abc123",
         user: "discord-bridge",
       },
       [secret],
@@ -157,6 +161,8 @@ describe("secret redaction and structured logging", () => {
 
     assert.equal(line.includes(secret), false);
     assert.equal(line.includes("tok-123"), false);
+    assert.equal(line.includes("secret-bearer"), false);
+    assert.equal(line.includes("sid=abc123"), false);
 
     const parsed = JSON.parse(line);
     assert.equal(parsed.ts, "2026-01-01T00:00:00.000Z");
@@ -165,6 +171,8 @@ describe("secret redaction and structured logging", () => {
     assert.equal(parsed.err, "bad auth: [REDACTED]");
     assert.equal(parsed.foundryPassword, "[REDACTED]");
     assert.equal(parsed.apiToken, "[REDACTED]");
+    assert.equal(parsed.authorization, "[REDACTED]");
+    assert.equal(parsed.sessionCookie, "[REDACTED]");
     assert.equal(parsed.user, "discord-bridge");
   });
 });
@@ -231,5 +239,162 @@ describe("classifyPageState and health payload formatting", () => {
       statusCode: 200,
       body: { ok: true },
     });
+  });
+
+  // Protects /readyz gating on bridgeActive and bridge sync freshness.
+  it("returns 503 when bridgeActive is false even if game.ready is true", () => {
+    const state = classifyPageState({
+      url: "http://foundry:30000/game",
+      gameState: {
+        ready: true,
+        user: "discord-bridge",
+        world: "spore-war",
+        bridgeActive: false,
+      },
+      expectedUsername: "discord-bridge",
+    });
+
+    const resp = buildReadyResponse(state);
+    assert.equal(resp.statusCode, 503);
+    assert.equal(resp.body.ready, false);
+    assert.equal(resp.body.status, "bridge_inactive");
+    assert.equal(resp.body.bridgeActive, false);
+  });
+
+  it("gates /readyz on bridgeHealth sync freshness and startup errors", () => {
+    const now = 1_700_000_000_000;
+    assert.equal(computeMaxSyncAgeMs(30), MIN_MAX_SYNC_AGE_MS);
+    assert.equal(computeMaxSyncAgeMs(60), 180_000);
+
+    // Fresh lastSuccessAt + bridgeActive: true -> 200.
+    const fresh = classifyPageState({
+      url: "http://foundry:30000/game",
+      gameState: {
+        ready: true,
+        user: "discord-bridge",
+        world: "spore-war",
+        bridgeActive: true,
+        bridgeHealth: {
+          lastSuccessAt: now - 30_000,
+          lastError: null,
+          pollIntervalSeconds: 30,
+        },
+      },
+      expectedUsername: "discord-bridge",
+    });
+    const freshResp = buildReadyResponse(fresh, now);
+    assert.equal(freshResp.statusCode, 200);
+    assert.equal(freshResp.body.ready, true);
+    assert.equal(freshResp.body.syncAgeMs, 30_000);
+
+    // Stale lastSuccessAt (> maxSyncAgeMs) -> 503.
+    const stale = classifyPageState({
+      url: "http://foundry:30000/game",
+      gameState: {
+        ready: true,
+        user: "discord-bridge",
+        world: "spore-war",
+        bridgeActive: true,
+        bridgeHealth: {
+          lastSuccessAt: now - 125_000,
+          lastError: "HTTP 502",
+          pollIntervalSeconds: 30,
+        },
+      },
+      expectedUsername: "discord-bridge",
+    });
+    const staleResp = buildReadyResponse(stale, now);
+    assert.equal(staleResp.statusCode, 503);
+    assert.equal(staleResp.body.ready, false);
+    assert.equal(staleResp.body.status, "sync_stale");
+    assert.equal(staleResp.body.lastError, "HTTP 502");
+
+    // Error with no prior success -> 503.
+    const errored = classifyPageState({
+      url: "http://foundry:30000/game",
+      gameState: {
+        ready: true,
+        user: "discord-bridge",
+        world: "spore-war",
+        bridgeActive: true,
+        bridgeHealth: {
+          lastSuccessAt: null,
+          lastError: "bridgeToken setting is empty",
+          pollIntervalSeconds: 30,
+        },
+      },
+      expectedUsername: "discord-bridge",
+    });
+    const errResp = buildReadyResponse(errored, now);
+    assert.equal(errResp.statusCode, 503);
+    assert.equal(errResp.body.ready, false);
+    assert.equal(errResp.body.status, "bridge_error");
+
+    // Transient error while still within grace window of recent success -> 200.
+    const transient = classifyPageState({
+      url: "http://foundry:30000/game",
+      gameState: {
+        ready: true,
+        user: "discord-bridge",
+        world: "spore-war",
+        bridgeActive: true,
+        bridgeHealth: {
+          lastSuccessAt: now - 45_000,
+          lastError: "temporary timeout",
+          pollIntervalSeconds: 30,
+        },
+      },
+      expectedUsername: "discord-bridge",
+    });
+    const transientResp = buildReadyResponse(transient, now);
+    assert.equal(transientResp.statusCode, 200);
+    assert.equal(transientResp.body.ready, true);
+
+    // Misconfigured bridge early-return errors (syncEnabled disabled / wrong user) -> 503.
+    for (const errMsg of ["syncEnabled setting is disabled", "user is not authorized to sync"]) {
+      const misconfigured = classifyPageState({
+        url: "http://foundry:30000/game",
+        gameState: {
+          ready: true,
+          user: "discord-bridge",
+          world: "spore-war",
+          bridgeActive: true,
+          bridgeHealth: {
+            lastSuccessAt: null,
+            lastError: errMsg,
+            pollIntervalSeconds: 30,
+          },
+        },
+        expectedUsername: "discord-bridge",
+      });
+      const resp = buildReadyResponse(misconfigured, now);
+      assert.equal(resp.statusCode, 503);
+      assert.equal(resp.body.status, "bridge_error");
+      assert.equal(resp.body.lastError, errMsg);
+    }
+
+    // Silent startup stall: no success and no error within startup grace window -> 200;
+    // once readySinceMs exceeds maxSyncAgeMs -> 503 (sync_never_succeeded).
+    const stalled = classifyPageState({
+      url: "http://foundry:30000/game",
+      gameState: {
+        ready: true,
+        user: "discord-bridge",
+        world: "spore-war",
+        bridgeActive: true,
+        bridgeHealth: {
+          lastSuccessAt: null,
+          lastError: null,
+          pollIntervalSeconds: 30,
+        },
+      },
+      expectedUsername: "discord-bridge",
+    });
+    const withinGrace = buildReadyResponse({ ...stalled, readySinceMs: now - 30_000 }, now);
+    assert.equal(withinGrace.statusCode, 200);
+    const pastGrace = buildReadyResponse({ ...stalled, readySinceMs: now - 125_000 }, now);
+    assert.equal(pastGrace.statusCode, 503);
+    assert.equal(pastGrace.body.ready, false);
+    assert.equal(pastGrace.body.status, "sync_never_succeeded");
   });
 });

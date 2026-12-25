@@ -16,12 +16,19 @@ export const DEFAULT_RECONNECT_BACKOFF_MIN_MS = 5_000;
 export const DEFAULT_RECONNECT_BACKOFF_MAX_MS = 60_000;
 export const DEFAULT_DISABLE_CANVAS = true;
 export const BRIDGE_MODULE_ID = "discord-dnd-bridge";
+// Matches DEFAULT_POLL_INTERVAL_SEC in foundry-module/discord-dnd-bridge/scripts/bridge.js.
+export const DEFAULT_BRIDGE_POLL_INTERVAL_SECONDS = 30;
+// 2-minute floor prevents /readyz flapping on short poll intervals during
+// transient Foundry GC pauses or single network hiccups.
+export const MIN_MAX_SYNC_AGE_MS = 120_000;
+// Allow 3 missed poll intervals before declaring the bridge sync loop stale.
+export const SYNC_STALE_POLL_MULTIPLIER = 3;
 
 const MIN_PORT = 1;
 const MAX_PORT = 65_535;
 const MIN_HEALTH_INTERVAL_MS = 1_000;
 const MIN_BACKOFF_MS = 100;
-const SENSITIVE_KEY_PATTERN = /password|secret|token/i;
+const SENSITIVE_KEY_PATTERN = /password|secret|token|authorization|cookie/i;
 
 /**
  * Normalize and validate a Foundry VTT base URL.
@@ -257,6 +264,48 @@ export function formatLogEntry(level, msg, fields = {}, secrets = [], now = new 
 }
 
 /**
+ * Compute the maximum allowable age of the last successful bridge sync before
+ * /readyz reports 503.
+ *
+ * @param {number | null | undefined} pollIntervalSeconds
+ * @returns {number}
+ */
+export function computeMaxSyncAgeMs(pollIntervalSeconds) {
+  const sec =
+    typeof pollIntervalSeconds === "number" &&
+    Number.isFinite(pollIntervalSeconds) &&
+    pollIntervalSeconds > 0
+      ? pollIntervalSeconds
+      : DEFAULT_BRIDGE_POLL_INTERVAL_SECONDS;
+  return Math.max(
+    MIN_MAX_SYNC_AGE_MS,
+    Math.trunc(sec * SYNC_STALE_POLL_MULTIPLIER * 1000),
+  );
+}
+
+function normalizeBridgeHealth(rawHealth) {
+  if (!rawHealth || typeof rawHealth !== "object") {
+    return null;
+  }
+  return {
+    lastSuccessAt:
+      typeof rawHealth.lastSuccessAt === "number" && Number.isFinite(rawHealth.lastSuccessAt)
+        ? rawHealth.lastSuccessAt
+        : null,
+    lastError:
+      typeof rawHealth.lastError === "string" && rawHealth.lastError.trim() !== ""
+        ? rawHealth.lastError.trim()
+        : null,
+    pollIntervalSeconds:
+      typeof rawHealth.pollIntervalSeconds === "number" &&
+      Number.isFinite(rawHealth.pollIntervalSeconds) &&
+      rawHealth.pollIntervalSeconds > 0
+        ? rawHealth.pollIntervalSeconds
+        : null,
+  };
+}
+
+/**
  * Classify the current Foundry browser page into an explicit readiness state.
  *
  * @param {{
@@ -266,6 +315,11 @@ export function formatLogEntry(level, msg, fields = {}, secrets = [], now = new 
  *     user?: string | null,
  *     world?: string | null,
  *     bridgeActive?: boolean,
+ *     bridgeHealth?: {
+ *       lastSuccessAt?: number | null,
+ *       lastError?: string | null,
+ *       pollIntervalSeconds?: number | null,
+ *     } | null,
  *     noCanvas?: boolean | null,
  *   } | null,
  *   expectedUsername: string,
@@ -278,6 +332,7 @@ export function classifyPageState({ url = "", gameState = null, expectedUsername
     ? gameState.world.trim()
     : null;
   const bridgeActive = Boolean(gameState?.bridgeActive);
+  const bridgeHealth = normalizeBridgeHealth(gameState?.bridgeHealth);
   const noCanvas = typeof gameState?.noCanvas === "boolean" ? gameState.noCanvas : null;
 
   if (gameState?.ready === true) {
@@ -288,6 +343,7 @@ export function classifyPageState({ url = "", gameState = null, expectedUsername
         world,
         user: actualUser,
         bridgeActive,
+        bridgeHealth,
         noCanvas,
       };
     }
@@ -297,6 +353,7 @@ export function classifyPageState({ url = "", gameState = null, expectedUsername
       world,
       user: actualUser,
       bridgeActive,
+      bridgeHealth,
       noCanvas,
     };
   }
@@ -315,6 +372,7 @@ export function classifyPageState({ url = "", gameState = null, expectedUsername
       world,
       user: actualUser,
       bridgeActive: false,
+      bridgeHealth: null,
       noCanvas,
     };
   }
@@ -331,6 +389,7 @@ export function classifyPageState({ url = "", gameState = null, expectedUsername
       world,
       user: actualUser,
       bridgeActive: false,
+      bridgeHealth: null,
       noCanvas,
     };
   }
@@ -341,6 +400,7 @@ export function classifyPageState({ url = "", gameState = null, expectedUsername
     world,
     user: actualUser,
     bridgeActive: false,
+    bridgeHealth: null,
     noCanvas,
   };
 }
@@ -357,6 +417,9 @@ export function buildHealthResponse() {
 
 /**
  * Build the /readyz HTTP response from the latest classified state.
+ * Requires the Foundry session to be ready, the bridge module to be active,
+ * and (when bridgeHealth is reported) the latest sync to be fresh without an
+ * unrecovered startup error.
  *
  * @param {{
  *   ready: boolean,
@@ -364,29 +427,128 @@ export function buildHealthResponse() {
  *   world?: string | null,
  *   user?: string | null,
  *   bridgeActive?: boolean,
+ *   bridgeHealth?: {
+ *     lastSuccessAt?: number | null,
+ *     lastError?: string | null,
+ *     pollIntervalSeconds?: number | null,
+ *   } | null,
  * }} state
+ * @param {number} [nowMs]
  */
-export function buildReadyResponse(state) {
-  if (state?.ready === true) {
+export function buildReadyResponse(state, nowMs = Date.now()) {
+  const world = state?.world ?? null;
+  const user = state?.user ?? null;
+  const bridgeActive = Boolean(state?.bridgeActive);
+
+  if (state?.ready !== true) {
+    return {
+      statusCode: 503,
+      body: {
+        ready: false,
+        status: state?.status ?? "starting",
+        world,
+        user,
+        bridgeActive,
+      },
+    };
+  }
+
+  if (!bridgeActive) {
+    return {
+      statusCode: 503,
+      body: {
+        ready: false,
+        status: "bridge_inactive",
+        world,
+        user,
+        bridgeActive: false,
+      },
+    };
+  }
+
+  const health = normalizeBridgeHealth(state?.bridgeHealth);
+  if (health) {
+    const maxSyncAgeMs = computeMaxSyncAgeMs(health.pollIntervalSeconds);
+    const syncAgeMs =
+      health.lastSuccessAt !== null ? Math.max(0, nowMs - health.lastSuccessAt) : null;
+
+    if (syncAgeMs !== null && syncAgeMs > maxSyncAgeMs) {
+      return {
+        statusCode: 503,
+        body: {
+          ready: false,
+          status: "sync_stale",
+          world,
+          user,
+          bridgeActive: true,
+          syncAgeMs,
+          maxSyncAgeMs,
+          lastError: health.lastError,
+        },
+      };
+    }
+
+    if (health.lastError !== null && syncAgeMs === null) {
+      return {
+        statusCode: 503,
+        body: {
+          ready: false,
+          status: "bridge_error",
+          world,
+          user,
+          bridgeActive: true,
+          syncAgeMs: null,
+          maxSyncAgeMs,
+          lastError: health.lastError,
+        },
+      };
+    }
+
+    // Defense-in-depth: if the session has been ready longer than maxSyncAgeMs
+    // without a single successful sync (even when lastError is null), fail
+    // /readyz so a silent stall never reports 200 OK indefinitely.
+    if (
+      syncAgeMs === null &&
+      typeof state?.readySinceMs === "number" &&
+      Number.isFinite(state.readySinceMs) &&
+      Math.max(0, nowMs - state.readySinceMs) > maxSyncAgeMs
+    ) {
+      return {
+        statusCode: 503,
+        body: {
+          ready: false,
+          status: "sync_never_succeeded",
+          world,
+          user,
+          bridgeActive: true,
+          syncAgeMs: null,
+          maxSyncAgeMs,
+          lastError: null,
+        },
+      };
+    }
+
     return {
       statusCode: 200,
       body: {
         ready: true,
-        world: state.world ?? null,
-        user: state.user ?? null,
-        bridgeActive: Boolean(state.bridgeActive),
+        world,
+        user,
+        bridgeActive: true,
+        syncAgeMs,
+        maxSyncAgeMs,
+        lastError: health.lastError,
       },
     };
   }
 
   return {
-    statusCode: 503,
+    statusCode: 200,
     body: {
-      ready: false,
-      status: state?.status ?? "starting",
-      world: state?.world ?? null,
-      user: state?.user ?? null,
-      bridgeActive: Boolean(state?.bridgeActive),
+      ready: true,
+      world,
+      user,
+      bridgeActive: true,
     },
   };
 }

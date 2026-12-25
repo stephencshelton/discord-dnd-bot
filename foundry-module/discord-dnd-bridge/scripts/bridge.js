@@ -20,6 +20,16 @@ const MAX_SNAPSHOTS_PER_BATCH = 100;
 let pollTimerId = null;
 let syncInFlight = false;
 
+// Health state exposed on globalThis so headless companions (foundry-sync)
+// can verify that background sync is actually succeeding rather than merely
+// checking that the Foundry module is enabled.
+const bridgeHealth = {
+  lastSuccessAt: null,
+  lastError: null,
+  pollIntervalSeconds: DEFAULT_POLL_INTERVAL_SEC,
+};
+globalThis.__discordDndBridgeHealth = bridgeHealth;
+
 function parseDiscordUserMap(raw) {
   if (typeof raw !== "string" || raw.trim() === "") return {};
   try {
@@ -98,9 +108,11 @@ async function ackMutation(id, status, errorMessage = "") {
  */
 export async function syncOnce() {
   if (!game.user?.isGM) {
+    bridgeHealth.lastError = "current Foundry user is not a GM";
     return { skipped: true, reason: "not_gm" };
   }
   if (!isAuthorizedSyncUser()) {
+    bridgeHealth.lastError = "user is not authorized to sync";
     return { skipped: true, reason: "wrong_sync_user" };
   }
   if (syncInFlight) {
@@ -109,6 +121,7 @@ export async function syncOnce() {
 
   const token = String(game.settings.get(MODULE_ID, "bridgeToken") || "").trim();
   if (!token) {
+    bridgeHealth.lastError = "bridgeToken setting is empty";
     return { skipped: true, reason: "no_token" };
   }
 
@@ -205,12 +218,18 @@ export async function syncOnce() {
       });
     }
 
+    bridgeHealth.lastSuccessAt = Date.now();
+    bridgeHealth.lastError = null;
+
     return {
       skipped: false,
       applied: appliedCount,
       failed: failedCount,
       syncedSnapshots: snapshots.length,
     };
+  } catch (err) {
+    bridgeHealth.lastError = String(err?.message || err);
+    throw err;
   } finally {
     syncInFlight = false;
   }
@@ -247,14 +266,21 @@ function restartPolling() {
     clearInterval(pollTimerId);
     pollTimerId = null;
   }
-  if (!isAuthorizedSyncUser()) return;
-  if (!game.settings.get(MODULE_ID, "syncEnabled")) return;
+  if (!isAuthorizedSyncUser()) {
+    bridgeHealth.lastError = "user is not authorized to sync";
+    return;
+  }
+  if (!game.settings.get(MODULE_ID, "syncEnabled")) {
+    bridgeHealth.lastError = "syncEnabled setting is disabled";
+    return;
+  }
 
   const rawSec = Number(game.settings.get(MODULE_ID, "pollIntervalSec"));
   const intervalSec =
     Number.isFinite(rawSec) && rawSec >= MIN_POLL_INTERVAL_SEC
       ? Math.trunc(rawSec)
       : DEFAULT_POLL_INTERVAL_SEC;
+  bridgeHealth.pollIntervalSeconds = intervalSec;
 
   syncOnce().catch((err) => console.error(`[${MODULE_ID}] Sync failed:`, err));
   pollTimerId = setInterval(() => {
@@ -339,6 +365,9 @@ Hooks.once("ready", () => {
     };
   }
 
-  if (!isAuthorizedSyncUser()) return;
+  if (!isAuthorizedSyncUser()) {
+    bridgeHealth.lastError = "user is not authorized to sync";
+    return;
+  }
   restartPolling();
 });

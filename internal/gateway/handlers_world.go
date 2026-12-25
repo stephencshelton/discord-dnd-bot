@@ -14,6 +14,7 @@ import (
 	"github.com/stephencshelton/discord-dnd-bot/internal/discordfmt"
 	"github.com/stephencshelton/discord-dnd-bot/internal/logging"
 	"github.com/stephencshelton/discord-dnd-bot/internal/queue"
+	"github.com/stephencshelton/discord-dnd-bot/internal/vtt"
 )
 
 // campaignResolverStore is the narrow slice of *db.Store needed to resolve
@@ -297,12 +298,27 @@ func (g *Gateway) campaignDelete(ctx context.Context, ic *ictx, guildID string) 
 		}
 	}
 
-	// 2) Delete the campaign row; the DB cascade removes all dependent data.
+	// 2) Best-effort purge of reference portraits under portraits/<campaignID>/.
+	// Portrait cleanup is logged on error rather than blocking campaign deletion
+	// so a transient S3 issue on optional art does not trap a confirmed delete.
+	portraitsDeleted := 0
+	if g.storage != nil {
+		portraitPrefix := fmt.Sprintf("portraits/%s/", c.ID)
+		n, derr := g.storage.DeletePrefix(ctx, portraitPrefix)
+		portraitsDeleted = n
+		if derr != nil {
+			logging.FromContext(ctx, g.log).Warn("campaign delete: purge portraits",
+				"campaign", c.ID, "prefix", portraitPrefix, "err", derr)
+		}
+	}
+
+	// 3) Delete the campaign row; the DB cascade removes all dependent data.
 	if err := g.store.DeleteCampaign(ctx, c.ID); err != nil {
 		return ic.followup("I purged the audio but couldn't delete the campaign record. Please try again.")
 	}
 	logging.FromContext(ctx, g.log).Info("campaign deleted",
-		"campaign", c.ID, "name", c.Name, "guild", guildID, "audio_objects_deleted", audioDeleted, "user", ic.userID())
+		"campaign", c.ID, "name", c.Name, "guild", guildID,
+		"audio_objects_deleted", audioDeleted, "portrait_objects_deleted", portraitsDeleted, "user", ic.userID())
 	return ic.followup(fmt.Sprintf("🗑️ Deleted **%s** and all its data (%d audio file(s) purged).", c.Name, audioDeleted))
 }
 
@@ -368,6 +384,31 @@ func (g *Gateway) handleCharacter(ctx context.Context, ic *ictx) error {
 	case "show":
 		return g.handleCharacterShow(ctx, ic, camp)
 
+	case "active":
+		query := strings.TrimSpace(ic.optString("character"))
+		actors, err := g.store.ListVTTActorsWithLinks(ctx, camp.ID)
+		if err != nil {
+			return err
+		}
+		target, errMsg := resolveOwnedVTTActor(actors, userID, query)
+		if target == nil {
+			return ic.reply(errMsg, true)
+		}
+		var pcID *uuid.UUID
+		if target.Link != nil {
+			pcID = target.Link.PlayerCharacterID
+		}
+		if _, err := g.store.UpsertVTTActorLink(ctx, vtt.ActorLink{
+			CampaignID:        camp.ID,
+			ExternalActorID:   target.Snapshot.ExternalActorID,
+			DiscordUserID:     userID,
+			PlayerCharacterID: pcID,
+			IsPrimary:         true,
+		}); err != nil {
+			return err
+		}
+		return ic.reply(fmt.Sprintf("✅ Active character set to **%s**.", target.Snapshot.Name), true)
+
 	case "delete":
 		name := ic.optString("name")
 		pc, err := g.store.GetPCByName(ctx, camp.ID, name)
@@ -385,6 +426,82 @@ func (g *Gateway) handleCharacter(ctx context.Context, ic *ictx) error {
 		return ic.reply(fmt.Sprintf("🗑️ Deleted **%s**.", pc.Name), false)
 	}
 	return fmt.Errorf("unknown character subcommand")
+}
+
+// ownedVTTActors filters a campaign's synced VTT actors to those owned by
+// userID, matching GetCharacterSnapshotByUser precedence: an explicit
+// vtt_actor_links row governs ownership when present, otherwise the snapshot's
+// discord_user_id applies. Players can never claim another user's actor.
+func ownedVTTActors(actors []vtt.ActorWithLink, userID string) []vtt.ActorWithLink {
+	uid := strings.TrimSpace(userID)
+	if uid == "" {
+		return nil
+	}
+	var owned []vtt.ActorWithLink
+	for _, a := range actors {
+		if a.Link != nil {
+			if a.Link.DiscordUserID == uid {
+				owned = append(owned, a)
+			}
+			continue
+		}
+		if a.Snapshot.DiscordUserID == uid {
+			owned = append(owned, a)
+		}
+	}
+	return owned
+}
+
+// characterActiveAutocompleteCandidates builds autocomplete choices for
+// /character active listing only the caller's linked VTT actors.
+func characterActiveAutocompleteCandidates(actors []vtt.ActorWithLink, userID string) []autocompleteCandidate {
+	owned := ownedVTTActors(actors, userID)
+	candidates := make([]autocompleteCandidate, 0, len(owned))
+	for _, a := range owned {
+		label := a.Snapshot.Name
+		if a.Link != nil && a.Link.IsPrimary {
+			label += " (active)"
+		}
+		candidates = append(candidates, autocompleteCandidate{
+			Name:  label,
+			Value: a.Snapshot.ExternalActorID,
+		})
+	}
+	return candidates
+}
+
+// resolveOwnedVTTActor resolves a /character active selection strictly within
+// the caller's own linked VTT actors (matching by external actor ID first, then
+// case-insensitive name). Returns a user-facing error message when the caller
+// has no owned actors, the query is ambiguous, or the target belongs to someone
+// else.
+func resolveOwnedVTTActor(actors []vtt.ActorWithLink, userID, query string) (*vtt.ActorWithLink, string) {
+	owned := ownedVTTActors(actors, userID)
+	if len(owned) == 0 {
+		return nil, "You don't have any linked VTT characters in this campaign yet. Ask your DM to link one via `/vtt-bridge link`."
+	}
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil, "Pick one of your linked VTT characters from the autocomplete list."
+	}
+	for i := range owned {
+		if owned[i].Snapshot.ExternalActorID == q {
+			return &owned[i], ""
+		}
+	}
+	var matches []*vtt.ActorWithLink
+	for i := range owned {
+		if strings.EqualFold(owned[i].Snapshot.Name, q) {
+			matches = append(matches, &owned[i])
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], ""
+	}
+	if len(matches) > 1 {
+		return nil, fmt.Sprintf("Multiple linked characters match %q — pick the specific one from the autocomplete list.", q)
+	}
+	return nil, fmt.Sprintf("No linked VTT character matching %q was found for your account. Pick one of your own characters from the autocomplete list.", q)
 }
 
 func (g *Gateway) handleWorld(ctx context.Context, ic *ictx) error {

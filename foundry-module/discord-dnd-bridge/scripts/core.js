@@ -1189,9 +1189,30 @@ export async function applyMutation(actor, mutation, opts = {}) {
         currentMatching.find((it) => extractItemQuantity(it) > 0) || currentMatching[0];
       if (!item) break;
       if (typeof item.consume === "function") {
-        await item.consume();
+        // PF2e/Foundry item.consume() can throw in headless browser sessions
+        // (e.g. missing UI/dialog/canvas context); catch and fall through to
+        // the manual quantity-decrement / delete fallback below.
+        try {
+          await item.consume();
+        } catch (err) {
+          emitWarn(
+            opts,
+            `[${MODULE_ID}] item.consume() failed for ${String(item.name ?? item.id ?? useName ?? useRef)}; falling back to manual quantity decrement.`,
+            err
+          );
+          break;
+        }
       } else if (typeof item.use === "function") {
-        await item.use({ createMessage: false });
+        try {
+          await item.use({ createMessage: false });
+        } catch (err) {
+          emitWarn(
+            opts,
+            `[${MODULE_ID}] item.use() failed for ${String(item.name ?? item.id ?? useName ?? useRef)}; falling back to manual quantity decrement.`,
+            err
+          );
+          break;
+        }
       } else {
         break;
       }

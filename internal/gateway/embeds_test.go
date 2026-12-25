@@ -535,3 +535,60 @@ func TestFormatCompactSheetStatusPF2eVitals(t *testing.T) {
 		t.Errorf("injured PF2e status must surface non-zero Dying counter:\n%s", gotInjured)
 	}
 }
+
+// TestFormatProjectedSheetStatusSyncFreshnessAndStaleness guards the Discord
+// VTT sync timestamp badge: fresh snapshots (<= 10m) show "Synced <t:unix:R>",
+// stale snapshots (> 10m) show the warning badge, and zero SyncedAt omits it.
+func TestFormatProjectedSheetStatusSyncFreshnessAndStaleness(t *testing.T) {
+	now := time.Date(2026, 4, 20, 20, 0, 0, 0, time.UTC)
+
+	// Zero SyncedAt omits both the fresh and stale sync timestamp lines.
+	zeroSnap := &vtt.SheetSnapshot{
+		Name:   "Valeros",
+		Meters: map[string]int64{"hp": 40, "hp_max": 40},
+	}
+	gotZero := formatProjectedSheetStatusAt(vtt.ProjectSnapshot(zeroSnap, nil), nil, nil, now)
+	if strings.Contains(gotZero, "Synced <t:") || strings.Contains(gotZero, "VTT sync stale") {
+		t.Errorf("zero SyncedAt must omit sync timestamp badge:\n%s", gotZero)
+	}
+
+	freshTime := now.Add(-3 * time.Minute)
+	freshSnap := &vtt.SheetSnapshot{
+		Name:     "Valeros",
+		Meters:   map[string]int64{"hp": 40, "hp_max": 40},
+		SyncedAt: freshTime,
+	}
+	gotFresh := formatProjectedSheetStatusAt(vtt.ProjectSnapshot(freshSnap, nil), nil, nil, now)
+	wantFresh := fmt.Sprintf("Synced <t:%d:R>", freshTime.Unix())
+	if !strings.Contains(gotFresh, wantFresh) {
+		t.Errorf("fresh snapshot missing %q:\n%s", wantFresh, gotFresh)
+	}
+	if strings.Contains(gotFresh, "VTT sync stale") {
+		t.Errorf("fresh snapshot must not show stale warning:\n%s", gotFresh)
+	}
+
+	// Exact threshold boundary (10m) is still fresh (<= 10m).
+	boundaryTime := now.Add(-vttSyncStaleThreshold)
+	boundarySnap := &vtt.SheetSnapshot{
+		Name:     "Valeros",
+		Meters:   map[string]int64{"hp": 40, "hp_max": 40},
+		SyncedAt: boundaryTime,
+	}
+	gotBoundary := formatProjectedSheetStatusAt(vtt.ProjectSnapshot(boundarySnap, nil), nil, nil, now)
+	if strings.Contains(gotBoundary, "VTT sync stale") {
+		t.Errorf("exact 10m boundary must still be fresh:\n%s", gotBoundary)
+	}
+
+	// Strictly older than 10m renders the stale warning badge.
+	staleTime := now.Add(-vttSyncStaleThreshold - time.Second)
+	staleSnap := &vtt.SheetSnapshot{
+		Name:     "Valeros",
+		Meters:   map[string]int64{"hp": 40, "hp_max": 40},
+		SyncedAt: staleTime,
+	}
+	gotStale := formatProjectedSheetStatusAt(vtt.ProjectSnapshot(staleSnap, nil), nil, nil, now)
+	wantStale := fmt.Sprintf("⚠️ VTT sync stale · last synced <t:%d:R>", staleTime.Unix())
+	if !strings.Contains(gotStale, wantStale) {
+		t.Errorf("stale snapshot missing %q:\n%s", wantStale, gotStale)
+	}
+}
