@@ -16,6 +16,14 @@ const (
 	PortraitKindWorldEntity = "world_entity"
 )
 
+// Portrait source discriminators stored in reference_portraits.source.
+// Automatic VTT syncs write PortraitSourceVTTSync and never overwrite a row
+// whose source is PortraitSourceManual.
+const (
+	PortraitSourceManual  = "manual"
+	PortraitSourceVTTSync = "vtt_sync"
+)
+
 // ValidPortraitKind reports whether kind is one of the supported reference
 // portrait subject kinds.
 func ValidPortraitKind(kind string) bool {
@@ -31,41 +39,85 @@ func ValidPortraitKind(kind string) bool {
 // persona, or world entity) to a reference portrait image stored in object
 // storage for multimodal /art generation.
 type ReferencePortrait struct {
-	CampaignID  uuid.UUID
-	SubjectKind string
-	SubjectKey  string
-	SubjectName string
-	StorageKey  string
-	ContentType string
-	SizeBytes   int64
-	UploadedBy  string
-	UpdatedAt   time.Time
+	CampaignID    uuid.UUID
+	SubjectKind   string
+	SubjectKey    string
+	SubjectName   string
+	StorageKey    string
+	ContentType   string
+	SizeBytes     int64
+	UploadedBy    string
+	Source        string
+	ContentSHA256 string
+	UpdatedAt     time.Time
 }
 
 // UpsertReferencePortrait creates or replaces a reference portrait record for
 // (campaign_id, subject_kind, subject_key) and returns the stored row.
+// Unset Source defaults to PortraitSourceManual so manual /portrait set
+// overrides any prior automatic VTT sync.
 func (s *Store) UpsertReferencePortrait(ctx context.Context, p ReferencePortrait) (*ReferencePortrait, error) {
+	if p.Source == "" {
+		p.Source = PortraitSourceManual
+	}
 	err := s.db.Pool.QueryRow(ctx,
 		`INSERT INTO reference_portraits (
 			campaign_id, subject_kind, subject_key, subject_name,
-			storage_key, content_type, size_bytes, uploaded_by, updated_at
+			storage_key, content_type, size_bytes, uploaded_by,
+			source, content_sha256, updated_at
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
 		ON CONFLICT (campaign_id, subject_kind, subject_key) DO UPDATE SET
-			subject_name = EXCLUDED.subject_name,
-			storage_key  = EXCLUDED.storage_key,
-			content_type = EXCLUDED.content_type,
-			size_bytes   = EXCLUDED.size_bytes,
-			uploaded_by  = EXCLUDED.uploaded_by,
-			updated_at   = NOW()
+			subject_name   = EXCLUDED.subject_name,
+			storage_key    = EXCLUDED.storage_key,
+			content_type   = EXCLUDED.content_type,
+			size_bytes     = EXCLUDED.size_bytes,
+			uploaded_by    = EXCLUDED.uploaded_by,
+			source         = EXCLUDED.source,
+			content_sha256 = EXCLUDED.content_sha256,
+			updated_at     = NOW()
 		RETURNING updated_at`,
 		p.CampaignID, p.SubjectKind, p.SubjectKey, p.SubjectName,
 		p.StorageKey, p.ContentType, p.SizeBytes, p.UploadedBy,
+		p.Source, p.ContentSHA256,
 	).Scan(&p.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
 	return &p, nil
+}
+
+// UpsertSyncedReferencePortrait inserts or updates a VTT-synced reference
+// portrait while refusing to overwrite any manual /portrait set row or rewrite
+// an unchanged SHA-256 digest. Returns updated=true only when a row was
+// inserted or modified.
+func (s *Store) UpsertSyncedReferencePortrait(ctx context.Context, p ReferencePortrait) (bool, error) {
+	tag, err := s.db.Pool.Exec(ctx,
+		`INSERT INTO reference_portraits (
+			campaign_id, subject_kind, subject_key, subject_name,
+			storage_key, content_type, size_bytes, uploaded_by,
+			source, content_sha256, updated_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
+		ON CONFLICT (campaign_id, subject_kind, subject_key) DO UPDATE SET
+			subject_name   = EXCLUDED.subject_name,
+			storage_key    = EXCLUDED.storage_key,
+			content_type   = EXCLUDED.content_type,
+			size_bytes     = EXCLUDED.size_bytes,
+			uploaded_by    = EXCLUDED.uploaded_by,
+			source         = EXCLUDED.source,
+			content_sha256 = EXCLUDED.content_sha256,
+			updated_at     = NOW()
+		WHERE reference_portraits.source != $11
+		  AND reference_portraits.content_sha256 != EXCLUDED.content_sha256`,
+		p.CampaignID, p.SubjectKind, p.SubjectKey, p.SubjectName,
+		p.StorageKey, p.ContentType, p.SizeBytes, p.UploadedBy,
+		PortraitSourceVTTSync, p.ContentSHA256, PortraitSourceManual,
+	)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
 // GetReferencePortrait returns a single stored reference portrait, or
@@ -74,13 +126,15 @@ func (s *Store) GetReferencePortrait(ctx context.Context, campaignID uuid.UUID, 
 	var p ReferencePortrait
 	err := s.db.Pool.QueryRow(ctx,
 		`SELECT campaign_id, subject_kind, subject_key, subject_name,
-		        storage_key, content_type, size_bytes, uploaded_by, updated_at
+		        storage_key, content_type, size_bytes, uploaded_by,
+		        source, content_sha256, updated_at
 		 FROM reference_portraits
 		 WHERE campaign_id = $1 AND subject_kind = $2 AND subject_key = $3`,
 		campaignID, subjectKind, subjectKey,
 	).Scan(
 		&p.CampaignID, &p.SubjectKind, &p.SubjectKey, &p.SubjectName,
-		&p.StorageKey, &p.ContentType, &p.SizeBytes, &p.UploadedBy, &p.UpdatedAt,
+		&p.StorageKey, &p.ContentType, &p.SizeBytes, &p.UploadedBy,
+		&p.Source, &p.ContentSHA256, &p.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -96,7 +150,8 @@ func (s *Store) GetReferencePortrait(ctx context.Context, campaignID uuid.UUID, 
 func (s *Store) ListReferencePortraits(ctx context.Context, campaignID uuid.UUID) ([]ReferencePortrait, error) {
 	rows, err := s.db.Pool.Query(ctx,
 		`SELECT campaign_id, subject_kind, subject_key, subject_name,
-		        storage_key, content_type, size_bytes, uploaded_by, updated_at
+		        storage_key, content_type, size_bytes, uploaded_by,
+		        source, content_sha256, updated_at
 		 FROM reference_portraits
 		 WHERE campaign_id = $1
 		 ORDER BY subject_kind, lower(subject_name), subject_key`,
@@ -112,7 +167,8 @@ func (s *Store) ListReferencePortraits(ctx context.Context, campaignID uuid.UUID
 		var p ReferencePortrait
 		if err := rows.Scan(
 			&p.CampaignID, &p.SubjectKind, &p.SubjectKey, &p.SubjectName,
-			&p.StorageKey, &p.ContentType, &p.SizeBytes, &p.UploadedBy, &p.UpdatedAt,
+			&p.StorageKey, &p.ContentType, &p.SizeBytes, &p.UploadedBy,
+			&p.Source, &p.ContentSHA256, &p.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}

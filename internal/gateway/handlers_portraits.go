@@ -3,6 +3,8 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -431,15 +433,18 @@ func savePortraitFromURL(
 		return nil, "", fmt.Errorf("upload portrait to storage: %w", err)
 	}
 
+	sum := sha256.Sum256(raw)
 	saved, err := store.UpsertReferencePortrait(ctx, db.ReferencePortrait{
-		CampaignID:  campaignID,
-		SubjectKind: kind,
-		SubjectKey:  subj.key,
-		SubjectName: subj.name,
-		StorageKey:  newKey,
-		ContentType: contentType,
-		SizeBytes:   int64(len(raw)),
-		UploadedBy:  uploadedBy,
+		CampaignID:    campaignID,
+		SubjectKind:   kind,
+		SubjectKey:    subj.key,
+		SubjectName:   subj.name,
+		StorageKey:    newKey,
+		ContentType:   contentType,
+		SizeBytes:     int64(len(raw)),
+		UploadedBy:    uploadedBy,
+		Source:        db.PortraitSourceManual,
+		ContentSHA256: hex.EncodeToString(sum[:]),
 	})
 	if err != nil {
 		return nil, "", fmt.Errorf("save portrait metadata: %w", err)
