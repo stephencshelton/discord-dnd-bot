@@ -49,6 +49,7 @@ function log(level, msg, fields = {}) {
 let currentState = {
   status: "starting",
   ready: false,
+  readySinceMs: null,
   world: null,
   user: null,
   bridgeActive: false,
@@ -305,7 +306,8 @@ async function runSession({ onReady } = {}) {
       gameState: await readGameState(page),
       expectedUsername: config.foundryUsername,
     });
-    currentState = firstState;
+    const readySinceMs = firstState.ready ? Date.now() : null;
+    currentState = { ...firstState, readySinceMs };
 
     if (!firstState.ready) {
       throw new Error(
@@ -342,7 +344,7 @@ async function runSession({ onReady } = {}) {
         gameState,
         expectedUsername: config.foundryUsername,
       });
-      currentState = nextState;
+      currentState = { ...nextState, readySinceMs };
 
       if (!nextState.ready) {
         throw new Error(
@@ -386,6 +388,7 @@ async function main() {
       currentState = {
         status: "reconnecting",
         ready: false,
+        readySinceMs: null,
         world: null,
         user: null,
         bridgeActive: false,
@@ -415,6 +418,7 @@ async function shutdown(signal) {
   currentState = {
     status: "shutting_down",
     ready: false,
+    readySinceMs: null,
     world: null,
     user: null,
     bridgeActive: false,

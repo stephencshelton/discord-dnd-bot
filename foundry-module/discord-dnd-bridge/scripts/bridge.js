@@ -108,9 +108,11 @@ async function ackMutation(id, status, errorMessage = "") {
  */
 export async function syncOnce() {
   if (!game.user?.isGM) {
+    bridgeHealth.lastError = "current Foundry user is not a GM";
     return { skipped: true, reason: "not_gm" };
   }
   if (!isAuthorizedSyncUser()) {
+    bridgeHealth.lastError = "user is not authorized to sync";
     return { skipped: true, reason: "wrong_sync_user" };
   }
   if (syncInFlight) {
@@ -119,6 +121,7 @@ export async function syncOnce() {
 
   const token = String(game.settings.get(MODULE_ID, "bridgeToken") || "").trim();
   if (!token) {
+    bridgeHealth.lastError = "bridgeToken setting is empty";
     return { skipped: true, reason: "no_token" };
   }
 
@@ -263,8 +266,14 @@ function restartPolling() {
     clearInterval(pollTimerId);
     pollTimerId = null;
   }
-  if (!isAuthorizedSyncUser()) return;
-  if (!game.settings.get(MODULE_ID, "syncEnabled")) return;
+  if (!isAuthorizedSyncUser()) {
+    bridgeHealth.lastError = "user is not authorized to sync";
+    return;
+  }
+  if (!game.settings.get(MODULE_ID, "syncEnabled")) {
+    bridgeHealth.lastError = "syncEnabled setting is disabled";
+    return;
+  }
 
   const rawSec = Number(game.settings.get(MODULE_ID, "pollIntervalSec"));
   const intervalSec =
@@ -356,6 +365,9 @@ Hooks.once("ready", () => {
     };
   }
 
-  if (!isAuthorizedSyncUser()) return;
+  if (!isAuthorizedSyncUser()) {
+    bridgeHealth.lastError = "user is not authorized to sync";
+    return;
+  }
   restartPolling();
 });

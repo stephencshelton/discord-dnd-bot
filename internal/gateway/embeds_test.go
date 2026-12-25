@@ -542,6 +542,16 @@ func TestFormatCompactSheetStatusPF2eVitals(t *testing.T) {
 func TestFormatProjectedSheetStatusSyncFreshnessAndStaleness(t *testing.T) {
 	now := time.Date(2026, 4, 20, 20, 0, 0, 0, time.UTC)
 
+	// Zero SyncedAt omits both the fresh and stale sync timestamp lines.
+	zeroSnap := &vtt.SheetSnapshot{
+		Name:   "Valeros",
+		Meters: map[string]int64{"hp": 40, "hp_max": 40},
+	}
+	gotZero := formatProjectedSheetStatusAt(vtt.ProjectSnapshot(zeroSnap, nil), nil, nil, now)
+	if strings.Contains(gotZero, "Synced <t:") || strings.Contains(gotZero, "VTT sync stale") {
+		t.Errorf("zero SyncedAt must omit sync timestamp badge:\n%s", gotZero)
+	}
+
 	freshTime := now.Add(-3 * time.Minute)
 	freshSnap := &vtt.SheetSnapshot{
 		Name:     "Valeros",

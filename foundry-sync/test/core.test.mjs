@@ -349,5 +349,52 @@ describe("classifyPageState and health payload formatting", () => {
     const transientResp = buildReadyResponse(transient, now);
     assert.equal(transientResp.statusCode, 200);
     assert.equal(transientResp.body.ready, true);
+
+    // Misconfigured bridge early-return errors (syncEnabled disabled / wrong user) -> 503.
+    for (const errMsg of ["syncEnabled setting is disabled", "user is not authorized to sync"]) {
+      const misconfigured = classifyPageState({
+        url: "http://foundry:30000/game",
+        gameState: {
+          ready: true,
+          user: "discord-bridge",
+          world: "spore-war",
+          bridgeActive: true,
+          bridgeHealth: {
+            lastSuccessAt: null,
+            lastError: errMsg,
+            pollIntervalSeconds: 30,
+          },
+        },
+        expectedUsername: "discord-bridge",
+      });
+      const resp = buildReadyResponse(misconfigured, now);
+      assert.equal(resp.statusCode, 503);
+      assert.equal(resp.body.status, "bridge_error");
+      assert.equal(resp.body.lastError, errMsg);
+    }
+
+    // Silent startup stall: no success and no error within startup grace window -> 200;
+    // once readySinceMs exceeds maxSyncAgeMs -> 503 (sync_never_succeeded).
+    const stalled = classifyPageState({
+      url: "http://foundry:30000/game",
+      gameState: {
+        ready: true,
+        user: "discord-bridge",
+        world: "spore-war",
+        bridgeActive: true,
+        bridgeHealth: {
+          lastSuccessAt: null,
+          lastError: null,
+          pollIntervalSeconds: 30,
+        },
+      },
+      expectedUsername: "discord-bridge",
+    });
+    const withinGrace = buildReadyResponse({ ...stalled, readySinceMs: now - 30_000 }, now);
+    assert.equal(withinGrace.statusCode, 200);
+    const pastGrace = buildReadyResponse({ ...stalled, readySinceMs: now - 125_000 }, now);
+    assert.equal(pastGrace.statusCode, 503);
+    assert.equal(pastGrace.body.ready, false);
+    assert.equal(pastGrace.body.status, "sync_never_succeeded");
   });
 });

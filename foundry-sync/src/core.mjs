@@ -504,6 +504,30 @@ export function buildReadyResponse(state, nowMs = Date.now()) {
       };
     }
 
+    // Defense-in-depth: if the session has been ready longer than maxSyncAgeMs
+    // without a single successful sync (even when lastError is null), fail
+    // /readyz so a silent stall never reports 200 OK indefinitely.
+    if (
+      syncAgeMs === null &&
+      typeof state?.readySinceMs === "number" &&
+      Number.isFinite(state.readySinceMs) &&
+      Math.max(0, nowMs - state.readySinceMs) > maxSyncAgeMs
+    ) {
+      return {
+        statusCode: 503,
+        body: {
+          ready: false,
+          status: "sync_never_succeeded",
+          world,
+          user,
+          bridgeActive: true,
+          syncAgeMs: null,
+          maxSyncAgeMs,
+          lastError: null,
+        },
+      };
+    }
+
     return {
       statusCode: 200,
       body: {
