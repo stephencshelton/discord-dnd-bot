@@ -14,6 +14,7 @@ import (
 
 	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
+	"github.com/stephencshelton/discord-dnd-bot/internal/storage"
 )
 
 // Minimal valid image byte headers recognized by http.DetectContentType.
@@ -312,6 +313,27 @@ func TestClearPortraitRecord(t *testing.T) {
 	}
 	if _, ok := blobs.objects[key]; ok {
 		t.Errorf("expected S3 object %q to be deleted", key)
+	}
+	if _, err := store.GetReferencePortrait(context.Background(), campID, db.PortraitKindPersona, "odette"); err != db.ErrNotFound {
+		t.Errorf("expected ErrNotFound after delete, got %v", err)
+	}
+}
+
+// TestClearPortraitRecordNilStorageDoesNotPanic protects against Go typed-nil
+// interface panics when object storage is unconfigured (*storage.Store == nil).
+func TestClearPortraitRecordNilStorageDoesNotPanic(t *testing.T) {
+	campID := uuid.New()
+	store := newFakePortraitStore()
+	key := portraitStorageKey(campID, db.PortraitKindPersona, "odette", ".png")
+	_, _ = store.UpsertReferencePortrait(context.Background(), db.ReferencePortrait{
+		CampaignID: campID, SubjectKind: db.PortraitKindPersona, SubjectKey: "odette",
+		SubjectName: "Odette", StorageKey: key, ContentType: "image/png",
+	})
+
+	var nilStorage *storage.Store
+	removed, err := clearPortraitRecord(context.Background(), store, portraitBlobStoreOrNil(nilStorage), campID, db.PortraitKindPersona, "odette", nil)
+	if err != nil || !removed {
+		t.Fatalf("expected (true, nil) with nil storage, got (%v, %v)", removed, err)
 	}
 	if _, err := store.GetReferencePortrait(context.Background(), campID, db.PortraitKindPersona, "odette"); err != db.ErrNotFound {
 		t.Errorf("expected ErrNotFound after delete, got %v", err)

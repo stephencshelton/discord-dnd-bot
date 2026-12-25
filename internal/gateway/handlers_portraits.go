@@ -17,6 +17,7 @@ import (
 	"github.com/stephencshelton/discord-dnd-bot/internal/campaignpack"
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
 	"github.com/stephencshelton/discord-dnd-bot/internal/logging"
+	"github.com/stephencshelton/discord-dnd-bot/internal/storage"
 )
 
 const (
@@ -44,6 +45,15 @@ type portraitStore interface {
 type portraitBlobStore interface {
 	Put(ctx context.Context, key, contentType string, r io.Reader) (string, error)
 	DeletePrefix(ctx context.Context, prefix string) (int, error)
+}
+
+// portraitBlobStoreOrNil converts a concrete *storage.Store into a
+// portraitBlobStore without creating a typed-nil interface value when st is nil.
+func portraitBlobStoreOrNil(st *storage.Store) portraitBlobStore {
+	if st == nil {
+		return nil
+	}
+	return st
 }
 
 func portraitKindChoices() []discord.ApplicationCommandOptionChoiceString {
@@ -184,18 +194,27 @@ func (g *Gateway) portraitClear(ctx context.Context, ic *ictx, camp *db.Campaign
 		return ic.reply(err.Error(), true)
 	}
 
+	// Clearing a portrait deletes both the DB row and the S3 object (which
+	// lists and batch-deletes via DeletePrefix); defer ephemerally so slow
+	// object-storage latency can never miss Discord's 3-second response window.
+	ctx, cancel, err := ic.ackLong(ctx, true, deferredPortraitTimeout)
+	if err != nil {
+		return err
+	}
+	defer cancel()
+
 	log := logging.FromContext(ctx, g.log)
-	removed, err := clearPortraitRecord(ctx, g.store, g.storage, camp.ID, kind, subj.key, log)
+	removed, err := clearPortraitRecord(ctx, g.store, portraitBlobStoreOrNil(g.storage), camp.ID, kind, subj.key, log)
 	if err != nil {
 		return err
 	}
 	if !removed {
-		return ic.reply(fmt.Sprintf("No reference portrait is stored for **%s** (%s).", subj.name, portraitKindDisplay(kind)), true)
+		return ic.followup(fmt.Sprintf("No reference portrait is stored for **%s** (%s).", subj.name, portraitKindDisplay(kind)))
 	}
 	log.Info("reference portrait cleared",
 		"campaign", camp.ID, "kind", kind, "subject_key", subj.key,
 		"subject_name", subj.name, "user", ic.userID())
-	return ic.reply(fmt.Sprintf("🗑️ Cleared the reference portrait for **%s** (%s).", subj.name, portraitKindDisplay(kind)), true)
+	return ic.followup(fmt.Sprintf("🗑️ Cleared the reference portrait for **%s** (%s).", subj.name, portraitKindDisplay(kind)))
 }
 
 type resolvedPortraitSubject struct {

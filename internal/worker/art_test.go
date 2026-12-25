@@ -15,6 +15,7 @@ import (
 	"github.com/stephencshelton/discord-dnd-bot/internal/db"
 	"github.com/stephencshelton/discord-dnd-bot/internal/litellm"
 	"github.com/stephencshelton/discord-dnd-bot/internal/prompts"
+	"github.com/stephencshelton/discord-dnd-bot/internal/storage"
 )
 
 // TestMatchArtSubjectsPriorityAndDedup verifies deterministic matching across
@@ -297,6 +298,25 @@ func TestLoadArtReferenceImagesOrderCapAndSkipErrors(t *testing.T) {
 	refs2, names2 := loadArtReferenceImages(context.Background(), store, blobs, campID, "Bare stands alone in the fog", nil, nil)
 	if len(refs2) != 1 || len(names2) != 1 || names2[0] != "Bare" {
 		t.Fatalf("expected Bare portrait without text subject, got refs=%d names=%v", len(refs2), names2)
+	}
+}
+
+// TestLoadArtReferenceImagesNilDependenciesDoNotPanic protects against Go
+// typed-nil interface panics when *db.Store or *storage.Store is nil.
+func TestLoadArtReferenceImagesNilDependenciesDoNotPanic(t *testing.T) {
+	var nilStore *db.Store
+	var nilStorage *storage.Store
+	refs, names := loadArtReferenceImages(
+		context.Background(),
+		artPortraitStoreOrNil(nilStore),
+		artBlobReaderOrNil(nilStorage),
+		uuid.New(),
+		"Odette at her desk",
+		nil,
+		nil,
+	)
+	if len(refs) != 0 || len(names) != 0 {
+		t.Fatalf("expected empty result with nil dependencies, got refs=%d names=%v", len(refs), names)
 	}
 }
 

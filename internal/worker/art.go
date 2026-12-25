@@ -25,6 +25,7 @@ import (
 	"github.com/stephencshelton/discord-dnd-bot/internal/metrics"
 	"github.com/stephencshelton/discord-dnd-bot/internal/prompts"
 	"github.com/stephencshelton/discord-dnd-bot/internal/queue"
+	"github.com/stephencshelton/discord-dnd-bot/internal/storage"
 )
 
 const (
@@ -85,6 +86,24 @@ type artBlobReader interface {
 	Get(ctx context.Context, key string) ([]byte, error)
 }
 
+// artPortraitStoreOrNil avoids wrapping a nil *db.Store in a non-nil
+// artPortraitStore interface (typed-nil panic guard).
+func artPortraitStoreOrNil(s *db.Store) artPortraitStore {
+	if s == nil {
+		return nil
+	}
+	return s
+}
+
+// artBlobReaderOrNil avoids wrapping a nil *storage.Store in a non-nil
+// artBlobReader interface (typed-nil panic guard).
+func artBlobReaderOrNil(st *storage.Store) artBlobReader {
+	if st == nil {
+		return nil
+	}
+	return st
+}
+
 // artImageGenerator is the narrow slice of *litellm.Client used by /art so
 // multimodal generation and automatic text-only fallback can be unit-tested
 // without live HTTP endpoints.
@@ -115,8 +134,12 @@ func (w *Worker) handleGenerateArt(ctx context.Context, raw json.RawMessage) err
 		log.Warn("load active campaign for art context", "guild", p.GuildID, "err", cerr)
 	} else if camp != nil {
 		system = camp.System
-		artStyle, subjects = loadArtCampaignContext(ctx, w.store, camp, p.Prompt, log)
-		refs, refNames = loadArtReferenceImages(ctx, w.store, w.storage, camp.ID, p.Prompt, subjects, log)
+		var rs rosterStore
+		if w.store != nil {
+			rs = w.store
+		}
+		artStyle, subjects = loadArtCampaignContext(ctx, rs, camp, p.Prompt, log)
+		refs, refNames = loadArtReferenceImages(ctx, artPortraitStoreOrNil(w.store), artBlobReaderOrNil(w.storage), camp.ID, p.Prompt, subjects, log)
 	}
 
 	imgBytes, err := w.generateArtImage(ctx, w.ai, w.cfg.LiteLLM.ImageModel, system, p.Prompt, artStyle, subjects, refs, refNames, log)
