@@ -101,12 +101,16 @@ type TranscribeSessionPayload struct {
 	GuildID   string `json:"guild_id"`
 }
 
-// GenerateArtPayload carries an art request.
+// GenerateArtPayload carries an art request. CampaignID snapshots the resolved
+// campaign at command time so the worker loads that exact campaign's style and
+// reference portraits even if the guild's active campaign changes before the
+// job runs; empty CampaignID falls back to GetActiveCampaign for legacy jobs.
 type GenerateArtPayload struct {
-	GuildID   string `json:"guild_id"`
-	ChannelID string `json:"channel_id"`
-	UserID    string `json:"user_id"`
-	Prompt    string `json:"prompt"`
+	GuildID    string `json:"guild_id"`
+	ChannelID  string `json:"channel_id"`
+	UserID     string `json:"user_id"`
+	CampaignID string `json:"campaign_id,omitempty"`
+	Prompt     string `json:"prompt"`
 }
 
 // ReindexCampaignPayload carries a request to (re)embed a campaign's completed

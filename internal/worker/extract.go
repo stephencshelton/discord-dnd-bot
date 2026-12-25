@@ -164,7 +164,7 @@ func (w *Worker) handleExtractState(ctx context.Context, raw json.RawMessage, la
 	// silence is indistinguishable from a broken feature, and after a long
 	// session "I found nothing" is itself surprising information worth showing.
 	if p.Notify {
-		ch := w.notesChannel(ctx, p.GuildID, sess.VoiceChannelID)
+		ch := w.notesChannel(ctx, p.GuildID, sess.CampaignID, sess.VoiceChannelID)
 		msg := "🧭 I didn't find any campaign-world updates worth proposing from that session. Nothing to review."
 		if len(proposals) > 0 {
 			msg = fmt.Sprintf(
@@ -184,7 +184,13 @@ func (w *Worker) notifyExtractionFailed(ctx context.Context, p queue.ExtractStat
 	if !p.Notify {
 		return
 	}
-	ch := w.notesChannel(ctx, p.GuildID, sess.VoiceChannelID)
+	var campaignID uuid.UUID
+	var fallback string
+	if sess != nil {
+		campaignID = sess.CampaignID
+		fallback = sess.VoiceChannelID
+	}
+	ch := w.notesChannel(ctx, p.GuildID, campaignID, fallback)
 	w.notify(p.GuildID, ch,
 		"⚠️ I couldn't work out any campaign-world updates from that session — the extraction step failed, so `/review-session` has nothing to show. "+
 			"Your transcript and notes are saved; a DM can record anything important with `/world add`.")

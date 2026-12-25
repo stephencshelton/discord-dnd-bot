@@ -59,15 +59,15 @@ func (s *Store) CreateCampaign(ctx context.Context, guildID, name, system, premi
 	err := s.db.Pool.QueryRow(ctx,
 		`INSERT INTO campaigns (guild_id, name, system, premise)
 		 VALUES ($1,$2,$3,$4)
-		 RETURNING id, guild_id, name, COALESCE(system,''), COALESCE(premise,''), COALESCE(config, '{}'::jsonb), archived, created_at, updated_at`,
+		 RETURNING id, guild_id, name, COALESCE(system,''), COALESCE(premise,''), COALESCE(config, '{}'::jsonb), COALESCE(notes_channel_id,''), archived, created_at, updated_at`,
 		guildID, name, system, premise).
-		Scan(&c.ID, &c.GuildID, &c.Name, &c.System, &c.Premise, &c.Config, &c.Archived, &c.CreatedAt, &c.UpdatedAt)
+		Scan(&c.ID, &c.GuildID, &c.Name, &c.System, &c.Premise, &c.Config, &c.NotesChannelID, &c.Archived, &c.CreatedAt, &c.UpdatedAt)
 	return &c, err
 }
 
 // ListCampaigns returns campaigns for a guild, optionally including archived.
 func (s *Store) ListCampaigns(ctx context.Context, guildID string, includeArchived bool) ([]Campaign, error) {
-	q := `SELECT id, guild_id, name, COALESCE(system,''), COALESCE(premise,''), COALESCE(config, '{}'::jsonb), archived, created_at, updated_at
+	q := `SELECT id, guild_id, name, COALESCE(system,''), COALESCE(premise,''), COALESCE(config, '{}'::jsonb), COALESCE(notes_channel_id,''), archived, created_at, updated_at
 	      FROM campaigns WHERE guild_id=$1`
 	if !includeArchived {
 		q += ` AND NOT archived`
@@ -81,7 +81,7 @@ func (s *Store) ListCampaigns(ctx context.Context, guildID string, includeArchiv
 	var out []Campaign
 	for rows.Next() {
 		var c Campaign
-		if err := rows.Scan(&c.ID, &c.GuildID, &c.Name, &c.System, &c.Premise, &c.Config, &c.Archived, &c.CreatedAt, &c.UpdatedAt); err != nil {
+		if err := rows.Scan(&c.ID, &c.GuildID, &c.Name, &c.System, &c.Premise, &c.Config, &c.NotesChannelID, &c.Archived, &c.CreatedAt, &c.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, c)
@@ -93,9 +93,9 @@ func (s *Store) ListCampaigns(ctx context.Context, guildID string, includeArchiv
 func (s *Store) GetCampaign(ctx context.Context, id uuid.UUID) (*Campaign, error) {
 	var c Campaign
 	err := s.db.Pool.QueryRow(ctx,
-		`SELECT id, guild_id, name, COALESCE(system,''), COALESCE(premise,''), COALESCE(config, '{}'::jsonb), archived, created_at, updated_at
+		`SELECT id, guild_id, name, COALESCE(system,''), COALESCE(premise,''), COALESCE(config, '{}'::jsonb), COALESCE(notes_channel_id,''), archived, created_at, updated_at
 		 FROM campaigns WHERE id=$1`, id).
-		Scan(&c.ID, &c.GuildID, &c.Name, &c.System, &c.Premise, &c.Config, &c.Archived, &c.CreatedAt, &c.UpdatedAt)
+		Scan(&c.ID, &c.GuildID, &c.Name, &c.System, &c.Premise, &c.Config, &c.NotesChannelID, &c.Archived, &c.CreatedAt, &c.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -149,12 +149,120 @@ func (s *Store) SetActiveCampaign(ctx context.Context, guildID string, campaignI
 func (s *Store) GetActiveCampaign(ctx context.Context, guildID string) (*Campaign, error) {
 	var c Campaign
 	err := s.db.Pool.QueryRow(ctx,
-		`SELECT c.id, c.guild_id, c.name, COALESCE(c.system,''), COALESCE(c.premise,''), COALESCE(c.config, '{}'::jsonb), c.archived, c.created_at, c.updated_at
+		`SELECT c.id, c.guild_id, c.name, COALESCE(c.system,''), COALESCE(c.premise,''), COALESCE(c.config, '{}'::jsonb), COALESCE(c.notes_channel_id,''), c.archived, c.created_at, c.updated_at
 		 FROM active_campaign a JOIN campaigns c ON c.id=a.campaign_id
 		 WHERE a.guild_id=$1`, guildID).
-		Scan(&c.ID, &c.GuildID, &c.Name, &c.System, &c.Premise, &c.Config, &c.Archived, &c.CreatedAt, &c.UpdatedAt)
+		Scan(&c.ID, &c.GuildID, &c.Name, &c.System, &c.Premise, &c.Config, &c.NotesChannelID, &c.Archived, &c.CreatedAt, &c.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	return &c, err
+}
+
+// BindChannelCampaign associates a Discord channel with a campaign so commands
+// and threads in that channel target the bound campaign instead of the guild's
+// global active campaign.
+func (s *Store) BindChannelCampaign(ctx context.Context, channelID, guildID string, campaignID uuid.UUID) error {
+	_, err := s.db.Pool.Exec(ctx,
+		`INSERT INTO channel_campaigns (channel_id, guild_id, campaign_id, updated_at)
+		 VALUES ($1, $2, $3, now())
+		 ON CONFLICT (channel_id) DO UPDATE
+		 SET guild_id=EXCLUDED.guild_id, campaign_id=EXCLUDED.campaign_id, updated_at=now()`,
+		channelID, guildID, campaignID)
+	return err
+}
+
+// UnbindChannelCampaign removes a channel's campaign binding. It reports
+// whether a binding existed and was removed.
+func (s *Store) UnbindChannelCampaign(ctx context.Context, channelID, guildID string) (bool, error) {
+	tag, err := s.db.Pool.Exec(ctx,
+		`DELETE FROM channel_campaigns WHERE channel_id=$1 AND guild_id=$2`,
+		channelID, guildID)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// GetChannelCampaign returns the campaign bound to channelID in guildID, or
+// ErrNotFound when the channel is unbound.
+func (s *Store) GetChannelCampaign(ctx context.Context, guildID, channelID string) (*Campaign, error) {
+	var c Campaign
+	err := s.db.Pool.QueryRow(ctx,
+		`SELECT c.id, c.guild_id, c.name, COALESCE(c.system,''), COALESCE(c.premise,''), COALESCE(c.config, '{}'::jsonb), COALESCE(c.notes_channel_id,''), c.archived, c.created_at, c.updated_at
+		 FROM channel_campaigns cc JOIN campaigns c ON c.id=cc.campaign_id
+		 WHERE cc.guild_id=$1 AND cc.channel_id=$2`,
+		guildID, channelID).
+		Scan(&c.ID, &c.GuildID, &c.Name, &c.System, &c.Premise, &c.Config, &c.NotesChannelID, &c.Archived, &c.CreatedAt, &c.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return &c, err
+}
+
+// ListChannelCampaignBindings returns every channel-to-campaign binding in a guild.
+func (s *Store) ListChannelCampaignBindings(ctx context.Context, guildID string) ([]ChannelCampaignBinding, error) {
+	rows, err := s.db.Pool.Query(ctx,
+		`SELECT channel_id, guild_id, campaign_id, updated_at
+		 FROM channel_campaigns
+		 WHERE guild_id=$1
+		 ORDER BY updated_at, channel_id`,
+		guildID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ChannelCampaignBinding
+	for rows.Next() {
+		var b ChannelCampaignBinding
+		if err := rows.Scan(&b.ChannelID, &b.GuildID, &b.CampaignID, &b.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+// SetCampaignNotesChannel records a campaign-specific channel where session
+// notes and reminders for that campaign are posted.
+func (s *Store) SetCampaignNotesChannel(ctx context.Context, campaignID uuid.UUID, channelID string) error {
+	_, err := s.db.Pool.Exec(ctx,
+		`UPDATE campaigns SET notes_channel_id=$2, updated_at=now() WHERE id=$1`,
+		campaignID, channelID)
+	return err
+}
+
+// notesChannelReader is the narrow slice of Store needed by resolveNotesChannel
+// so precedence can be unit-tested without PostgreSQL.
+type notesChannelReader interface {
+	GetCampaign(ctx context.Context, id uuid.UUID) (*Campaign, error)
+	GetGuild(ctx context.Context, id string) (*Guild, error)
+}
+
+// ResolveNotesChannel returns the campaign's notes_channel_id if configured,
+// falling back to the guild's notes_channel_id, or "" when neither is set.
+func (s *Store) ResolveNotesChannel(ctx context.Context, guildID string, campaignID uuid.UUID) (string, error) {
+	return resolveNotesChannel(ctx, s, guildID, campaignID)
+}
+
+func resolveNotesChannel(ctx context.Context, r notesChannelReader, guildID string, campaignID uuid.UUID) (string, error) {
+	if campaignID != uuid.Nil {
+		camp, err := r.GetCampaign(ctx, campaignID)
+		if err == nil && camp != nil && camp.NotesChannelID != "" {
+			return camp.NotesChannelID, nil
+		}
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return "", err
+		}
+	}
+	if guildID != "" {
+		g, err := r.GetGuild(ctx, guildID)
+		if err == nil && g != nil && g.NotesChannelID != "" {
+			return g.NotesChannelID, nil
+		}
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return "", err
+		}
+	}
+	return "", nil
 }

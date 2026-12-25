@@ -70,7 +70,7 @@ func (g *Gateway) handlePortrait(ctx context.Context, ic *ictx) error {
 	if guildID == "" {
 		return ic.reply("Use `/portrait` inside a server.", true)
 	}
-	camp, err := g.activeCampaign(ctx, guildID)
+	camp, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}

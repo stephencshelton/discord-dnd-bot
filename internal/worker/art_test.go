@@ -414,3 +414,70 @@ func TestGenerateArtImageMultimodalAndAutomaticFallback(t *testing.T) {
 		}
 	})
 }
+
+type fakeArtCampaignStore struct {
+	byID   map[uuid.UUID]*db.Campaign
+	active map[string]*db.Campaign
+}
+
+func (f *fakeArtCampaignStore) GetCampaign(_ context.Context, id uuid.UUID) (*db.Campaign, error) {
+	c, ok := f.byID[id]
+	if !ok {
+		return nil, db.ErrNotFound
+	}
+	return c, nil
+}
+
+func (f *fakeArtCampaignStore) GetActiveCampaign(_ context.Context, guildID string) (*db.Campaign, error) {
+	c, ok := f.active[guildID]
+	if !ok {
+		return nil, db.ErrNotFound
+	}
+	return c, nil
+}
+
+// TestResolveArtCampaignPrefersSnapshottedCampaignID guards that the worker
+// loads the exact campaign snapshotted in GenerateArtPayload.CampaignID even if
+// the guild's active_campaign changed before the job ran, and only falls back
+// to GetActiveCampaign for legacy payloads with empty CampaignID.
+func TestResolveArtCampaignPrefersSnapshottedCampaignID(t *testing.T) {
+	snapID := uuid.New()
+	activeID := uuid.New()
+	st := &fakeArtCampaignStore{
+		byID: map[uuid.UUID]*db.Campaign{
+			snapID:   {ID: snapID, GuildID: "g1", Name: "Spore War", System: "PF2e"},
+			activeID: {ID: activeID, GuildID: "g1", Name: "Strahd", System: "D&D 5e"},
+		},
+		active: map[string]*db.Campaign{
+			"g1": {ID: activeID, GuildID: "g1", Name: "Strahd", System: "D&D 5e"},
+		},
+	}
+
+	t.Run("snapshotted campaign_id wins over changed active_campaign", func(t *testing.T) {
+		got := resolveArtCampaign(context.Background(), st, "g1", snapID.String(), nil)
+		if got == nil || got.ID != snapID {
+			t.Fatalf("got %+v, want snapshotted campaign %s", got, snapID)
+		}
+	})
+
+	t.Run("empty campaign_id (legacy payload) falls back to active_campaign", func(t *testing.T) {
+		got := resolveArtCampaign(context.Background(), st, "g1", "", nil)
+		if got == nil || got.ID != activeID {
+			t.Fatalf("got %+v, want active campaign %s", got, activeID)
+		}
+	})
+
+	t.Run("missing snapshotted campaign_id returns nil instead of leaking active campaign", func(t *testing.T) {
+		got := resolveArtCampaign(context.Background(), st, "g1", uuid.New().String(), nil)
+		if got != nil {
+			t.Fatalf("expected nil for deleted snapshotted campaign, got %+v", got)
+		}
+	})
+
+	t.Run("invalid snapshotted campaign_id returns nil instead of leaking active campaign", func(t *testing.T) {
+		got := resolveArtCampaign(context.Background(), st, "g1", "not-a-uuid", nil)
+		if got != nil {
+			t.Fatalf("expected nil for invalid campaign_id, got %+v", got)
+		}
+	})
+}

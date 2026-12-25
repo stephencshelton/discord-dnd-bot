@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -46,10 +47,11 @@ func TestJobEnvelopeRoundTrip(t *testing.T) {
 
 func TestGenerateArtPayloadRoundTrip(t *testing.T) {
 	in := GenerateArtPayload{
-		GuildID:   "g",
-		ChannelID: "c",
-		UserID:    "u",
-		Prompt:    "a dragon perched on a snowy peak",
+		GuildID:    "g",
+		ChannelID:  "c",
+		UserID:     "u",
+		CampaignID: "11111111-1111-1111-1111-111111111111",
+		Prompt:     "a dragon perched on a snowy peak",
 	}
 	raw, err := json.Marshal(in)
 	if err != nil {
@@ -61,6 +63,15 @@ func TestGenerateArtPayloadRoundTrip(t *testing.T) {
 	}
 	if out != in {
 		t.Errorf("round-trip = %+v, want %+v", out, in)
+	}
+
+	// Legacy payloads without campaign_id omit the field and unmarshal with empty CampaignID.
+	legacyRaw, err := json.Marshal(GenerateArtPayload{GuildID: "g", ChannelID: "c", UserID: "u", Prompt: "tavern"})
+	if err != nil {
+		t.Fatalf("marshal legacy: %v", err)
+	}
+	if strings.Contains(string(legacyRaw), "campaign_id") {
+		t.Errorf("expected campaign_id to be omitted when empty, got %s", legacyRaw)
 	}
 }
 

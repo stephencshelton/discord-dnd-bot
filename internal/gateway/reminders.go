@@ -74,9 +74,10 @@ func tickReminders(ctx context.Context, log *slog.Logger, store *db.Store, clien
 		}
 
 		channelID := r.ChannelID
-		// Prefer the guild's configured notes channel; fall back to the reminder's own.
-		if g, gerr := store.GetGuild(ctx, r.GuildID); gerr == nil && g.NotesChannelID != "" {
-			channelID = g.NotesChannelID
+		// Prefer the campaign's configured notes channel, falling back to the
+		// guild's notes channel, and finally to the reminder's own channel.
+		if ch, rerr := store.ResolveNotesChannel(ctx, r.GuildID, r.CampaignID); rerr == nil && ch != "" {
+			channelID = ch
 		}
 
 		msg := "🎲 **Session reminder!** Your next game is coming up. See you at the table!"

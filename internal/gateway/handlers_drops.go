@@ -210,7 +210,7 @@ func (g *Gateway) handleDropSend(ctx context.Context, ic *ictx) error {
 	if !ic.canManageGuild() {
 		return ic.reply("Only a server manager / DM can send sealed drops.", true)
 	}
-	camp, err := g.activeCampaign(ctx, guildID)
+	camp, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}
@@ -413,7 +413,7 @@ func (g *Gateway) handleDropsList(ctx context.Context, ic *ictx) error {
 	if !ok {
 		return ic.reply(dmGuildHelp, true)
 	}
-	camp, err := g.activeCampaign(ctx, guildID)
+	camp, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}
@@ -435,7 +435,7 @@ func (g *Gateway) handleDropsHistory(ctx context.Context, ic *ictx) error {
 	if !ok {
 		return ic.reply(dmGuildHelp, true)
 	}
-	camp, err := g.activeCampaign(ctx, guildID)
+	camp, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}
@@ -466,7 +466,7 @@ func (g *Gateway) handleDropsOptIn(ctx context.Context, ic *ictx) error {
 	if !ok {
 		return ic.reply(dmGuildHelp, true)
 	}
-	camp, err := g.activeCampaign(ctx, guildID)
+	camp, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}
@@ -557,7 +557,8 @@ func (g *Gateway) handleDropButton(ctx context.Context, e *events.ComponentInter
 			_ = e.CreateMessage(discord.MessageCreate{Content: dmGuildHelp, Flags: discord.MessageFlagEphemeral})
 			return
 		}
-		camp, err := g.activeCampaign(ctx, guildID)
+		chID, parentID := interactionChannelPair(componentGuildID(e) != "", e.Channel())
+		camp, err := g.activeCampaignForChannel(ctx, guildID, chID, parentID)
 		if err != nil {
 			_ = e.CreateMessage(discord.MessageCreate{Content: err.Error(), Flags: discord.MessageFlagEphemeral})
 			return
@@ -587,7 +588,8 @@ func (g *Gateway) handleDropButton(ctx context.Context, e *events.ComponentInter
 			_ = e.CreateMessage(discord.MessageCreate{Content: dmGuildHelp, Flags: discord.MessageFlagEphemeral})
 			return
 		}
-		camp, err := g.activeCampaign(ctx, guildID)
+		chID, parentID := interactionChannelPair(componentGuildID(e) != "", e.Channel())
+		camp, err := g.activeCampaignForChannel(ctx, guildID, chID, parentID)
 		if err != nil {
 			_ = e.CreateMessage(discord.MessageCreate{Content: err.Error(), Flags: discord.MessageFlagEphemeral})
 			return

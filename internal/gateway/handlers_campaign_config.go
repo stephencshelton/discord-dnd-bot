@@ -126,7 +126,7 @@ func (g *Gateway) handleCampaignConfig(ctx context.Context, ic *ictx) error {
 }
 
 func (g *Gateway) campaignConfigShow(ctx context.Context, ic *ictx, guildID string) error {
-	c, err := g.activeCampaign(ctx, guildID)
+	c, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}
@@ -140,7 +140,7 @@ func (g *Gateway) campaignConfigShow(ctx context.Context, ic *ictx, guildID stri
 }
 
 func (g *Gateway) campaignConfigExport(ctx context.Context, ic *ictx, guildID string) error {
-	c, err := g.activeCampaign(ctx, guildID)
+	c, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}
@@ -162,7 +162,8 @@ func (g *Gateway) handleConfigSelectMenu(ctx context.Context, e *events.Componen
 	if !ok || data.CustomID() != configSectionCustomID || len(strData.Values) == 0 {
 		return
 	}
-	c, pack, errMsg := g.loadCampaignConfigForComponent(ctx, componentGuildID(e))
+	chID, parentID := interactionChannelPair(componentGuildID(e) != "", e.Channel())
+	c, pack, errMsg := g.loadCampaignConfigForComponent(ctx, componentGuildID(e), chID, parentID)
 	if errMsg != "" {
 		_ = e.CreateMessage(discord.MessageCreate{
 			Content: errMsg,
@@ -183,7 +184,8 @@ func (g *Gateway) handleConfigButton(ctx context.Context, e *events.ComponentInt
 	if !ok {
 		return
 	}
-	c, pack, errMsg := g.loadCampaignConfigForComponent(ctx, componentGuildID(e))
+	chID, parentID := interactionChannelPair(componentGuildID(e) != "", e.Channel())
+	c, pack, errMsg := g.loadCampaignConfigForComponent(ctx, componentGuildID(e), chID, parentID)
 	if errMsg != "" {
 		_ = e.CreateMessage(discord.MessageCreate{
 			Content: errMsg,
@@ -217,11 +219,11 @@ func (g *Gateway) handleConfigButton(ctx context.Context, e *events.ComponentInt
 	}
 }
 
-func (g *Gateway) loadCampaignConfigForComponent(ctx context.Context, guildID string) (*db.Campaign, *campaignpack.Pack, string) {
+func (g *Gateway) loadCampaignConfigForComponent(ctx context.Context, guildID, channelID, parentChannelID string) (*db.Campaign, *campaignpack.Pack, string) {
 	if guildID == "" {
 		return nil, nil, "`/campaign-config` can only be used in a server."
 	}
-	c, err := g.activeCampaign(ctx, guildID)
+	c, err := g.activeCampaignForChannel(ctx, guildID, channelID, parentChannelID)
 	if err != nil {
 		return nil, nil, err.Error()
 	}
@@ -251,7 +253,7 @@ func (g *Gateway) campaignConfigImport(ctx context.Context, ic *ictx, guildID st
 		return ic.reply("Attachment URL is not a valid Discord CDN HTTPS link.", true)
 	}
 
-	c, err := g.activeCampaign(ctx, guildID)
+	c, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}
@@ -306,7 +308,7 @@ func (g *Gateway) campaignConfigToggleModule(ctx context.Context, ic *ictx, guil
 	module := strings.TrimSpace(ic.optString("module"))
 	enabled := ic.optBool("enabled")
 
-	c, err := g.activeCampaign(ctx, guildID)
+	c, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}
@@ -335,7 +337,7 @@ func (g *Gateway) campaignConfigSetApproval(ctx context.Context, ic *ictx, guild
 	kind := strings.TrimSpace(ic.optString("kind"))
 	mode := campaignpack.ApprovalMode(strings.TrimSpace(ic.optString("mode")))
 
-	c, err := g.activeCampaign(ctx, guildID)
+	c, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}

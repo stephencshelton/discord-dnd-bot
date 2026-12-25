@@ -112,6 +112,49 @@ type artImageGenerator interface {
 	GenerateImageWithReferences(ctx context.Context, model, prompt, size string, refs []litellm.ReferenceImage) ([]byte, error)
 }
 
+// artCampaignStore is the narrow slice of *db.Store needed to resolve the
+// campaign context for a /art job, allowing pure-Go unit tests without Postgres.
+type artCampaignStore interface {
+	GetCampaign(ctx context.Context, id uuid.UUID) (*db.Campaign, error)
+	GetActiveCampaign(ctx context.Context, guildID string) (*db.Campaign, error)
+}
+
+// resolveArtCampaign loads the campaign snapshotted in GenerateArtPayload.CampaignID
+// when present, and only falls back to GetActiveCampaign for legacy queued
+// payloads whose CampaignID is empty. If a snapshotted CampaignID cannot be
+// parsed or loaded, it returns nil rather than silently leaking another
+// campaign's style or portraits.
+func resolveArtCampaign(ctx context.Context, st artCampaignStore, guildID, campaignID string, log *slog.Logger) *db.Campaign {
+	if st == nil {
+		return nil
+	}
+	if campaignID != "" {
+		cid, err := uuid.Parse(campaignID)
+		if err != nil {
+			if log != nil {
+				log.Warn("invalid snapshotted campaign_id in art payload", "guild", guildID, "campaign_id", campaignID, "err", err)
+			}
+			return nil
+		}
+		camp, err := st.GetCampaign(ctx, cid)
+		if err != nil {
+			if log != nil {
+				log.Warn("load snapshotted campaign for art context", "guild", guildID, "campaign_id", campaignID, "err", err)
+			}
+			return nil
+		}
+		return camp
+	}
+	camp, err := st.GetActiveCampaign(ctx, guildID)
+	if err != nil {
+		if log != nil {
+			log.Warn("load active campaign for art context", "guild", guildID, "err", err)
+		}
+		return nil
+	}
+	return camp
+}
+
 // handleGenerateArt generates scene art via LiteLLM and posts it back to the
 // requesting channel. LiteLLM may return either a hosted URL or inline base64;
 // we handle both and always upload the bytes to Discord so the image persists.
@@ -130,9 +173,11 @@ func (w *Worker) handleGenerateArt(ctx context.Context, raw json.RawMessage) err
 	var subjects []prompts.ArtSubjectReference
 	var refs []litellm.ReferenceImage
 	var refNames []string
-	if camp, cerr := w.store.GetActiveCampaign(ctx, p.GuildID); cerr != nil {
-		log.Warn("load active campaign for art context", "guild", p.GuildID, "err", cerr)
-	} else if camp != nil {
+	var cs artCampaignStore
+	if w.store != nil {
+		cs = w.store
+	}
+	if camp := resolveArtCampaign(ctx, cs, p.GuildID, p.CampaignID, log); camp != nil {
 		system = camp.System
 		var rs rosterStore
 		if w.store != nil {

@@ -115,7 +115,15 @@ func (g *Gateway) handleMessageCreate(e *events.MessageCreate) {
 	sys := prompts.LoreSystem
 	userMsg := content
 	if guildID != "" {
-		if camp, err := g.store.GetActiveCampaign(ctx, guildID); err == nil {
+		msgChannelID := ""
+		parentChannelID := ""
+		if !isDM {
+			msgChannelID = channelID.String()
+			if ch, ok := e.Client().Caches.Channel(channelID); ok {
+				parentChannelID = threadParentChannelID(ch)
+			}
+		}
+		if camp, err := g.resolveCampaignForChannel(ctx, guildID, msgChannelID, parentChannelID); err == nil {
 			characters, knownEntities := g.nameRoster(ctx, camp.ID)
 			userMsg = prompts.LoreUser(camp.Name, camp.System, camp.Premise, content, characters, knownEntities)
 		}

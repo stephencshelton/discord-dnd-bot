@@ -22,7 +22,7 @@ func (g *Gateway) handleSearch(ctx context.Context, ic *ictx) error {
 	if query == "" {
 		return ic.reply("Give me a word or phrase to search for.", true)
 	}
-	campaign, err := g.activeCampaign(ctx, guildID)
+	campaign, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}

@@ -161,7 +161,8 @@ func (g *Gateway) handleWorldEntityModalSubmit(ctx context.Context, e *events.Mo
 		_ = e.CreateMessage(discord.MessageCreate{Content: dmGuildHelp, Flags: discord.MessageFlagEphemeral})
 		return
 	}
-	camp, err := g.activeCampaign(ctx, guildID)
+	chID, parentID := interactionChannelPair(guildIDString(e) != "", e.Channel())
+	camp, err := g.activeCampaignForChannel(ctx, guildID, chID, parentID)
 	if err != nil {
 		_ = e.CreateMessage(discord.MessageCreate{Content: err.Error(), Flags: discord.MessageFlagEphemeral})
 		return
@@ -280,7 +281,8 @@ func (g *Gateway) handleCharacterAddModalSubmit(ctx context.Context, e *events.M
 		_ = e.CreateMessage(discord.MessageCreate{Content: dmGuildHelp, Flags: discord.MessageFlagEphemeral})
 		return
 	}
-	camp, err := g.activeCampaign(ctx, guildID)
+	chID, parentID := interactionChannelPair(guildIDString(e) != "", e.Channel())
+	camp, err := g.activeCampaignForChannel(ctx, guildID, chID, parentID)
 	if err != nil {
 		_ = e.CreateMessage(discord.MessageCreate{Content: err.Error(), Flags: discord.MessageFlagEphemeral})
 		return

@@ -50,7 +50,7 @@ func (g *Gateway) handleLore(ctx context.Context, ic *ictx) error {
 	if !ok {
 		return ic.reply(dmGuildHelp, true)
 	}
-	camp, err := g.activeCampaign(ctx, guildID)
+	camp, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}
@@ -82,7 +82,7 @@ func (g *Gateway) handleRecap(ctx context.Context, ic *ictx) error {
 	if !ok {
 		return ic.reply(dmGuildHelp, true)
 	}
-	camp, err := g.activeCampaign(ctx, guildID)
+	camp, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}
@@ -136,7 +136,7 @@ func (g *Gateway) handleAsk(ctx context.Context, ic *ictx) error {
 	if question == "" {
 		return ic.reply("Ask me something about your campaign's history.", true)
 	}
-	camp, err := g.activeCampaign(ctx, guildID)
+	camp, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}
@@ -205,7 +205,7 @@ func (g *Gateway) handlePrep(ctx context.Context, ic *ictx) error {
 	if !ok {
 		return ic.reply(dmGuildHelp, true)
 	}
-	camp, err := g.activeCampaign(ctx, guildID)
+	camp, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}
@@ -552,7 +552,7 @@ func (g *Gateway) handleReindex(ctx context.Context, ic *ictx) error {
 	if guildID == "" {
 		return ic.reply("Use `/reindex` inside a server with an active campaign.", true)
 	}
-	camp, err := g.activeCampaign(ctx, guildID)
+	camp, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}
@@ -564,6 +564,26 @@ func (g *Gateway) handleReindex(ctx context.Context, ic *ictx) error {
 		return err
 	}
 	return ic.reply("🔎 Rebuilding this campaign's `/ask` memory from completed sessions. I'll post here when it's done.", true)
+}
+
+// buildArtPayload constructs the queued art job, snapshotting the campaign
+// resolved for the invoking channel (or thread parent) so the worker loads that
+// exact campaign's style and reference portraits even if the guild's active
+// campaign changes before the job executes.
+func buildArtPayload(ctx context.Context, st campaignResolverStore, guildID, channelID, parentChannelID, userID, prompt string) queue.GenerateArtPayload {
+	campaignID := ""
+	if st != nil {
+		if camp, err := resolveCampaignForChannelStore(ctx, st, guildID, channelID, parentChannelID); err == nil && camp != nil {
+			campaignID = camp.ID.String()
+		}
+	}
+	return queue.GenerateArtPayload{
+		GuildID:    guildID,
+		ChannelID:  channelID,
+		UserID:     userID,
+		CampaignID: campaignID,
+		Prompt:     prompt,
+	}
 }
 
 // handleArt enqueues an art-generation job (offloaded to the worker so the
@@ -579,12 +599,7 @@ func (g *Gateway) handleArt(ctx context.Context, ic *ictx) error {
 	if err := ic.ack(false); err != nil {
 		return err
 	}
-	payload := queue.GenerateArtPayload{
-		GuildID:   guildID,
-		ChannelID: ic.channelID(),
-		UserID:    ic.userID(),
-		Prompt:    scene,
-	}
+	payload := buildArtPayload(ctx, g.store, guildID, ic.channelID(), ic.parentChannelID(), ic.userID(), scene)
 	if err := g.queue.Enqueue(ctx, queue.JobGenerateArt, payload); err != nil {
 		return err
 	}

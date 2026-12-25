@@ -108,6 +108,17 @@ func allCommandSpecs() []commandSpec {
 					},
 				},
 				discord.ApplicationCommandOptionSubCommand{
+					Name:        "bind",
+					Description: "Bind this channel to a campaign (requires Manage Server)",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{Name: "name", Description: "Campaign name", Required: true, Autocomplete: true},
+					},
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "unbind",
+					Description: "Unbind this channel so it uses the server's active campaign (requires Manage Server)",
+				},
+				discord.ApplicationCommandOptionSubCommand{
 					Name:        "archive",
 					Description: "Archive a campaign",
 					Options: []discord.ApplicationCommandOption{

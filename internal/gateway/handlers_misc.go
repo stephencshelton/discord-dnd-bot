@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime/debug"
 	"slices"
@@ -33,7 +34,7 @@ func (g *Gateway) handleRemind(ctx context.Context, ic *ictx) error {
 	if guildID == "" {
 		return ic.reply("Use `/remind` inside a server.", true)
 	}
-	camp, err := g.activeCampaign(ctx, guildID)
+	camp, err := g.activeCampaignForInteraction(ctx, guildID, ic)
 	if err != nil {
 		return ic.reply(err.Error(), true)
 	}
@@ -92,15 +93,36 @@ func nextWeekly(from time.Time, weekday time.Weekday, clock string) (time.Time, 
 }
 
 // handleNotesChannel sets the channel where session notes are posted (admin).
+// When a campaign is resolved for the invoking channel (bound or active), it
+// sets that campaign's per-campaign notes_channel_id (and populates the guild
+// default if unset). If no campaign exists yet, it sets the guild default.
 func (g *Gateway) handleNotesChannel(ctx context.Context, ic *ictx) error {
 	guildID := ic.guildID()
 	if guildID == "" {
 		return ic.reply("Use this inside a server.", true)
 	}
-	if _, err := g.store.EnsureGuild(ctx, guildID); err != nil {
+	guild, err := g.store.EnsureGuild(ctx, guildID)
+	if err != nil {
 		return err
 	}
 	channelID := ic.optChannel("channel")
+	camp, cerr := g.resolveCampaignForChannel(ctx, guildID, ic.channelID(), ic.parentChannelID())
+	if cerr != nil && !errors.Is(cerr, db.ErrNotFound) {
+		return cerr
+	}
+	if camp != nil {
+		if err := g.store.SetCampaignNotesChannel(ctx, camp.ID, channelID); err != nil {
+			return err
+		}
+		if guild != nil && guild.NotesChannelID == "" {
+			// Populate the guild fallback if none is set yet so campaigns without
+			// an explicit notes_channel_id still have a sensible default.
+			if err := g.store.SetNotesChannel(ctx, guildID, channelID); err != nil {
+				return err
+			}
+		}
+		return ic.reply(fmt.Sprintf("📌 Session notes for **%s** will be posted in <#%s>.", camp.Name, channelID), false)
+	}
 	if err := g.store.SetNotesChannel(ctx, guildID, channelID); err != nil {
 		return err
 	}
@@ -308,6 +330,12 @@ func (g *Gateway) handleAutocomplete(e *events.AutocompleteInteractionCreate) {
 	if gid := e.GuildID(); gid != nil {
 		guildID = gid.String()
 	}
+	channelID := ""
+	parentChannelID := ""
+	if guildID != "" {
+		channelID = e.Channel().ID().String()
+		parentChannelID = threadParentChannelID(e.Channel().MessageChannel)
+	}
 	userID := e.User().ID.String()
 	canManage := false
 	if m := e.Member(); m != nil {
@@ -327,8 +355,7 @@ func (g *Gateway) handleAutocomplete(e *events.AutocompleteInteractionCreate) {
 
 	case "character":
 		// Character names, for /character delete and /character show.
-		gid, _ := g.resolveGuild(ctx, guildID, userID)
-		if camp, err := g.store.GetActiveCampaign(ctx, gid); err == nil {
+		if camp := g.autocompleteActiveCampaign(ctx, guildID, channelID, parentChannelID, userID); camp != nil {
 			pcs, _ := g.store.ListPCs(ctx, camp.ID)
 			for _, pc := range pcs {
 				candidates = append(candidates, autocompleteCandidate{Name: pc.Name, Value: pc.Name})
@@ -352,7 +379,7 @@ func (g *Gateway) handleAutocomplete(e *events.AutocompleteInteractionCreate) {
 		case "kind":
 			candidates = proposalKindAutocompleteCandidates(g.proposalRegistry())
 		default:
-			g.reviewSessionAutocomplete(ctx, guildID, userID, func(name, value string) bool {
+			g.reviewSessionAutocomplete(ctx, guildID, channelID, parentChannelID, userID, func(name, value string) bool {
 				candidates = append(candidates, autocompleteCandidate{Name: name, Value: value})
 				return true
 			})
@@ -364,8 +391,7 @@ func (g *Gateway) handleAutocomplete(e *events.AutocompleteInteractionCreate) {
 		// empty kind matches no rows — so fall back to every kind rather than
 		// returning an empty list, and label those suggestions with their kind so a
 		// name reused across kinds is still distinguishable.
-		gid, _ := g.resolveGuild(ctx, guildID, userID)
-		if camp, err := g.store.GetActiveCampaign(ctx, gid); err == nil {
+		if camp := g.autocompleteActiveCampaign(ctx, guildID, channelID, parentChannelID, userID); camp != nil {
 			kind := db.WorldEntityKind(data.String("kind"))
 			var entries []db.WorldEntity
 			labelKind := false
@@ -386,14 +412,14 @@ func (g *Gateway) handleAutocomplete(e *events.AutocompleteInteractionCreate) {
 		}
 
 	case "clock":
-		if camp := g.autocompleteActiveCampaign(ctx, guildID, userID); camp != nil {
+		if camp := g.autocompleteActiveCampaign(ctx, guildID, channelID, parentChannelID, userID); camp != nil {
 			if clocks, err := g.store.ListClocks(ctx, camp.ID, canManage); err == nil {
 				candidates = clockAutocompleteCandidates(clocks)
 			}
 		}
 
 	case "meter":
-		if camp := g.autocompleteActiveCampaign(ctx, guildID, userID); camp != nil {
+		if camp := g.autocompleteActiveCampaign(ctx, guildID, channelID, parentChannelID, userID); camp != nil {
 			switch focused.Name {
 			case "character":
 				if pcs, err := g.store.ListPCs(ctx, camp.ID); err == nil {
@@ -416,7 +442,7 @@ func (g *Gateway) handleAutocomplete(e *events.AutocompleteInteractionCreate) {
 		}
 
 	case "shop":
-		if camp := g.autocompleteActiveCampaign(ctx, guildID, userID); camp != nil {
+		if camp := g.autocompleteActiveCampaign(ctx, guildID, channelID, parentChannelID, userID); camp != nil {
 			if pack, err := campaignpack.Parse(camp.Config); err == nil {
 				sub := ""
 				if data.SubCommandName != nil {
@@ -435,7 +461,7 @@ func (g *Gateway) handleAutocomplete(e *events.AutocompleteInteractionCreate) {
 		}
 
 	case "event":
-		if camp := g.autocompleteActiveCampaign(ctx, guildID, userID); camp != nil {
+		if camp := g.autocompleteActiveCampaign(ctx, guildID, channelID, parentChannelID, userID); camp != nil {
 			switch focused.Name {
 			case "type":
 				if pack, err := campaignpack.Parse(camp.Config); err == nil {
@@ -450,21 +476,21 @@ func (g *Gateway) handleAutocomplete(e *events.AutocompleteInteractionCreate) {
 
 	case "drop":
 		if focused.Name == "persona" {
-			if pack := g.autocompleteActivePack(ctx, guildID, userID); pack != nil {
+			if pack := g.autocompleteActivePack(ctx, guildID, channelID, parentChannelID, userID); pack != nil {
 				candidates = personaAutocompleteCandidates(pack)
 			}
 		}
 
 	case "copilot":
 		if focused.Name == "persona" {
-			if pack := g.autocompleteActivePack(ctx, guildID, userID); pack != nil {
+			if pack := g.autocompleteActivePack(ctx, guildID, channelID, parentChannelID, userID); pack != nil {
 				candidates = personaAutocompleteCandidates(pack)
 			}
 		}
 
 	case "session":
 		if focused.Name == "session_id" {
-			if camp := g.autocompleteActiveCampaign(ctx, guildID, userID); camp != nil {
+			if camp := g.autocompleteActiveCampaign(ctx, guildID, channelID, parentChannelID, userID); camp != nil {
 				var recent []db.Session
 				for _, status := range []string{"failed", "processing", "complete"} {
 					if ss, err := g.store.ListSessionsByStatusForCampaign(ctx, camp.ID, status, autocompleteSessionStatusLimit); err == nil {
@@ -476,7 +502,7 @@ func (g *Gateway) handleAutocomplete(e *events.AutocompleteInteractionCreate) {
 		}
 
 	case "campaign-config":
-		if pack := g.autocompleteActivePack(ctx, guildID, userID); pack != nil {
+		if pack := g.autocompleteActivePack(ctx, guildID, channelID, parentChannelID, userID); pack != nil {
 			sub := ""
 			if data.SubCommandName != nil {
 				sub = *data.SubCommandName
@@ -486,7 +512,7 @@ func (g *Gateway) handleAutocomplete(e *events.AutocompleteInteractionCreate) {
 
 	case "portrait":
 		if focused.Name == "subject" {
-			if camp := g.autocompleteActiveCampaign(ctx, guildID, userID); camp != nil {
+			if camp := g.autocompleteActiveCampaign(ctx, guildID, channelID, parentChannelID, userID); camp != nil {
 				kind := strings.TrimSpace(data.String("kind"))
 				var pcs []db.PlayerCharacter
 				var pack *campaignpack.Pack
@@ -510,20 +536,20 @@ func (g *Gateway) handleAutocomplete(e *events.AutocompleteInteractionCreate) {
 	}
 }
 
-func (g *Gateway) autocompleteActiveCampaign(ctx context.Context, guildID, userID string) *db.Campaign {
+func (g *Gateway) autocompleteActiveCampaign(ctx context.Context, guildID, channelID, parentChannelID, userID string) *db.Campaign {
 	gid, ok := g.resolveGuild(ctx, guildID, userID)
 	if !ok {
 		return nil
 	}
-	camp, err := g.store.GetActiveCampaign(ctx, gid)
+	camp, err := g.resolveCampaignForChannel(ctx, gid, channelID, parentChannelID)
 	if err != nil {
 		return nil
 	}
 	return camp
 }
 
-func (g *Gateway) autocompleteActivePack(ctx context.Context, guildID, userID string) *campaignpack.Pack {
-	camp := g.autocompleteActiveCampaign(ctx, guildID, userID)
+func (g *Gateway) autocompleteActivePack(ctx context.Context, guildID, channelID, parentChannelID, userID string) *campaignpack.Pack {
+	camp := g.autocompleteActiveCampaign(ctx, guildID, channelID, parentChannelID, userID)
 	if camp == nil {
 		return nil
 	}
